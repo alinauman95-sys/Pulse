@@ -1,0 +1,169 @@
+package com.example
+
+import com.example.data.PairingStore
+import com.example.model.CameraLensOption
+import com.example.model.RemoteAction
+import com.example.model.StreamAudioState
+import com.example.model.StreamQuality
+import com.example.model.StreamVideoState
+import com.example.mqtt.CryptoAuth
+import com.example.mqtt.G711UlawCodec
+import com.example.mqtt.MqttTopicSubscription
+import com.example.mqtt.MqttWebSocketClient
+import com.example.mqtt.MqttWillConfig
+import com.example.mqtt.PulseTopics
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.abs
+
+class PulseProtocolTest {
+
+    @Test
+    fun mqttConnectPacket_setsPersistentSessionAndRetainedLwtFlags() {
+        val client = MqttWebSocketClient()
+        val packet = client.encodeConnectPacket(
+            clientId = "pl_tgt_PL-12345678",
+            cleanSession = false,
+            keepAliveSec = 30,
+            will = MqttWillConfig(
+                topic = "pulselink/v1/PL-12345678/presence",
+                message = "{\"status\":\"OFFLINE\"}",
+                qos = 1,
+                retain = true
+            )
+        )
+
+        // Byte 0: CONNECT packet type (0x10)
+        assertEquals(0x10.toByte(), packet[0])
+
+        // Locate Variable Header ("MQTT" length-prefixed starts right after Remaining Length)
+        var idx = 1
+        while ((packet[idx].toInt() and 0x80) != 0) idx++
+        idx++
+
+        // Protocol Name "MQTT"
+        assertEquals(0x00.toByte(), packet[idx])
+        assertEquals(0x04.toByte(), packet[idx + 1])
+        assertEquals('M'.code.toByte(), packet[idx + 2])
+        assertEquals('Q'.code.toByte(), packet[idx + 3])
+        assertEquals('T'.code.toByte(), packet[idx + 4])
+        assertEquals('T'.code.toByte(), packet[idx + 5])
+
+        // Protocol Level 4 (MQTT 3.1.1)
+        assertEquals(0x04.toByte(), packet[idx + 6])
+
+        // Connect Flags: cleanSession=false (0), willFlag=1 (0x04), willQoS=1 (0x08), willRetain=1 (0x20)
+        val connectFlags = packet[idx + 7].toInt() and 0xFF
+        assertEquals(0x04 or 0x08 or 0x20, connectFlags)
+        assertEquals(0, connectFlags and 0x02)
+    }
+
+    @Test
+    fun mqttSubscribeAndPublishPackets_encodeExpectedHeaders() {
+        val client = MqttWebSocketClient()
+        val sub = client.encodeSubscribePacket(
+            packetId = 42,
+            subscriptions = listOf(MqttTopicSubscription("pulselink/v1/PL-TEST/cmd", qos = 1))
+        )
+        assertEquals(0x82.toByte(), sub[0])
+
+        val pub = client.encodePublishPacket(
+            topic = "pulselink/v1/PL-TEST/presence",
+            message = "{\"status\":\"ONLINE\"}",
+            qos = 1,
+            retain = true,
+            packetId = 7
+        )
+        // 0x30 | QoS 1 (0x02) | Retain (0x01) = 0x33
+        assertEquals(0x33.toByte(), pub[0])
+    }
+
+    @Test
+    fun hmacAuth_verifiesValidSignatureAndRejectsTampering() {
+        val pin = "492817"
+        val sig = CryptoAuth.signCommand(pin, "cmd-1", "TORCH_ON", "", 1700000000L)
+        assertTrue(CryptoAuth.verifyCommandSignature(pin, "cmd-1", "TORCH_ON", "", 1700000000L, sig))
+        assertFalse(CryptoAuth.verifyCommandSignature("000000", "cmd-1", "TORCH_ON", "", 1700000000L, sig))
+        assertFalse(CryptoAuth.verifyCommandSignature(pin, "cmd-1", "OPEN_URL", "https://evil.example", 1700000000L, sig))
+    }
+
+    @Test
+    fun topicsAndCredentialGenerators_followExpectedFormat() {
+        val id = PairingStore.generateDeviceId()
+        val pin = PairingStore.generateSecretPin()
+        assertTrue(id.startsWith("PL-"))
+        assertEquals(11, id.length)
+        assertEquals(12, pin.length)
+        assertTrue(pin.all { it.isLetterOrDigit() })
+        assertEquals("PL-ABC_12", PairingStore.sanitizeDeviceId(" PL-ABC_12!@# "))
+        assertEquals("pulselink/v1/$id/presence", PulseTopics.presence(id))
+        assertEquals("pulselink/v1/$id/cmd", PulseTopics.command(id))
+        assertEquals("pulselink/v1/$id/ack", PulseTopics.ack(id))
+        assertEquals("pulselink/v1/$id/telemetry", PulseTopics.telemetry(id))
+        assertEquals("pulselink/v1/$id/media", PulseTopics.media(id))
+        assertEquals(com.example.model.RingerModeOption.SILENT, com.example.model.RingerModeOption.fromRaw("silent"))
+        assertEquals(com.example.model.RemoteAction.CAMERA_SNAP, com.example.model.RemoteAction.fromRaw("CAMERA_SNAP"))
+        assertEquals(com.example.model.RemoteAction.LOCATE_PING, com.example.model.RemoteAction.fromRaw("LOCATE_PING"))
+    }
+
+    @Test
+    fun signedLocationPayload_verifiesHmacAndRejectsTamperedCoords() {
+        val pin = "A9K2M7P4R8T3"
+        val now = System.currentTimeMillis()
+        val sig = CryptoAuth.signBody(pin, "cmd-loc-1|LOCATION|$now")
+        assertTrue(CryptoAuth.verifyBody(pin, "cmd-loc-1|LOCATION|$now", sig))
+        assertFalse(CryptoAuth.verifyBody("WRONGPIN1234", "cmd-loc-1|LOCATION|$now", sig))
+        assertFalse(CryptoAuth.verifyBody(pin, "cmd-loc-1|PHOTO|$now", sig))
+    }
+
+    @Test
+    fun replayTimestampWindow_blocksExpiredAndFutureCommands() {
+        val now = 1_700_000_000_000L
+        assertTrue(CryptoAuth.isTimestampFresh(now, nowMs = now))
+        assertTrue(CryptoAuth.isTimestampFresh(now - 120_000L, nowMs = now))
+        assertFalse(CryptoAuth.isTimestampFresh(now - 301_000L, nowMs = now))
+        assertFalse(CryptoAuth.isTimestampFresh(now + 301_000L, nowMs = now))
+        assertFalse(CryptoAuth.isTimestampFresh(0L, nowMs = now))
+    }
+
+    @Test
+    fun g711UlawCodec_roundTripsPcm16WithinExpectedQuantizationError() {
+        val input = shortArrayOf(0, 120, -120, 1500, -1500, 12000, -12000, 30000, -30000)
+        val encoded = G711UlawCodec.encodePcm16ToUlaw(input)
+        assertEquals(input.size, encoded.size)
+        val decoded = G711UlawCodec.decodeUlawToPcm16(encoded)
+        assertEquals(input.size, decoded.size)
+        // G.711 mu-law quantization stays well within 3% on loud speech signals
+        for (i in input.indices) {
+            val orig = input[i].toInt()
+            val tol = maxOf(64, (abs(orig) * 0.04).toInt())
+            assertTrue("Sample $orig decoded as ${decoded[i]}", abs(orig - decoded[i].toInt()) <= tol)
+        }
+    }
+
+    @Test
+    fun liveStreamModelsAndHmacBodies_parseAndVerifyCleanly() {
+        assertEquals(RemoteAction.STREAM_START, RemoteAction.fromRaw("start_live_stream"))
+        assertEquals(RemoteAction.STREAM_STOP, RemoteAction.fromRaw("stop_live_stream"))
+        assertEquals(RemoteAction.STREAM_START, RemoteAction.fromRaw("STREAM_START"))
+        assertEquals(RemoteAction.STREAM_STOP, RemoteAction.fromRaw("STREAM_STOP"))
+        assertEquals(CameraLensOption.FRONT, CameraLensOption.fromRaw("front"))
+        assertEquals(CameraLensOption.BACK, CameraLensOption.fromRaw("unexpected"))
+        assertEquals(StreamQuality.MEDIUM, StreamQuality.fromRaw("medium"))
+        assertEquals(StreamQuality.LOW, StreamQuality.fromRaw(null))
+        assertEquals(StreamVideoState.STREAMING, StreamVideoState.fromRaw("STREAMING"))
+        assertEquals(StreamAudioState.DENIED, StreamAudioState.fromRaw("DENIED"))
+
+        val pin = "A9K2M7P4R8T3"
+        val ts = System.currentTimeMillis()
+        val vfSig = CryptoAuth.signBody(pin, "vf_1|VIDEO_FRAME|$ts")
+        val acSig = CryptoAuth.signBody(pin, "ac_1|AUDIO_CHUNK|$ts")
+        val ssSig = CryptoAuth.signBody(pin, "ss_1|STREAM_STATUS|$ts")
+        assertTrue(CryptoAuth.verifyBody(pin, "vf_1|VIDEO_FRAME|$ts", vfSig))
+        assertTrue(CryptoAuth.verifyBody(pin, "ac_1|AUDIO_CHUNK|$ts", acSig))
+        assertTrue(CryptoAuth.verifyBody(pin, "ss_1|STREAM_STATUS|$ts", ssSig))
+        assertFalse(CryptoAuth.verifyBody("WRONGPIN1234", "ac_1|AUDIO_CHUNK|$ts", acSig))
+    }
+}

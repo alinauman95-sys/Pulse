@@ -1,0 +1,277 @@
+const {
+  initializeTestEnvironment,
+  assertFails,
+  assertSucceeds,
+} = require("@firebase/rules-unit-testing");
+const { test, before, after, beforeEach } = require("node:test");
+const fs = require("node:fs");
+
+let testEnv;
+const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
+const ALICE_UID = "alice_controller_123";
+const BOB_UID = "bob_intruder_456";
+
+const [emulatorHost, emulatorPortStr] = (
+  process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085"
+).split(":");
+const emulatorPort = parseInt(emulatorPortStr, 10);
+
+function validPairingPayload(uid, overrides = {}) {
+  const now = new Date(Date.now() - 2000);
+  return {
+    ownerUid: uid,
+    pairingCode: "K9M4P2",
+    status: "WAITING",
+    targetDeviceId: "target-uuid-0001",
+    targetDeviceName: "Pixel 9 Pro",
+    controllerOnline: false,
+    targetOnline: true,
+    targetLastSeenAt: now,
+    targetBatteryPct: 84,
+    targetCharging: false,
+    targetNetworkType: "WIFI",
+    targetTorchOn: false,
+    targetVolumePct: 50,
+    targetRinging: false,
+    targetAccessibilityEnabled: false,
+    reconnectCount: 0,
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+before(async () => {
+  const rules = fs.readFileSync("./firestore.rules", "utf8");
+  testEnv = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    firestore: {
+      rules,
+      host: emulatorHost,
+      port: emulatorPort,
+    },
+  });
+});
+
+after(async () => {
+  if (testEnv) {
+    await testEnv.cleanup();
+  }
+});
+
+beforeEach(async () => {
+  if (testEnv) {
+    await testEnv.clearFirestore();
+  }
+});
+
+test("Unauthenticated users cannot read or write pairings, commands, or events", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertFails(unauthDb.collection("pairings").where("ownerUid", "==", ALICE_UID).get());
+  await assertFails(
+    unauthDb.collection("pairings").doc("pair_1").set(validPairingPayload(ALICE_UID))
+  );
+  await assertFails(
+    unauthDb.collection("pairings").doc("pair_1").collection("commands").doc("cmd_1").get()
+  );
+});
+
+test("Owner can create WAITING pairing, claim it once (PAIRED), update telemetry/heartbeat, and unpair (terminal)", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const pairingRef = aliceDb.collection("pairings").doc("pair_1");
+
+  // 1. Target creates WAITING pairing
+  await assertSucceeds(pairingRef.set(validPairingPayload(ALICE_UID)));
+
+  // 2. Controller claims one-time code -> PAIRED & CONSUMED
+  await assertSucceeds(
+    pairingRef.update({
+      status: "PAIRED",
+      pairingCode: "CONSUMED",
+      controllerDeviceId: "ctrl-uuid-0001",
+      controllerDeviceName: "Pixel Fold",
+      controllerOnline: true,
+      controllerLastSeenAt: new Date(Date.now() - 1000),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // 3. Target pushes telemetry & increments reconnectCount
+  await assertSucceeds(
+    pairingRef.update({
+      targetOnline: true,
+      targetLastSeenAt: new Date(Date.now() - 500),
+      targetBatteryPct: 82,
+      targetCharging: true,
+      targetNetworkType: "CELLULAR",
+      targetTorchOn: true,
+      targetVolumePct: 75,
+      targetRinging: false,
+      targetAccessibilityEnabled: true,
+      reconnectCount: 2,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // 4. Reject shadow field or future timestamp or re-claiming already PAIRED pairing
+  await assertFails(
+    pairingRef.update({
+      status: "WAITING",
+      pairingCode: "NEW123",
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+  await assertFails(
+    pairingRef.update({
+      ghostAdminFlag: true,
+      targetOnline: true,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+  await assertFails(
+    pairingRef.update({
+      targetOnline: true,
+      updatedAt: new Date(Date.now() + 60000),
+    })
+  );
+
+  // 5. Unpair transitions to terminal UNPAIRED state; subsequent updates must fail
+  await assertSucceeds(
+    pairingRef.update({
+      status: "UNPAIRED",
+      pairingCode: "CONSUMED",
+      controllerOnline: false,
+      targetOnline: false,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(
+    pairingRef.update({
+      targetOnline: true,
+      updatedAt: new Date(Date.now() - 50),
+    })
+  );
+});
+
+test("Cross-user isolation blocks Bob from reading, querying, claiming, or sending commands to Alice pairing", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+
+  await assertSucceeds(aliceDb.collection("pairings").doc("pair_alice").set(validPairingPayload(ALICE_UID)));
+
+  await assertFails(bobDb.collection("pairings").doc("pair_alice").get());
+  await assertFails(bobDb.collection("pairings").where("ownerUid", "==", ALICE_UID).get());
+  await assertFails(bobDb.collection("pairings").get());
+  await assertFails(
+    bobDb.collection("pairings").doc("pair_alice").update({
+      status: "PAIRED",
+      pairingCode: "CONSUMED",
+      controllerDeviceId: "bob-ctrl-1",
+      controllerDeviceName: "Bob Phone",
+      controllerOnline: true,
+      controllerLastSeenAt: new Date(Date.now() - 1000),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    bobDb.collection("pairings").doc("pair_alice").collection("commands").doc("cmd_evil").set({
+      ownerUid: ALICE_UID,
+      pairingId: "pair_alice",
+      senderDeviceId: "bob-ctrl-1",
+      targetDeviceId: "target-uuid-0001",
+      action: "TORCH_ON",
+      status: "PENDING",
+      createdAt: new Date(Date.now() - 1000),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+});
+
+test("Commands and Events enforce PAIRED parent, valid actions, terminal ACKED locking, and filtered queries", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const pairingRef = aliceDb.collection("pairings").doc("pair_cmd_test");
+  await assertSucceeds(pairingRef.set(validPairingPayload(ALICE_UID)));
+
+  // Cannot dispatch command while pairing is still WAITING
+  await assertFails(
+    pairingRef.collection("commands").doc("cmd_early").set({
+      ownerUid: ALICE_UID,
+      pairingId: "pair_cmd_test",
+      senderDeviceId: "ctrl-uuid-0001",
+      targetDeviceId: "target-uuid-0001",
+      action: "PING",
+      status: "PENDING",
+      createdAt: new Date(Date.now() - 1000),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Pair first
+  await assertSucceeds(
+    pairingRef.update({
+      status: "PAIRED",
+      pairingCode: "CONSUMED",
+      controllerDeviceId: "ctrl-uuid-0001",
+      controllerDeviceName: "Pixel Fold",
+      controllerOnline: true,
+      controllerLastSeenAt: new Date(Date.now() - 1000),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Dispatch valid command
+  const cmdRef = pairingRef.collection("commands").doc("cmd_1");
+  await assertSucceeds(
+    cmdRef.set({
+      ownerUid: ALICE_UID,
+      pairingId: "pair_cmd_test",
+      senderDeviceId: "ctrl-uuid-0001",
+      targetDeviceId: "target-uuid-0001",
+      action: "TORCH_ON",
+      status: "PENDING",
+      createdAt: new Date(Date.now() - 1000),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Filtered Kotlin query succeeds; unfiltered list fails
+  await assertSucceeds(
+    pairingRef.collection("commands").where("ownerUid", "==", ALICE_UID).get()
+  );
+  await assertFails(pairingRef.collection("commands").get());
+
+  // Target acknowledges command (PENDING -> ACKED)
+  await assertSucceeds(
+    cmdRef.update({
+      status: "ACKED",
+      resultMessage: "Flashlight enabled",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Terminal ACKED command cannot be mutated again
+  await assertFails(
+    cmdRef.update({
+      status: "FAILED",
+      resultMessage: "Tampered",
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Append-only ConnectionEvent create succeeds, update fails
+  const evtRef = pairingRef.collection("events").doc("evt_1");
+  await assertSucceeds(
+    evtRef.set({
+      ownerUid: ALICE_UID,
+      pairingId: "pair_cmd_test",
+      deviceId: "target-uuid-0001",
+      eventType: "BOOT_RECOVERY",
+      detail: "Auto-reconnected after device reboot",
+      createdAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(evtRef.update({ detail: "Tampered" }));
+  await assertSucceeds(
+    pairingRef.collection("events").where("ownerUid", "==", ALICE_UID).get()
+  );
+});

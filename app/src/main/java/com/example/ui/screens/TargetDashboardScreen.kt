@@ -1,0 +1,539 @@
+package com.example.ui.screens
+
+import android.Manifest
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.Autorenew
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DoNotDisturbOn
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.example.data.PairingStore
+import com.example.model.MqttConnectionPhase
+import com.example.model.TargetLocalIdentity
+import com.example.system.PulseAccessibilityService
+import com.example.system.TargetServiceRuntimeState
+import com.example.ui.components.AnimatedPulseBeacon
+import com.example.ui.components.CommandStatusBadge
+import com.example.ui.components.QrCodeMatrixCard
+import com.example.ui.components.TelemetryChip
+import com.example.ui.components.formatTimestampShort
+import com.example.ui.theme.AmberReconnect
+import com.example.ui.theme.CrimsonAlert
+import com.example.ui.theme.EmeraldSignal
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TargetDashboardScreen(
+    identity: TargetLocalIdentity,
+    serviceRuntime: TargetServiceRuntimeState,
+    onForceReconnect: () -> Unit,
+    onUpdateTargetIdentity: (deviceId: String, secretPin: String, displayName: String) -> Unit,
+    onRegenerateIdentity: () -> Unit,
+    onOpenTermuxGuide: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var copiedText by remember { mutableStateOf(false) }
+    var showCustomizeDialog by remember { mutableStateOf(false) }
+
+    var hasNotificationPermission by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+        )
+    }
+
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    var hasLocationPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    var hasMicPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val notificationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotificationPermission = granted
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+        if (granted) onForceReconnect()
+    }
+
+    val micLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasMicPermission = granted
+        if (granted) onForceReconnect()
+    }
+
+    val locationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasLocationPermission = granted
+    }
+
+    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+    val dndGranted = nm?.isNotificationPolicyAccessGranted ?: false
+    val accessibilityEnabled = PulseAccessibilityService.isServiceEnabled(context)
+    val mqttConnected = serviceRuntime.mqttStatus.phase == MqttConnectionPhase.CONNECTED
+    val qrPayload = remember(identity.deviceId, identity.secretPin, identity.displayName) {
+        PairingStore.buildQrPayload(identity.deviceId, identity.secretPin, identity.displayName)
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 640.dp)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // 1. Target QR & Permanent Credentials Card
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            AnimatedPulseBeacon(
+                                isOnline = mqttConnected,
+                                isReconnecting = !mqttConnected
+                            )
+                            Column {
+                                Text(
+                                    text = if (mqttConnected) "Target Online & Armed" else "Auto-Reconnecting...",
+                                    style = MaterialTheme.typography.titleLarge
+                                )
+                                Text(
+                                    text = serviceRuntime.mqttStatus.statusDetail,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (mqttConnected) EmeraldSignal else AmberReconnect
+                                )
+                            }
+                        }
+                        FilledTonalButton(
+                            onClick = onForceReconnect,
+                            modifier = Modifier.height(44.dp)
+                        ) {
+                            Icon(Icons.Rounded.Autorenew, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text("Sync")
+                        }
+                    }
+
+                    QrCodeMatrixCard(payload = qrPayload)
+
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Device_ID", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    text = identity.deviceId,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.testTag("target_device_id_value")
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Secret_PIN", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    text = identity.secretPin,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.testTag("target_secret_pin_value")
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                clipboard.setText(
+                                    AnnotatedString("Device_ID: ${identity.deviceId}\nSecret_PIN: ${identity.secretPin}")
+                                )
+                                copiedText = true
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(if (copiedText) "Copied" else "Copy")
+                        }
+                        OutlinedButton(
+                            onClick = { showCustomizeDialog = true },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text("Edit ID/PIN")
+                        }
+                        OutlinedButton(
+                            onClick = onRegenerateIdentity,
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Regenerate ID and PIN", modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        TelemetryChip(
+                            icon = Icons.Rounded.CheckCircle,
+                            label = if (serviceRuntime.running) "START_STICKY • 5s Heartbeat" else "Starting FGS",
+                            accentColor = EmeraldSignal
+                        )
+                        TelemetryChip(
+                            icon = Icons.Rounded.PowerSettingsNew,
+                            label = "BOOT_COMPLETED Armed",
+                            accentColor = MaterialTheme.colorScheme.primary
+                        )
+                        TelemetryChip(
+                            icon = Icons.Rounded.Wifi,
+                            label = serviceRuntime.networkTransport.name,
+                            accentColor = MaterialTheme.colorScheme.secondary
+                        )
+                        if (serviceRuntime.liveStreaming) {
+                            TelemetryChip(
+                                icon = Icons.Rounded.Videocam,
+                                label = if (serviceRuntime.streamAudioActive) {
+                                    "LIVE ${serviceRuntime.streamLens.label} + Mic"
+                                } else {
+                                    "LIVE ${serviceRuntime.streamLens.label}"
+                                },
+                                accentColor = CrimsonAlert
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Readiness, Permissions & Termux Card
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("Target Capabilities & Survival", style = MaterialTheme.typography.titleLarge)
+
+                    if (!hasNotificationPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        PermissionActionRow(
+                            title = "Silent Service Notification",
+                            subtitle = "Keeps ForegroundService alive on Android 13+.",
+                            buttonText = "Allow",
+                            icon = Icons.Rounded.NotificationsActive,
+                            onClick = { notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                        )
+                    }
+
+                    if (!hasCameraPermission) {
+                        PermissionActionRow(
+                            title = "Camera Snapshots & Live Stream",
+                            subtitle = "Allow Camera access to stream live video or capture Front/Back snaps.",
+                            buttonText = "Grant",
+                            icon = Icons.Rounded.CameraAlt,
+                            onClick = { cameraLauncher.launch(Manifest.permission.CAMERA) }
+                        )
+                    }
+
+                    if (!hasMicPermission) {
+                        PermissionActionRow(
+                            title = "Live Stream Microphone Audio",
+                            subtitle = "Optional • Allow Microphone access to stream live audio with camera.",
+                            buttonText = "Grant",
+                            icon = Icons.Rounded.Mic,
+                            onClick = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+                        )
+                    }
+
+                    if (!hasLocationPermission) {
+                        PermissionActionRow(
+                            title = "On-Demand Lost-Phone Location",
+                            subtitle = "Optional • Coarse location reported only when Locate is tapped.",
+                            buttonText = "Allow",
+                            icon = Icons.Rounded.LocationOn,
+                            onClick = { locationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION) }
+                        )
+                    }
+
+                    if (!dndGranted) {
+                        PermissionActionRow(
+                            title = "Ring / Vibrate / Silent Toggle",
+                            subtitle = "Optional • Grant Do Not Disturb access to switch Silent mode.",
+                            buttonText = "Enable",
+                            icon = Icons.Rounded.DoNotDisturbOn,
+                            onClick = {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                )
+                            }
+                        )
+                    }
+
+                    PermissionActionRow(
+                        title = "Remote System Navigation",
+                        subtitle = if (accessibilityEnabled) {
+                            "Enabled • Back, Home, Recents & Lock ready."
+                        } else {
+                            "Optional • Enable in Accessibility Settings for Back/Home/Lock."
+                        },
+                        buttonText = if (accessibilityEnabled) "Manage" else "Enable",
+                        icon = Icons.Rounded.AccessibilityNew,
+                        onClick = {
+                            context.startActivity(
+                                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        }
+                    )
+
+                    OutlinedButton(
+                        onClick = onOpenTermuxGuide,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text("Termux:Boot Script & config.json")
+                    }
+                }
+            }
+
+            // 3. Incoming Command Feed
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("Incoming Commands", style = MaterialTheme.typography.titleLarge)
+                    if (serviceRuntime.recentCommands.isEmpty()) {
+                        Text(
+                            text = "Listening on pulselink/v1/${identity.deviceId}/cmd",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        serviceRuntime.recentCommands.take(10).forEach { cmd ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(cmd.action.title, style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        text = cmd.resultMessage,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Column(horizontalAlignment = Alignment.End) {
+                                    CommandStatusBadge(cmd.status)
+                                    Text(
+                                        text = formatTimestampShort(cmd.timestampMs),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCustomizeDialog) {
+        CustomizeTargetCredentialsDialog(
+            currentDeviceId = identity.deviceId,
+            currentPin = identity.secretPin,
+            currentName = identity.displayName,
+            onSave = { id, pin, name ->
+                onUpdateTargetIdentity(id, pin, name)
+                showCustomizeDialog = false
+            },
+            onDismiss = { showCustomizeDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun PermissionActionRow(
+    title: String,
+    subtitle: String,
+    buttonText: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(modifier = Modifier.size(8.dp))
+        Button(
+            onClick = onClick,
+            modifier = Modifier.height(46.dp)
+        ) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.size(6.dp))
+            Text(buttonText)
+        }
+    }
+}

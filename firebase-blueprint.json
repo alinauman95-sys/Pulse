@@ -1,0 +1,265 @@
+{
+  "entities": {
+    "DevicePairing": {
+      "title": "DevicePairing",
+      "description": "Persistent one-time pairing record linking a Controller Android device and a Target Android device across restarts, network drops, and reboots.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this device pairing."
+        },
+        "pairingCode": {
+          "type": "string",
+          "description": "One-time 6-character pairing code while WAITING; set to CONSUMED once paired."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["WAITING", "PAIRED", "UNPAIRED"],
+          "description": "Lifecycle state of the persistent pairing."
+        },
+        "targetDeviceId": {
+          "type": "string",
+          "description": "Persistent local UUID of the Target Android phone."
+        },
+        "targetDeviceName": {
+          "type": "string",
+          "description": "Human-readable model/name of the Target phone."
+        },
+        "controllerDeviceId": {
+          "type": "string",
+          "description": "Persistent local UUID of the paired Controller phone."
+        },
+        "controllerDeviceName": {
+          "type": "string",
+          "description": "Human-readable model/name of the Controller phone."
+        },
+        "controllerOnline": {
+          "type": "boolean",
+          "description": "Whether the Controller session is currently active."
+        },
+        "controllerLastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last Controller heartbeat (FieldValue.serverTimestamp())."
+        },
+        "targetOnline": {
+          "type": "boolean",
+          "description": "Whether the Target foreground listener is currently online."
+        },
+        "targetLastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last Target heartbeat (FieldValue.serverTimestamp())."
+        },
+        "targetBatteryPct": {
+          "type": "integer",
+          "description": "Target battery percentage (0-100)."
+        },
+        "targetCharging": {
+          "type": "boolean",
+          "description": "Whether the Target device is currently charging."
+        },
+        "targetNetworkType": {
+          "type": "string",
+          "enum": ["WIFI", "CELLULAR", "ETHERNET", "OFFLINE"],
+          "description": "Current active network transport on the Target device."
+        },
+        "targetTorchOn": {
+          "type": "boolean",
+          "description": "Current flashlight/torch state on the Target device."
+        },
+        "targetVolumePct": {
+          "type": "integer",
+          "description": "Target media volume percentage (0-100)."
+        },
+        "targetRinging": {
+          "type": "boolean",
+          "description": "Whether the Target device find-phone alarm is actively ringing."
+        },
+        "targetAccessibilityEnabled": {
+          "type": "boolean",
+          "description": "Whether the optional PulseLink Accessibility Service is active on the Target device."
+        },
+        "reconnectCount": {
+          "type": "integer",
+          "description": "Total automatic reconnections completed after drops or reboots."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "pairingCode",
+        "status",
+        "targetDeviceId",
+        "targetDeviceName",
+        "controllerOnline",
+        "targetOnline",
+        "targetLastSeenAt",
+        "targetBatteryPct",
+        "targetCharging",
+        "targetNetworkType",
+        "targetTorchOn",
+        "targetVolumePct",
+        "targetRinging",
+        "targetAccessibilityEnabled",
+        "reconnectCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RemoteCommand": {
+      "title": "RemoteCommand",
+      "description": "Command dispatched from Controller phone to Target phone over persistent pairing channel.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Denormalized authenticated UID owning the parent pairing."
+        },
+        "pairingId": {
+          "type": "string",
+          "description": "Parent pairing document ID."
+        },
+        "senderDeviceId": {
+          "type": "string",
+          "description": "Controller device ID issuing the command."
+        },
+        "targetDeviceId": {
+          "type": "string",
+          "description": "Target device ID expected to execute the command."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "MEDIA_PLAY_PAUSE",
+            "MEDIA_NEXT",
+            "MEDIA_PREV",
+            "VOLUME_UP",
+            "VOLUME_DOWN",
+            "VOLUME_SET",
+            "TORCH_ON",
+            "TORCH_OFF",
+            "FIND_RING_START",
+            "FIND_RING_STOP",
+            "CLIPBOARD_PUSH",
+            "OPEN_URL",
+            "NAV_BACK",
+            "NAV_HOME",
+            "NAV_RECENTS",
+            "NAV_NOTIFICATIONS",
+            "NAV_LOCK",
+            "PING"
+          ],
+          "description": "Remote command identifier."
+        },
+        "payload": {
+          "type": "string",
+          "description": "Optional command payload (volume level, clipboard text, or URL)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "EXECUTING", "ACKED", "FAILED"],
+          "description": "Execution status on Target device."
+        },
+        "resultMessage": {
+          "type": "string",
+          "description": "Execution acknowledgment or diagnostic message."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Execution update server timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "pairingId",
+        "senderDeviceId",
+        "targetDeviceId",
+        "action",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ConnectionEvent": {
+      "title": "ConnectionEvent",
+      "description": "Immutable audit event tracking pairing, network drops, automatic reconnections, and boot recovery.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Denormalized authenticated UID owning the parent pairing."
+        },
+        "pairingId": {
+          "type": "string",
+          "description": "Parent pairing document ID."
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "Device ID reporting the lifecycle event."
+        },
+        "eventType": {
+          "type": "string",
+          "enum": [
+            "PAIRED",
+            "RECONNECTED",
+            "NETWORK_DROP",
+            "NETWORK_RESTORED",
+            "BOOT_RECOVERY",
+            "SERVICE_STARTED",
+            "COMMAND_EXECUTED",
+            "COMMAND_FAILED"
+          ],
+          "description": "Lifecycle event category."
+        },
+        "detail": {
+          "type": "string",
+          "description": "Human-readable diagnostic detail."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Event server timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "pairingId",
+        "deviceId",
+        "eventType",
+        "detail",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/pairings/{pairingId}": {
+      "schema": { "$ref": "#/entities/DevicePairing" },
+      "description": "Persistent one-time pairings and live target telemetry."
+    },
+    "/pairings/{pairingId}/commands/{commandId}": {
+      "schema": { "$ref": "#/entities/RemoteCommand" },
+      "description": "Real-time remote control command queue for a pairing."
+    },
+    "/pairings/{pairingId}/events/{eventId}": {
+      "schema": { "$ref": "#/entities/ConnectionEvent" },
+      "description": "Persistent connection, drop, and auto-reconnection event log."
+    }
+  }
+}

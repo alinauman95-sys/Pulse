@@ -1,0 +1,1209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B0F17" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>PulseLink Controller</title>
+  <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #131a26;
+      --surface-2: #1a2333;
+      --border: #263248;
+      --text: #eef4ff;
+      --muted: #8ea0bd;
+      --cyan: #22d3ee;
+      --teal: #2dd4bf;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #f43f5e;
+      --radius: 18px;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+    }
+    .app-shell {
+      max-width: 680px;
+      margin: 0 auto;
+      padding: env(safe-area-inset-top, 12px) 14px 36px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 2px 14px;
+      position: sticky;
+      top: 0;
+      background: rgba(11, 15, 23, 0.9);
+      backdrop-filter: blur(12px);
+      z-index: 20;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--amber);
+      box-shadow: 0 0 12px var(--amber);
+    }
+    .brand-dot.online { background: var(--green); box-shadow: 0 0 12px var(--green); }
+    .brand-dot.offline { background: var(--red); box-shadow: 0 0 12px var(--red); }
+    .brand h1 { font-size: 18px; margin: 0; font-weight: 700; letter-spacing: -0.02em; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .card-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .muted { color: var(--muted); font-size: 13px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .row { display: flex; gap: 10px; align-items: center; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .chip.green { color: var(--green); border-color: rgba(16, 185, 129, 0.35); }
+    .chip.amber { color: var(--amber); border-color: rgba(245, 158, 11, 0.35); }
+    .chip.red { color: var(--red); border-color: rgba(244, 63, 94, 0.35); }
+    .chip.cyan { color: var(--cyan); border-color: rgba(34, 211, 238, 0.35); }
+    input, textarea, select {
+      width: 100%;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      font-size: 14px;
+      outline: none;
+    }
+    input:focus, textarea:focus { border-color: var(--cyan); }
+    button {
+      border: 0;
+      border-radius: 13px;
+      min-height: 46px;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      color: var(--text);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      transition: transform 0.08s ease, opacity 0.15s ease;
+    }
+    button:active { transform: scale(0.97); }
+    button.primary {
+      background: linear-gradient(135deg, var(--cyan), var(--teal));
+      color: #06131c;
+      border: 0;
+    }
+    button.danger {
+      background: rgba(244, 63, 94, 0.18);
+      color: #fda4af;
+      border-color: rgba(244, 63, 94, 0.45);
+    }
+    button.warn {
+      background: rgba(245, 158, 11, 0.18);
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.45);
+    }
+    button.active {
+      background: rgba(34, 211, 238, 0.2);
+      color: var(--cyan);
+      border-color: var(--cyan);
+    }
+    button.small { min-height: 36px; padding: 6px 10px; font-size: 12px; border-radius: 10px; }
+    input[type="range"] {
+      padding: 0;
+      height: 36px;
+      accent-color: var(--cyan);
+      background: transparent;
+      border: 0;
+    }
+    .terminal {
+      background: #06090f;
+      border: 1px solid #1e293b;
+      border-radius: 12px;
+      padding: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      color: #a5f3fc;
+      max-height: 220px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .photo-box {
+      position: relative;
+      width: 100%;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: #06090f;
+      margin-top: 10px;
+      display: none;
+    }
+    .photo-box img { width: 100%; display: block; object-fit: contain; max-height: 360px; }
+    .live-overlay {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      background: rgba(244, 63, 94, 0.92);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 8px;
+      border-radius: 8px;
+      letter-spacing: 0.04em;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .hidden { display: none !important; }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(4, 7, 12, 0.82);
+      backdrop-filter: blur(6px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 50;
+    }
+    .modal-panel {
+      width: 100%;
+      max-width: 440px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 18px;
+      max-height: 88vh;
+      overflow-y: auto;
+    }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #1e293b;
+      color: var(--text);
+      border: 1px solid var(--cyan);
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      z-index: 90;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+    }
+    .qr-video {
+      width: 100%;
+      border-radius: 14px;
+      background: #000;
+      max-height: 280px;
+      object-fit: cover;
+    }
+  </style>
+</head>
+<body>
+<div class="app-shell">
+  <header>
+    <div class="brand">
+      <div id="headerDot" class="brand-dot"></div>
+      <div>
+        <h1>PulseLink</h1>
+        <div id="headerSubtitle" class="muted mono">MQTT WSS • Auto-Reconnect</div>
+      </div>
+    </div>
+    <button id="devicesMenuBtn" class="small" type="button">Devices / Unpair</button>
+  </header>
+
+  <!-- SCREEN 1: ONE-TIME PAIRING SCREEN -->
+  <section id="pairingView" class="hidden">
+    <div class="card">
+      <div class="card-title">
+        <span>Pair New Device (One-Time Setup)</span>
+        <span class="chip cyan">Auto-Login</span>
+      </div>
+      <p class="muted" style="margin-top:0">
+        Enter your Target phone's <span class="mono">Device_ID</span> and <span class="mono">Secret_PIN</span> once or scan its QR code. Every future launch opens straight into the Control Dashboard.
+      </p>
+      <div style="display:flex;flex-direction:column;gap:10px;">
+        <button id="openQrBtn" type="button">Scan Target QR Code</button>
+        <input id="pairDeviceId" placeholder="Device_ID (e.g. PL-8F3A9C21)" autocomplete="off" />
+        <div class="grid-2">
+          <input id="pairSecretPin" type="password" placeholder="Secret_PIN" autocomplete="off" />
+          <input id="pairDisplayName" placeholder="Nickname (Desk Phone)" autocomplete="off" />
+        </div>
+        <button id="savePairBtn" class="primary" type="button">Save &amp; Open Control Dashboard</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCREEN 2: PERSISTENT CONTROL DASHBOARD -->
+  <main id="dashboardView" class="hidden">
+    <!-- Live Status Card -->
+    <section class="card">
+      <div class="card-title">
+        <div>
+          <div id="targetTitle" style="font-size:18px;font-weight:700;">Target Device</div>
+          <div id="targetIdLabel" class="muted mono">ID: --</div>
+        </div>
+        <button id="pingBtn" class="small" type="button">Ping</button>
+      </div>
+      <div class="chips" style="margin-bottom:10px;">
+        <span id="presenceBadge" class="chip amber">Connecting...</span>
+        <span id="batteryBadge" class="chip">Battery: --%</span>
+        <span id="networkBadge" class="chip cyan">Network: --</span>
+        <span id="ringerBadge" class="chip">Ringer: --</span>
+      </div>
+      <div id="brokerDetail" class="muted mono">Broker: wss://broker.hivemq.com:8884/mqtt</div>
+    </section>
+
+    <!-- Hardware Controls -->
+    <section class="card">
+      <div class="card-title">
+        <span>Hardware Controls</span>
+        <span id="volumeLabel" class="chip cyan">Vol 50%</span>
+      </div>
+      <div class="grid-2" style="margin-bottom:10px;">
+        <button id="torchBtn" type="button">Flashlight OFF</button>
+        <button id="alarmBtn" class="danger" type="button">Loud Find Alarm</button>
+      </div>
+      <div class="row" style="margin-bottom:10px;">
+        <button id="volDownBtn" class="small" type="button">Vol -</button>
+        <input id="volumeSlider" type="range" min="0" max="100" value="50" />
+        <button id="volUpBtn" class="small" type="button">Vol +</button>
+      </div>
+      <div class="grid-3" style="margin-bottom:10px;">
+        <button id="modeNormalBtn" type="button">Ring</button>
+        <button id="modeVibrateBtn" type="button">Vibrate</button>
+        <button id="modeSilentBtn" type="button">Silent</button>
+      </div>
+      <div class="row">
+        <input id="vibratePattern" value="350,150,500" placeholder="Pattern ms (e.g. 300,150,500)" />
+        <button id="vibrateBtn" class="small" style="white-space:nowrap;" type="button">Vibrate Pulse</button>
+      </div>
+    </section>
+
+    <!-- Media, TTS, Clipboard, URL -->
+    <section class="card">
+      <div class="card-title"><span>Actions, TTS, Clipboard &amp; Links</span></div>
+      <div class="grid-3" style="margin-bottom:10px;">
+        <button id="mediaPrevBtn" type="button">Prev</button>
+        <button id="mediaPlayBtn" class="primary" type="button">Play / Pause</button>
+        <button id="mediaNextBtn" type="button">Next</button>
+      </div>
+      <div class="row" style="margin-bottom:10px;">
+        <input id="ttsInput" placeholder="Speak text aloud on Target phone..." />
+        <button id="ttsSendBtn" class="small" type="button">Speak</button>
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <input id="clipboardInput" placeholder="Text to copy or https:// YouTube URL..." />
+      </div>
+      <div class="grid-3">
+        <button id="clipPushBtn" class="small" type="button">Push Clip</button>
+        <button id="clipPullBtn" class="small" type="button">Pull Clip</button>
+        <button id="openUrlBtn" class="small" type="button">Open URL</button>
+      </div>
+      <div id="pulledClipBox" class="muted mono" style="margin-top:8px;word-break:break-word;"></div>
+    </section>
+
+    <!-- Phone Call & SMS -->
+    <section class="card">
+      <div class="card-title"><span>Phone Call &amp; SMS</span></div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <input id="phoneNumberInput" type="tel" placeholder="Phone number (e.g. +15551234567)" />
+        <input id="smsBodyInput" placeholder="SMS message text..." />
+        <div class="grid-2">
+          <button id="callBtn" type="button">Trigger Call</button>
+          <button id="smsBtn" type="button">Send SMS</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live Camera & Audio Stream -->
+    <section class="card">
+      <div class="card-title">
+        <span>Live Camera &amp; Audio</span>
+        <span id="photoMeta" class="muted mono">Idle</span>
+      </div>
+      <div class="chips" style="margin-bottom:10px;">
+        <span id="videoStreamBadge" class="chip">VIDEO IDLE</span>
+        <span id="audioStreamBadge" class="chip">AUDIO READY</span>
+      </div>
+      <div class="grid-2" style="margin-bottom:10px;">
+        <button id="startStreamBtn" class="primary" type="button">Start Live Stream</button>
+        <button id="stopStreamBtn" class="danger" type="button" disabled>Stop Live Stream</button>
+      </div>
+      <div class="grid-3" style="margin-bottom:10px;">
+        <button id="toggleLensBtn" class="small" type="button">Cam: Back</button>
+        <button id="toggleAudioMuteBtn" class="small" type="button">Audio On</button>
+        <button id="toggleQualityBtn" class="small" type="button">Low Data</button>
+      </div>
+      <div id="streamStatusMsg" class="muted mono" style="margin-bottom:10px;">Ready for live stream or snapshot</div>
+      <div id="photoBox" class="photo-box">
+        <span id="liveOverlayBadge" class="live-overlay hidden">LIVE</span>
+        <img id="capturedPhoto" alt="Live camera or captured snapshot from Target device" />
+      </div>
+      <div class="grid-2" style="margin-top:10px;">
+        <button id="snapBackBtn" type="button">Capture Back Cam</button>
+        <button id="snapFrontBtn" type="button">Capture Front Cam</button>
+      </div>
+    </section>
+
+    <!-- Termux / Shell Executor -->
+    <section class="card">
+      <div class="card-title">
+        <span>Termux / Shell Executor</span>
+        <button id="clearShellBtn" class="small" type="button">Clear</button>
+      </div>
+      <div class="chips" style="margin-bottom:8px;">
+        <button class="small quick-cmd" data-cmd="uname -a" type="button">uname -a</button>
+        <button class="small quick-cmd" data-cmd="uptime" type="button">uptime</button>
+        <button class="small quick-cmd" data-cmd="termux-battery-status" type="button">battery-json</button>
+        <button class="small quick-cmd" data-cmd="df -h" type="button">df -h</button>
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <input id="shellInput" class="mono" placeholder="Enter command (e.g. ls -la ~/pulselink)" />
+        <button id="shellRunBtn" class="primary small" type="button">Run</button>
+      </div>
+      <div id="shellOutput" class="terminal">$ Ready for signed command output...</div>
+    </section>
+
+    <!-- Command Ack Log -->
+    <section class="card">
+      <div class="card-title"><span>Live MQTT Ack &amp; Event Log</span></div>
+      <div id="eventLog" class="terminal" style="max-height:160px;color:#cbd5e1;">Waiting for MQTT telemetry...</div>
+    </section>
+  </main>
+</div>
+
+<!-- Saved Devices Modal -->
+<div id="devicesModal" class="modal-backdrop hidden">
+  <div class="modal-panel">
+    <div class="card-title">
+      <span>Saved Target Devices</span>
+      <button id="closeDevicesBtn" class="small" type="button">Close</button>
+    </div>
+    <div id="savedDevicesList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;"></div>
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <button id="addSecondDeviceBtn" class="primary" type="button">+ Pair Another Phone</button>
+      <button id="resetAllDevicesBtn" class="danger" type="button">Unpair &amp; Clear All Storage</button>
+    </div>
+  </div>
+</div>
+
+<!-- QR Scanner Modal -->
+<div id="qrModal" class="modal-backdrop hidden">
+  <div class="modal-panel">
+    <div class="card-title">
+      <span>Scan Target QR Code</span>
+      <button id="closeQrBtn" class="small" type="button">Close</button>
+    </div>
+    <video id="qrVideo" class="qr-video" playsinline muted></video>
+    <canvas id="qrCanvas" class="hidden"></canvas>
+    <p id="qrStatus" class="muted" style="margin-bottom:0;">Point camera at the QR code on Target phone...</p>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  // Register inline PWA manifest so mobile browsers can Install to Home Screen from single file
+  try {
+    const svgIcon = "data:image/svg+xml," + encodeURIComponent(
+      "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'><rect width='192' height='192' rx='40' fill='#0B0F17'/><circle cx='96' cy='96' r='54' fill='none' stroke='#22D3EE' stroke-width='12'/><circle cx='96' cy='96' r='18' fill='#2DD4BF'/></svg>"
+    );
+    const manifestObj = {
+      name: "PulseLink Controller",
+      short_name: "PulseLink",
+      start_url: ".",
+      display: "standalone",
+      background_color: "#0B0F17",
+      theme_color: "#0B0F17",
+      icons: [{ src: svgIcon, sizes: "192x192", type: "image/svg+xml" }]
+    };
+    const link = document.createElement("link");
+    link.rel = "manifest";
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(manifestObj)], { type: "application/manifest+json" }));
+    document.head.appendChild(link);
+  } catch (_) {}
+
+  const BROKER_URL = "wss://broker.hivemq.com:8884/mqtt";
+  const STORAGE_KEY = "pulselink_devices_v1";
+  const ACTIVE_KEY = "pulselink_active_target_v1";
+  const CLIENT_KEY = "pulselink_ctrl_client_v1";
+
+  const state = {
+    devices: [],
+    activeId: "",
+    clientId: "",
+    mqttClient: null,
+    telemetry: { torchOn: false, ringing: false, volumePct: 50, ringerMode: "NORMAL" },
+    presenceOnline: false,
+    presenceSource: "LWT",
+    lastHeartbeatMs: 0,
+    qrStream: null,
+    qrAnimId: null,
+    subscribedDeviceId: "",
+    streamLens: "BACK",
+    streamQuality: "LOW",
+    streamMuted: false,
+    streamVideoState: "IDLE",
+    streamAudioState: "IDLE",
+    streamFps: 0,
+    fpsWindowStart: 0,
+    fpsCount: 0,
+    audioCtx: null,
+    gainNode: null,
+    nextAudioPlayTime: 0
+  };
+
+  // G.711 mu-law 8-bit -> Float32 PCM decode lookup table (matches Android G711UlawCodec)
+  const ULAW_TABLE = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const u = (~i) & 0xff;
+    let t = ((u & 0x0f) << 3) + 0x84;
+    t <<= (u & 0x70) >> 4;
+    const pcm = (u & 0x80) ? (0x84 - t) : (t - 0x84);
+    ULAW_TABLE[i] = pcm / 32768.0;
+  }
+
+  function ensureAudioContext() {
+    if (!state.audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return null;
+      state.audioCtx = new Ctx();
+      state.gainNode = state.audioCtx.createGain();
+      state.gainNode.gain.value = state.streamMuted ? 0 : 1;
+      state.gainNode.connect(state.audioCtx.destination);
+      state.nextAudioPlayTime = 0;
+    }
+    if (state.audioCtx.state === "suspended") {
+      state.audioCtx.resume().catch(() => {});
+    }
+    if (state.gainNode) {
+      state.gainNode.gain.value = state.streamMuted ? 0 : 1;
+    }
+    return state.audioCtx;
+  }
+
+  function playUlawChunk(base64Str, sampleRate) {
+    if (state.streamMuted) return;
+    const ctx = ensureAudioContext();
+    if (!ctx || !state.gainNode) return;
+    try {
+      const bin = atob(base64Str);
+      const len = bin.length;
+      if (len === 0) return;
+      const rate = Math.max(8000, Math.min(16000, Number(sampleRate) || 8000));
+      const buffer = ctx.createBuffer(1, len, rate);
+      const ch = buffer.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        ch[i] = ULAW_TABLE[bin.charCodeAt(i) & 0xff];
+      }
+      const now = ctx.currentTime;
+      if (state.nextAudioPlayTime < now || state.nextAudioPlayTime > now + 0.75) {
+        state.nextAudioPlayTime = now + 0.05;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(state.gainNode);
+      src.start(state.nextAudioPlayTime);
+      state.nextAudioPlayTime += buffer.duration;
+    } catch (_) {}
+  }
+
+  function resetStreamPlayback() {
+    state.nextAudioPlayTime = 0;
+    state.fpsCount = 0;
+    state.fpsWindowStart = 0;
+    state.streamFps = 0;
+  }
+
+  const el = (id) => document.getElementById(id);
+
+  function showToast(msg) {
+    const t = el("toast");
+    t.textContent = msg;
+    t.classList.remove("hidden");
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => t.classList.add("hidden"), 2800);
+  }
+
+  function appendLog(line) {
+    const box = el("eventLog");
+    const ts = new Date().toLocaleTimeString();
+    const lines = (box.textContent || "").split("\n").filter(Boolean);
+    lines.unshift(`[${ts}] ${line}`);
+    box.textContent = lines.slice(0, 35).join("\n");
+  }
+
+  function randomId(prefix) {
+    const bytes = new Uint8Array(6);
+    crypto.getRandomValues(bytes);
+    return prefix + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function getOrCreateClientId() {
+    let cid = localStorage.getItem(CLIENT_KEY);
+    if (!cid) {
+      cid = randomId("pl_web_");
+      localStorage.setItem(CLIENT_KEY, cid);
+    }
+    return cid;
+  }
+
+  function loadStorage() {
+    state.clientId = getOrCreateClientId();
+    try {
+      state.devices = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+      if (!Array.isArray(state.devices)) state.devices = [];
+    } catch (_) {
+      state.devices = [];
+    }
+    state.activeId = localStorage.getItem(ACTIVE_KEY) || (state.devices[0]?.deviceId || "");
+  }
+
+  function persistStorage() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state.devices));
+    localStorage.setItem(ACTIVE_KEY, state.activeId);
+  }
+
+  function getActiveDevice() {
+    return state.devices.find((d) => d.deviceId === state.activeId) || state.devices[0] || null;
+  }
+
+  async function hmacSha256Hex(secret, message) {
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      "raw",
+      enc.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+    const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+    return Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function constantTimeEquals(a, b) {
+    const left = String(a || "").toLowerCase();
+    const right = String(b || "").toLowerCase();
+    if (left.length !== right.length || left.length === 0) return false;
+    let diff = 0;
+    for (let i = 0; i < left.length; i++) {
+      diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+    }
+    return diff === 0;
+  }
+
+  function parseQrText(raw) {
+    const txt = String(raw || "").trim();
+    if (txt.toLowerCase().startsWith("pulselink://")) {
+      const u = new URL(txt);
+      const id = (u.searchParams.get("id") || "").trim();
+      const pin = (u.searchParams.get("pin") || "").trim();
+      const name = (u.searchParams.get("name") || id).trim();
+      if (id.length >= 4 && pin.length >= 8) return { deviceId: id, secretPin: pin, displayName: name };
+    }
+    if (txt.startsWith("{")) {
+      const obj = JSON.parse(txt);
+      const id = String(obj.deviceId || obj.id || "").trim();
+      const pin = String(obj.secretPin || obj.pin || "").trim();
+      const name = String(obj.displayName || obj.name || id).trim();
+      if (id.length >= 4 && pin.length >= 8) return { deviceId: id, secretPin: pin, displayName: name };
+    }
+    return null;
+  }
+
+  function renderView() {
+    const active = getActiveDevice();
+    if (!active) {
+      el("pairingView").classList.remove("hidden");
+      el("dashboardView").classList.add("hidden");
+      disconnectMqtt();
+      return;
+    }
+    el("pairingView").classList.add("hidden");
+    el("dashboardView").classList.remove("hidden");
+    el("targetTitle").textContent = active.displayName || active.deviceId;
+    el("targetIdLabel").textContent = "ID: " + active.deviceId;
+    ensureMqttConnected(active);
+    refreshStatusBadges();
+  }
+
+  function disconnectMqtt() {
+    resetStreamPlayback();
+    state.streamVideoState = "IDLE";
+    state.streamAudioState = "IDLE";
+    if (state.mqttClient) {
+      try { state.mqttClient.end(true); } catch (_) {}
+      state.mqttClient = null;
+      state.subscribedDeviceId = "";
+    }
+  }
+
+  function ensureMqttConnected(target) {
+    if (state.mqttClient && state.subscribedDeviceId === target.deviceId) return;
+    disconnectMqtt();
+
+    const prefix = `pulselink/v1/${target.deviceId}`;
+    state.subscribedDeviceId = target.deviceId;
+    state.presenceOnline = false;
+    state.lastHeartbeatMs = 0;
+
+    const client = mqtt.connect(BROKER_URL, {
+      clientId: state.clientId,
+      clean: false,
+      keepalive: 30,
+      reconnectPeriod: 3000,
+      connectTimeout: 12000
+    });
+    state.mqttClient = client;
+
+    client.on("connect", (connack) => {
+      client.subscribe([
+        `${prefix}/presence`,
+        `${prefix}/telemetry`,
+        `${prefix}/ack`,
+        `${prefix}/media`
+      ], { qos: 1 });
+      el("brokerDetail").textContent = connack.sessionPresent
+        ? "Connected (Persistent Session Resumed)"
+        : "Connected to wss://broker.hivemq.com:8884/mqtt";
+      appendLog("MQTT connected (clean_session=false)");
+      refreshStatusBadges();
+    });
+
+    client.on("reconnect", () => {
+      el("brokerDetail").textContent = "Reconnecting every 3s to broker.hivemq.com:8884...";
+      refreshStatusBadges();
+    });
+
+    client.on("offline", () => {
+      el("brokerDetail").textContent = "Network/Broker offline • Waiting to auto-reconnect";
+      refreshStatusBadges();
+    });
+
+    client.on("message", async (topic, payloadBuf) => {
+      const current = getActiveDevice();
+      if (!current || topic.indexOf(`pulselink/v1/${current.deviceId}/`) !== 0) return;
+      let data;
+      try { data = JSON.parse(payloadBuf.toString()); } catch (_) { return; }
+
+      if (topic.endsWith("/presence")) {
+        state.presenceOnline = String(data.status || "").toUpperCase() === "ONLINE";
+        state.presenceSource = data.source || "LWT";
+        if (state.presenceOnline) state.lastHeartbeatMs = Date.now();
+        appendLog(`Presence -> ${data.status} (${state.presenceSource})`);
+        refreshStatusBadges();
+      } else if (topic.endsWith("/telemetry")) {
+        const displayName = String(data.displayName || "");
+        const ringerMode = String(data.ringerMode || "NORMAL");
+        const canonical = `${data.deviceId}|${displayName}|${data.batteryPct}|${data.charging}|${data.network}|${data.torchOn}|${data.volumePct}|${data.ringing}|${ringerMode}|${data.accessibilityEnabled}|${data.ts}`;
+        const expectedSig = await hmacSha256Hex(current.secretPin, canonical);
+        if (!constantTimeEquals(expectedSig, data.sig)) return;
+        state.telemetry = {
+          batteryPct: data.batteryPct ?? 100,
+          charging: Boolean(data.charging),
+          network: data.network || "WIFI",
+          torchOn: Boolean(data.torchOn),
+          volumePct: Number(data.volumePct ?? 50),
+          ringing: Boolean(data.ringing),
+          ringerMode: ringerMode
+        };
+        state.presenceOnline = true;
+        state.lastHeartbeatMs = Date.now();
+        if (displayName) el("targetTitle").textContent = displayName;
+        refreshStatusBadges();
+      } else if (topic.endsWith("/ack")) {
+        const tsNum = Number(data.ts || 0);
+        if (!Number.isFinite(tsNum) || Math.abs(Date.now() - tsNum) > 300000) return;
+        const canonical = `${data.id}|${data.action}|${data.status}|${data.message}|${data.ts}`;
+        const expectedSig = await hmacSha256Hex(current.secretPin, canonical);
+        if (!constantTimeEquals(expectedSig, data.sig)) return;
+        appendLog(`${data.action} [${data.status}]: ${data.message}`);
+        if (data.action === "CLIPBOARD_PULL" && data.status === "ACKED") {
+          el("pulledClipBox").textContent = "Target Clipboard: " + (data.extra || data.message);
+        }
+        if (data.action === "SHELL_EXEC") {
+          const term = el("shellOutput");
+          term.textContent = `$ ${data.message}\n` + (data.extra || "");
+        }
+      } else if (topic.endsWith("/media")) {
+        const tsNum = Number(data.ts || 0);
+        if (!Number.isFinite(tsNum) || Math.abs(Date.now() - tsNum) > 300000) return;
+        const canonical = `${data.id}|${data.kind}|${data.ts}`;
+        const expectedSig = await hmacSha256Hex(current.secretPin, canonical);
+        if (!constantTimeEquals(expectedSig, data.sig)) return;
+        if (data.kind === "PHOTO" && typeof data.base64 === "string" && data.base64.length <= 1400000 && /^[A-Za-z0-9+/=]+$/.test(data.base64)) {
+          el("capturedPhoto").src = "data:image/jpeg;base64," + data.base64;
+          el("photoBox").style.display = "block";
+          el("liveOverlayBadge").classList.add("hidden");
+          el("photoMeta").textContent = `${data.lens || "CAM"} • ${new Date().toLocaleTimeString()}`;
+          appendLog("Received Base64 camera snapshot");
+        } else if (data.kind === "VIDEO_FRAME" && typeof data.base64 === "string" && data.base64.length <= 600000 && /^[A-Za-z0-9+/=]+$/.test(data.base64)) {
+          const nowMs = Date.now();
+          if (!state.fpsWindowStart) state.fpsWindowStart = nowMs;
+          state.fpsCount += 1;
+          if (nowMs - state.fpsWindowStart >= 1000) {
+            state.streamFps = state.fpsCount;
+            state.fpsCount = 0;
+            state.fpsWindowStart = nowMs;
+          }
+          state.streamVideoState = "STREAMING";
+          el("capturedPhoto").src = "data:image/jpeg;base64," + data.base64;
+          el("photoBox").style.display = "block";
+          el("liveOverlayBadge").textContent = `LIVE • ${data.lens || state.streamLens} • ${data.h || 240}p`;
+          el("liveOverlayBadge").classList.remove("hidden");
+          el("photoMeta").textContent = `Stream ${state.streamFps || 1} fps`;
+          refreshStreamBadges();
+        } else if (data.kind === "AUDIO_CHUNK" && data.codec === "ULAW8" && typeof data.base64 === "string" && data.base64.length <= 64000 && /^[A-Za-z0-9+/=]+$/.test(data.base64)) {
+          const streamActive = state.streamVideoState === "STREAMING" || state.streamVideoState === "STARTING";
+          if (streamActive && !state.streamMuted) {
+            if (state.streamAudioState !== "STREAMING") {
+              state.streamAudioState = "STREAMING";
+              refreshStreamBadges();
+            }
+            playUlawChunk(data.base64, data.sampleRate);
+          }
+        } else if (data.kind === "STREAM_STATUS") {
+          state.streamVideoState = String(data.videoState || "IDLE").toUpperCase();
+          state.streamAudioState = String(data.audioState || "IDLE").toUpperCase();
+          if (state.streamVideoState === "STOPPED" || state.streamVideoState === "ERROR") {
+            resetStreamPlayback();
+            el("liveOverlayBadge").classList.add("hidden");
+          }
+          if (data.message) {
+            el("streamStatusMsg").textContent = String(data.message).slice(0, 200);
+          }
+          refreshStreamBadges();
+        } else if (data.kind === "SHELL" && typeof data.output === "string") {
+          el("shellOutput").textContent = data.output;
+        }
+      }
+    });
+  }
+
+  function refreshStreamBadges() {
+    const isLive = state.streamVideoState === "STREAMING" || state.streamVideoState === "STARTING";
+    el("startStreamBtn").disabled = isLive;
+    el("stopStreamBtn").disabled = !isLive;
+    el("toggleLensBtn").textContent = `Cam: ${state.streamLens === "FRONT" ? "Front" : "Back"}`;
+    el("toggleAudioMuteBtn").textContent = state.streamMuted ? "Audio Muted" : "Audio On";
+    el("toggleAudioMuteBtn").className = state.streamMuted ? "small warn" : "small active";
+    el("toggleQualityBtn").textContent = state.streamQuality === "MEDIUM" ? "Medium Data" : "Low Data";
+
+    const vBadge = el("videoStreamBadge");
+    if (state.streamVideoState === "STREAMING") {
+      vBadge.textContent = state.streamFps > 0 ? `VIDEO LIVE • ${state.streamFps} FPS` : "VIDEO LIVE";
+      vBadge.className = "chip green";
+    } else if (state.streamVideoState === "STARTING") {
+      vBadge.textContent = "VIDEO CONNECTING";
+      vBadge.className = "chip amber";
+    } else if (state.streamVideoState === "ERROR") {
+      vBadge.textContent = "VIDEO ERROR";
+      vBadge.className = "chip red";
+    } else {
+      vBadge.textContent = `VIDEO ${state.streamVideoState}`;
+      vBadge.className = "chip";
+    }
+
+    const aBadge = el("audioStreamBadge");
+    if (state.streamMuted) {
+      aBadge.textContent = "AUDIO MUTED";
+      aBadge.className = "chip amber";
+    } else if (!isLive && state.streamAudioState !== "DENIED") {
+      aBadge.textContent = "AUDIO READY";
+      aBadge.className = "chip";
+    } else if (state.streamAudioState === "STREAMING") {
+      aBadge.textContent = "AUDIO LIVE";
+      aBadge.className = "chip green";
+    } else if (state.streamAudioState === "DENIED" || state.streamAudioState === "UNAVAILABLE") {
+      aBadge.textContent = state.streamAudioState === "DENIED" ? "MIC DENIED" : "NO AUDIO";
+      aBadge.className = "chip red";
+    } else {
+      aBadge.textContent = `AUDIO ${state.streamAudioState}`;
+      aBadge.className = "chip";
+    }
+  }
+
+  function refreshStatusBadges() {
+    const clientConnected = Boolean(state.mqttClient && state.mqttClient.connected);
+    const heartbeatFresh = state.lastHeartbeatMs > 0 && (Date.now() - state.lastHeartbeatMs) < 16000;
+    const isTargetOnline = clientConnected && (state.presenceOnline || heartbeatFresh);
+
+    const dot = el("headerDot");
+    dot.classList.remove("online", "offline");
+    if (!clientConnected) {
+      el("headerSubtitle").textContent = "Reconnecting MQTT...";
+      el("presenceBadge").textContent = "Broker Reconnecting";
+      el("presenceBadge").className = "chip amber";
+    } else if (isTargetOnline) {
+      dot.classList.add("online");
+      el("headerSubtitle").textContent = "HiveMQ WSS • Target Online";
+      el("presenceBadge").textContent = "ONLINE • 5s Heartbeat";
+      el("presenceBadge").className = "chip green";
+    } else {
+      dot.classList.add("offline");
+      el("headerSubtitle").textContent = "HiveMQ WSS • Target Offline";
+      el("presenceBadge").textContent = `OFFLINE (${state.presenceSource})`;
+      el("presenceBadge").className = "chip red";
+    }
+
+    const t = state.telemetry;
+    el("batteryBadge").textContent = `Battery: ${t.batteryPct ?? "--"}%${t.charging ? " ⚡" : ""}`;
+    el("networkBadge").textContent = `Net: ${t.network || "--"}`;
+    el("ringerBadge").textContent = `Ringer: ${t.ringerMode || "NORMAL"}`;
+    el("volumeSlider").value = String(t.volumePct ?? 50);
+    el("volumeLabel").textContent = `Vol ${t.volumePct ?? 50}%`;
+
+    const torchBtn = el("torchBtn");
+    torchBtn.textContent = t.torchOn ? "Flashlight ON" : "Flashlight OFF";
+    torchBtn.className = t.torchOn ? "warn" : "";
+
+    const alarmBtn = el("alarmBtn");
+    alarmBtn.textContent = t.ringing ? "Stop Alarm" : "Loud Find Alarm";
+
+    el("modeNormalBtn").className = t.ringerMode === "NORMAL" ? "active" : "";
+    el("modeVibrateBtn").className = t.ringerMode === "VIBRATE" ? "active" : "";
+    el("modeSilentBtn").className = t.ringerMode === "SILENT" ? "active" : "";
+    refreshStreamBadges();
+  }
+
+  async function sendCommand(action, payload = "") {
+    const active = getActiveDevice();
+    if (!active) return showToast("Pair a Target phone first");
+    if (!state.mqttClient) return showToast("Connecting to MQTT...");
+    const id = randomId("web-");
+    const ts = Date.now();
+    const safePayload = String(payload ?? "");
+    const sig = await hmacSha256Hex(active.secretPin, `${id}|${action}|${safePayload}|${ts}`);
+    const body = JSON.stringify({ id, action, payload: safePayload, ts, sig });
+    state.mqttClient.publish(`pulselink/v1/${active.deviceId}/cmd`, body, { qos: 1, retain: false });
+    appendLog(`Sent -> ${action}`);
+    showToast(`Sent: ${action}`);
+  }
+
+  function renderSavedDevicesModal() {
+    const list = el("savedDevicesList");
+    while (list.firstChild) list.removeChild(list.firstChild);
+    if (state.devices.length === 0) {
+      const p = document.createElement("div");
+      p.className = "muted";
+      p.textContent = "No saved devices yet.";
+      list.appendChild(p);
+      return;
+    }
+    state.devices.forEach((dev) => {
+      const card = document.createElement("div");
+      card.className = "row";
+      card.style.cssText = "justify-content:space-between;padding:10px;border:1px solid var(--border);border-radius:14px;background:var(--surface-2);";
+
+      const info = document.createElement("div");
+      info.style.cursor = "pointer";
+      info.style.flex = "1";
+      const title = document.createElement("div");
+      title.style.fontWeight = "700";
+      title.textContent = dev.displayName + (dev.deviceId === state.activeId ? " (Active)" : "");
+      const sub = document.createElement("div");
+      sub.className = "muted mono";
+      sub.textContent = dev.deviceId;
+      info.appendChild(title);
+      info.appendChild(sub);
+      info.onclick = () => {
+        state.activeId = dev.deviceId;
+        persistStorage();
+        el("devicesModal").classList.add("hidden");
+        renderView();
+      };
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "small danger";
+      delBtn.type = "button";
+      delBtn.textContent = "Unpair";
+      delBtn.onclick = () => {
+        state.devices = state.devices.filter((d) => d.deviceId !== dev.deviceId);
+        if (state.activeId === dev.deviceId) {
+          state.activeId = state.devices[0]?.deviceId || "";
+        }
+        persistStorage();
+        renderSavedDevicesModal();
+        renderView();
+      };
+
+      card.appendChild(info);
+      card.appendChild(delBtn);
+      list.appendChild(card);
+    });
+  }
+
+  function stopQrScanner() {
+    if (state.qrAnimId) cancelAnimationFrame(state.qrAnimId);
+    state.qrAnimId = null;
+    if (state.qrStream) {
+      state.qrStream.getTracks().forEach((t) => t.stop());
+      state.qrStream = null;
+    }
+    el("qrModal").classList.add("hidden");
+  }
+
+  async function startQrScanner() {
+    el("qrModal").classList.remove("hidden");
+    el("qrStatus").textContent = "Starting camera...";
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+      state.qrStream = stream;
+      const video = el("qrVideo");
+      video.srcObject = stream;
+      await video.play();
+      el("qrStatus").textContent = "Point camera at the QR code on Target phone...";
+      const canvas = el("qrCanvas");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+      const tick = () => {
+        if (!state.qrStream) return;
+        if (video.readyState === video.HAVE_ENOUGH_DATA) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          if (typeof jsQR === "function") {
+            const code = jsQR(img.data, img.width, img.height);
+            if (code && code.data) {
+              const parsed = parseQrText(code.data);
+              if (parsed) {
+                stopQrScanner();
+                savePairedDevice(parsed.deviceId, parsed.secretPin, parsed.displayName);
+                return;
+              }
+            }
+          }
+        }
+        state.qrAnimId = requestAnimationFrame(tick);
+      };
+      state.qrAnimId = requestAnimationFrame(tick);
+    } catch (err) {
+      el("qrStatus").textContent = "Camera unavailable on this browser; enter Device_ID & Secret_PIN manually.";
+    }
+  }
+
+  function savePairedDevice(deviceId, secretPin, displayName) {
+    const id = deviceId.trim();
+    const pin = secretPin.trim();
+    const name = (displayName || id).trim();
+    if (id.length < 4 || pin.length < 8) {
+      showToast("Device_ID (4+ chars) and Secret_PIN (8+ chars) required");
+      return;
+    }
+    state.devices = state.devices.filter((d) => d.deviceId !== id);
+    state.devices.unshift({ deviceId: id, secretPin: pin, displayName: name });
+    state.activeId = id;
+    persistStorage();
+    showToast("Saved permanently for auto-login");
+    renderView();
+  }
+
+  // Event bindings
+  el("savePairBtn").onclick = () => {
+    savePairedDevice(el("pairDeviceId").value, el("pairSecretPin").value, el("pairDisplayName").value);
+  };
+  el("openQrBtn").onclick = startQrScanner;
+  el("closeQrBtn").onclick = stopQrScanner;
+
+  el("devicesMenuBtn").onclick = () => {
+    renderSavedDevicesModal();
+    el("devicesModal").classList.remove("hidden");
+  };
+  el("closeDevicesBtn").onclick = () => el("devicesModal").classList.add("hidden");
+  el("addSecondDeviceBtn").onclick = () => {
+    el("devicesModal").classList.add("hidden");
+    el("pairingView").classList.remove("hidden");
+    el("dashboardView").classList.add("hidden");
+  };
+  el("resetAllDevicesBtn").onclick = () => {
+    state.devices = [];
+    state.activeId = "";
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(ACTIVE_KEY);
+    el("devicesModal").classList.add("hidden");
+    renderView();
+    showToast("All paired devices cleared");
+  };
+
+  el("pingBtn").onclick = () => sendCommand("PING");
+  el("torchBtn").onclick = () => sendCommand(state.telemetry.torchOn ? "TORCH_OFF" : "TORCH_ON");
+  el("alarmBtn").onclick = () => sendCommand(state.telemetry.ringing ? "FIND_RING_STOP" : "FIND_RING_START");
+  el("volDownBtn").onclick = () => sendCommand("VOLUME_DOWN");
+  el("volUpBtn").onclick = () => sendCommand("VOLUME_UP");
+  el("volumeSlider").onchange = (e) => sendCommand("VOLUME_SET", e.target.value);
+  el("modeNormalBtn").onclick = () => sendCommand("RINGER_MODE", "NORMAL");
+  el("modeVibrateBtn").onclick = () => sendCommand("RINGER_MODE", "VIBRATE");
+  el("modeSilentBtn").onclick = () => sendCommand("RINGER_MODE", "SILENT");
+  el("vibrateBtn").onclick = () => sendCommand("VIBRATE_PATTERN", el("vibratePattern").value.trim() || "500");
+
+  el("mediaPrevBtn").onclick = () => sendCommand("MEDIA_PREV");
+  el("mediaPlayBtn").onclick = () => sendCommand("MEDIA_PLAY_PAUSE");
+  el("mediaNextBtn").onclick = () => sendCommand("MEDIA_NEXT");
+  el("ttsSendBtn").onclick = () => {
+    const txt = el("ttsInput").value.trim();
+    if (txt) { sendCommand("TTS_SPEAK", txt); el("ttsInput").value = ""; }
+  };
+  el("clipPushBtn").onclick = () => {
+    const txt = el("clipboardInput").value.trim();
+    if (txt) sendCommand("CLIPBOARD_PUSH", txt);
+  };
+  el("clipPullBtn").onclick = () => sendCommand("CLIPBOARD_PULL");
+  el("openUrlBtn").onclick = () => {
+    const raw = el("clipboardInput").value.trim();
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== "https:") throw new Error("https required");
+      sendCommand("OPEN_URL", u.toString());
+    } catch (_) {
+      showToast("Enter a valid https:// URL");
+    }
+  };
+  el("callBtn").onclick = () => {
+    const num = el("phoneNumberInput").value.trim();
+    if (!num) return showToast("Enter phone number");
+    sendCommand("CALL_DIAL", num);
+  };
+  el("smsBtn").onclick = () => {
+    const to = el("phoneNumberInput").value.trim();
+    const body = el("smsBodyInput").value.trim();
+    if (!to || !body) return showToast("Enter phone number & SMS message");
+    sendCommand("SMS_COMPOSE", JSON.stringify({ to, body }));
+  };
+  function startLiveStreamCmd() {
+    if (!state.streamMuted) ensureAudioContext();
+    resetStreamPlayback();
+    state.streamVideoState = "STARTING";
+    state.streamAudioState = state.streamMuted ? "MUTED" : "IDLE";
+    el("streamStatusMsg").textContent = `Requesting ${state.streamLens} (${state.streamQuality}) live stream...`;
+    refreshStreamBadges();
+    sendCommand("STREAM_START", JSON.stringify({
+      lens: state.streamLens,
+      quality: state.streamQuality,
+      audio: !state.streamMuted
+    }));
+  }
+
+  function stopLiveStreamCmd() {
+    resetStreamPlayback();
+    state.streamVideoState = "STOPPED";
+    state.streamAudioState = "STOPPED";
+    el("liveOverlayBadge").classList.add("hidden");
+    el("streamStatusMsg").textContent = "Live stream stopped";
+    refreshStreamBadges();
+    sendCommand("STREAM_STOP", "");
+  }
+
+  el("startStreamBtn").onclick = startLiveStreamCmd;
+  el("stopStreamBtn").onclick = stopLiveStreamCmd;
+  el("toggleLensBtn").onclick = () => {
+    state.streamLens = state.streamLens === "BACK" ? "FRONT" : "BACK";
+    refreshStreamBadges();
+    if (state.streamVideoState === "STREAMING" || state.streamVideoState === "STARTING") {
+      startLiveStreamCmd();
+    }
+  };
+  el("toggleQualityBtn").onclick = () => {
+    state.streamQuality = state.streamQuality === "LOW" ? "MEDIUM" : "LOW";
+    refreshStreamBadges();
+    if (state.streamVideoState === "STREAMING" || state.streamVideoState === "STARTING") {
+      startLiveStreamCmd();
+    }
+  };
+  el("toggleAudioMuteBtn").onclick = () => {
+    state.streamMuted = !state.streamMuted;
+    if (!state.streamMuted) {
+      ensureAudioContext();
+    } else if (state.gainNode) {
+      state.gainNode.gain.value = 0;
+    }
+    refreshStreamBadges();
+    const isLive = state.streamVideoState === "STREAMING" || state.streamVideoState === "STARTING";
+    if (isLive && !state.streamMuted && state.streamAudioState === "MUTED") {
+      startLiveStreamCmd();
+    }
+  };
+
+  el("snapBackBtn").onclick = () => {
+    el("photoMeta").textContent = "Capturing back...";
+    sendCommand("CAMERA_SNAP", "BACK");
+  };
+  el("snapFrontBtn").onclick = () => {
+    el("photoMeta").textContent = "Capturing front...";
+    sendCommand("CAMERA_SNAP", "FRONT");
+  };
+  el("shellRunBtn").onclick = () => {
+    const cmd = el("shellInput").value.trim();
+    if (!cmd) return;
+    el("shellOutput").textContent = `$ ${cmd}\nRunning...`;
+    sendCommand("SHELL_EXEC", cmd);
+  };
+  el("clearShellBtn").onclick = () => { el("shellOutput").textContent = "$ Ready..."; };
+  document.querySelectorAll(".quick-cmd").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cmd = btn.getAttribute("data-cmd");
+      el("shellInput").value = cmd;
+      el("shellOutput").textContent = `$ ${cmd}\nRunning...`;
+      sendCommand("SHELL_EXEC", cmd);
+    });
+  });
+
+  window.addEventListener("online", () => {
+    const active = getActiveDevice();
+    if (active && state.mqttClient) {
+      appendLog("Network restored • triggering immediate reconnect");
+      state.mqttClient.reconnect();
+    }
+  });
+  setInterval(refreshStatusBadges, 4000);
+
+  loadStorage();
+  renderView();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,221 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidPairing(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             data.pairingCode is string && data.pairingCode.size() >= 6 && data.pairingCode.size() <= 16 &&
+             data.status in ['WAITING', 'PAIRED', 'UNPAIRED'] &&
+             data.targetDeviceId is string && data.targetDeviceId.size() >= 4 && data.targetDeviceId.size() <= 128 &&
+             data.targetDeviceName is string && data.targetDeviceName.size() >= 1 && data.targetDeviceName.size() <= 64 &&
+             (!('controllerDeviceId' in data) || (data.controllerDeviceId is string && data.controllerDeviceId.size() >= 4 && data.controllerDeviceId.size() <= 128)) &&
+             (!('controllerDeviceName' in data) || (data.controllerDeviceName is string && data.controllerDeviceName.size() >= 1 && data.controllerDeviceName.size() <= 64)) &&
+             data.controllerOnline is bool &&
+             (!('controllerLastSeenAt' in data) || (data.controllerLastSeenAt is timestamp && data.controllerLastSeenAt <= request.time)) &&
+             data.targetOnline is bool &&
+             data.targetLastSeenAt is timestamp && data.targetLastSeenAt <= request.time &&
+             data.targetBatteryPct is int && data.targetBatteryPct >= 0 && data.targetBatteryPct <= 100 &&
+             data.targetCharging is bool &&
+             data.targetNetworkType in ['WIFI', 'CELLULAR', 'ETHERNET', 'OFFLINE'] &&
+             data.targetTorchOn is bool &&
+             data.targetVolumePct is int && data.targetVolumePct >= 0 && data.targetVolumePct <= 100 &&
+             data.targetRinging is bool &&
+             data.targetAccessibilityEnabled is bool &&
+             data.reconnectCount is int && data.reconnectCount >= 0 && data.reconnectCount <= 1000000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCommand(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             data.pairingId is string && isValidId(data.pairingId) &&
+             data.senderDeviceId is string && data.senderDeviceId.size() >= 4 && data.senderDeviceId.size() <= 128 &&
+             data.targetDeviceId is string && data.targetDeviceId.size() >= 4 && data.targetDeviceId.size() <= 128 &&
+             data.action in [
+               'MEDIA_PLAY_PAUSE', 'MEDIA_NEXT', 'MEDIA_PREV',
+               'VOLUME_UP', 'VOLUME_DOWN', 'VOLUME_SET',
+               'TORCH_ON', 'TORCH_OFF',
+               'FIND_RING_START', 'FIND_RING_STOP',
+               'CLIPBOARD_PUSH', 'OPEN_URL',
+               'NAV_BACK', 'NAV_HOME', 'NAV_RECENTS', 'NAV_NOTIFICATIONS', 'NAV_LOCK',
+               'PING'
+             ] &&
+             (!('payload' in data) || (data.payload is string && data.payload.size() <= 500)) &&
+             data.status in ['PENDING', 'EXECUTING', 'ACKED', 'FAILED'] &&
+             (!('resultMessage' in data) || (data.resultMessage is string && data.resultMessage.size() <= 200)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidConnectionEvent(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             data.pairingId is string && isValidId(data.pairingId) &&
+             data.deviceId is string && data.deviceId.size() >= 4 && data.deviceId.size() <= 128 &&
+             data.eventType in [
+               'PAIRED', 'RECONNECTED', 'NETWORK_DROP', 'NETWORK_RESTORED',
+               'BOOT_RECOVERY', 'SERVICE_STARTED', 'COMMAND_EXECUTED', 'COMMAND_FAILED'
+             ] &&
+             data.detail is string && data.detail.size() >= 1 && data.detail.size() <= 240 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /pairings/{pairingId} {
+      allow get: if isSignedIn() && isValidId(pairingId) && existing().ownerUid == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerUid == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+                       isValidId(pairingId) &&
+                       incoming().ownerUid == request.auth.uid &&
+                       incoming().status == 'WAITING' &&
+                       incoming().keys().hasAll([
+                         'ownerUid', 'pairingCode', 'status', 'targetDeviceId', 'targetDeviceName',
+                         'controllerOnline', 'targetOnline', 'targetLastSeenAt', 'targetBatteryPct',
+                         'targetCharging', 'targetNetworkType', 'targetTorchOn', 'targetVolumePct',
+                         'targetRinging', 'targetAccessibilityEnabled', 'reconnectCount',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'ownerUid', 'pairingCode', 'status', 'targetDeviceId', 'targetDeviceName',
+                         'controllerDeviceId', 'controllerDeviceName', 'controllerOnline', 'controllerLastSeenAt',
+                         'targetOnline', 'targetLastSeenAt', 'targetBatteryPct', 'targetCharging',
+                         'targetNetworkType', 'targetTorchOn', 'targetVolumePct', 'targetRinging',
+                         'targetAccessibilityEnabled', 'reconnectCount', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidPairing(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(pairingId) &&
+                       isValidPairing(incoming()) &&
+                       existing().ownerUid == request.auth.uid &&
+                       existing().status != 'UNPAIRED' &&
+                       incoming().ownerUid == existing().ownerUid &&
+                       incoming().targetDeviceId == existing().targetDeviceId &&
+                       incoming().createdAt == existing().createdAt && (
+                         // Action 1: Controller claims one-time pairing code (WAITING -> PAIRED)
+                         (
+                           existing().status == 'WAITING' &&
+                           incoming().status == 'PAIRED' &&
+                           incoming().pairingCode == 'CONSUMED' &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'status', 'pairingCode', 'controllerDeviceId', 'controllerDeviceName',
+                             'controllerOnline', 'controllerLastSeenAt', 'updatedAt'
+                           ])
+                         ) ||
+                         // Action 2: Target telemetry & auto-reconnection heartbeat
+                         (
+                           incoming().status == existing().status &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'targetOnline', 'targetLastSeenAt', 'targetBatteryPct', 'targetCharging',
+                             'targetNetworkType', 'targetTorchOn', 'targetVolumePct', 'targetRinging',
+                             'targetAccessibilityEnabled', 'reconnectCount', 'updatedAt'
+                           ])
+                         ) ||
+                         // Action 3: Controller presence & reconnect heartbeat
+                         (
+                           existing().status == 'PAIRED' &&
+                           incoming().status == 'PAIRED' &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'controllerOnline', 'controllerLastSeenAt', 'controllerDeviceName',
+                             'reconnectCount', 'updatedAt'
+                           ])
+                         ) ||
+                         // Action 4: Explicit unpair (terminal UNPAIRED state)
+                         (
+                           incoming().status == 'UNPAIRED' &&
+                           incoming().pairingCode == 'CONSUMED' &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'status', 'pairingCode', 'controllerOnline', 'targetOnline', 'updatedAt'
+                           ])
+                         )
+                       );
+
+      allow delete: if isSignedIn() && isValidId(pairingId) && existing().ownerUid == request.auth.uid;
+
+      match /commands/{commandId} {
+        allow get: if isSignedIn() && isValidId(pairingId) && isValidId(commandId) && existing().ownerUid == request.auth.uid;
+        allow list: if isSignedIn() && existing().ownerUid == request.auth.uid;
+
+        allow create: if isSignedIn() &&
+                         isValidId(pairingId) &&
+                         isValidId(commandId) &&
+                         isValidCommand(incoming()) &&
+                         incoming().ownerUid == request.auth.uid &&
+                         incoming().pairingId == pairingId &&
+                         incoming().status == 'PENDING' &&
+                         incoming().keys().hasAll([
+                           'ownerUid', 'pairingId', 'senderDeviceId', 'targetDeviceId',
+                           'action', 'status', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'ownerUid', 'pairingId', 'senderDeviceId', 'targetDeviceId',
+                           'action', 'payload', 'status', 'resultMessage', 'createdAt', 'updatedAt'
+                         ]) &&
+                         exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+                         get(/databases/$(database)/documents/pairings/$(pairingId)).data.ownerUid == request.auth.uid &&
+                         get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'PAIRED';
+
+        allow update: if isSignedIn() &&
+                         isValidId(pairingId) &&
+                         isValidId(commandId) &&
+                         isValidCommand(incoming()) &&
+                         existing().ownerUid == request.auth.uid &&
+                         existing().status in ['PENDING', 'EXECUTING'] &&
+                         incoming().status in ['EXECUTING', 'ACKED', 'FAILED'] &&
+                         incoming().ownerUid == existing().ownerUid &&
+                         incoming().pairingId == existing().pairingId &&
+                         incoming().senderDeviceId == existing().senderDeviceId &&
+                         incoming().targetDeviceId == existing().targetDeviceId &&
+                         incoming().action == existing().action &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'status', 'resultMessage', 'updatedAt'
+                         ]);
+
+        allow delete: if isSignedIn() && isValidId(pairingId) && isValidId(commandId) && existing().ownerUid == request.auth.uid;
+      }
+
+      match /events/{eventId} {
+        allow get: if isSignedIn() && isValidId(pairingId) && isValidId(eventId) && existing().ownerUid == request.auth.uid;
+        allow list: if isSignedIn() && existing().ownerUid == request.auth.uid;
+
+        allow create: if isSignedIn() &&
+                         isValidId(pairingId) &&
+                         isValidId(eventId) &&
+                         isValidConnectionEvent(incoming()) &&
+                         incoming().ownerUid == request.auth.uid &&
+                         incoming().pairingId == pairingId &&
+                         incoming().keys().hasAll([
+                           'ownerUid', 'pairingId', 'deviceId', 'eventType', 'detail', 'createdAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'ownerUid', 'pairingId', 'deviceId', 'eventType', 'detail', 'createdAt'
+                         ]) &&
+                         exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+                         get(/databases/$(database)/documents/pairings/$(pairingId)).data.ownerUid == request.auth.uid;
+
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(pairingId) && isValidId(eventId) && existing().ownerUid == request.auth.uid;
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "PulseLink",
+  "description": "Android-to-Android remote control system with persistent one-time pairing and automatic reconnection across app restarts, network drops, and device reboots.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

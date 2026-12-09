@@ -1,0 +1,16 @@
+<resources>
+    <string name="app_name">PulseLink</string>
+    <string name="accessibility_service_label">PulseLink Remote Navigation</string>
+    <string name="accessibility_service_description">Allows your paired Controller device to trigger Back, Home, Recents, Notifications, and Screen Lock remotely after one-time pairing.</string>
+    <string name="notification_channel_name">PulseLink Background Listener</string>
+    <string name="notification_channel_description">Silent persistent connection keeping your paired Target phone reachable over MQTT across network drops and reboots.</string>
+    <string name="nav_remote">Control</string>
+    <string name="nav_target">Target</string>
+    <string name="nav_timeline">Timeline</string>
+    <string name="role_controller_title">Pair New Device (Controller)</string>
+    <string name="role_controller_desc">Enter Device_ID &amp; Secret_PIN or scan the Target QR code once. Future launches open straight to Control Dashboard.</string>
+    <string name="role_target_title">Target Phone Mode</string>
+    <string name="role_target_desc">Generate a permanent Device_ID &amp; Secret_PIN (or set custom ones) and stay armed forever over MQTT WebSockets.</string>
+    <string name="unpair_confirm_title">Unpair Saved Device?</string>
+    <string name="unpair_confirm_body">This removes the saved Device_ID and Secret_PIN from local storage. You can pair again anytime.</string>
+</resources>

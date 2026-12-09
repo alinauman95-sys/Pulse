@@ -1,0 +1,1148 @@
+package com.example.ui.screens
+
+import android.Manifest
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeDown
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Autorenew
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.BatteryStd
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.CameraFront
+import androidx.compose.material.icons.rounded.CellTower
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPasteGo
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FlashlightOff
+import androidx.compose.material.icons.rounded.FlashlightOn
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.NetworkPing
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.RocketLaunch
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Sms
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Vibration
+import androidx.compose.material.icons.rounded.ViewCarousel
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.example.model.CommandRecord
+import com.example.model.MqttConnectionPhase
+import com.example.model.MqttLinkStatus
+import com.example.model.NetworkTransport
+import com.example.model.RemoteAction
+import com.example.model.RingerModeOption
+import com.example.model.SavedTargetDevice
+import com.example.ui.components.AnimatedPulseBeacon
+import com.example.ui.components.CommandStatusBadge
+import com.example.ui.components.LiveCameraStreamCard
+import com.example.ui.components.TelemetryChip
+import com.example.ui.components.formatTimestampShort
+import com.example.ui.theme.AmberReconnect
+import com.example.ui.theme.CrimsonAlert
+import com.example.ui.theme.EmeraldSignal
+import com.example.viewmodel.ControllerLiveState
+import com.example.viewmodel.RemoteMacro
+import org.json.JSONObject
+import java.util.Locale
+import kotlin.math.roundToInt
+
+@Composable
+fun ControllerDashboardScreen(
+    activeTarget: SavedTargetDevice?,
+    mqttStatus: MqttLinkStatus,
+    liveState: ControllerLiveState,
+    localNetwork: NetworkTransport,
+    commands: List<CommandRecord>,
+    onSendCommand: (RemoteAction, String?) -> Unit,
+    onStartLiveStream: () -> Unit,
+    onStopLiveStream: () -> Unit,
+    onToggleStreamLens: () -> Unit,
+    onToggleStreamMute: () -> Unit,
+    onToggleStreamQuality: () -> Unit,
+    onRunMacro: (RemoteMacro) -> Unit,
+    onForceReconnect: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (activeTarget == null) {
+        Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("No saved Target selected")
+        }
+        return
+    }
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp)
+    ) {
+        val isWide = maxWidth >= 780.dp
+        if (isWide) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    TargetTelemetryCard(
+                        target = activeTarget,
+                        mqttStatus = mqttStatus,
+                        liveState = liveState,
+                        localNetwork = localNetwork,
+                        onPing = { onSendCommand(RemoteAction.PING, null) },
+                        onForceReconnect = onForceReconnect
+                    )
+                    MacrosAndLocationDeck(
+                        liveState = liveState,
+                        onRunMacro = onRunMacro,
+                        onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) }
+                    )
+                    CameraAndShellDeck(
+                        liveState = liveState,
+                        onStartLiveStream = onStartLiveStream,
+                        onStopLiveStream = onStopLiveStream,
+                        onToggleStreamLens = onToggleStreamLens,
+                        onToggleStreamMute = onToggleStreamMute,
+                        onToggleStreamQuality = onToggleStreamQuality,
+                        onSendCommand = onSendCommand
+                    )
+                    RecentCommandLogCard(commands = commands)
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1.05f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    RemoteControlsDeck(
+                        liveState = liveState,
+                        onSendCommand = onSendCommand
+                    )
+                }
+            }
+        } else {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 640.dp)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    TargetTelemetryCard(
+                        target = activeTarget,
+                        mqttStatus = mqttStatus,
+                        liveState = liveState,
+                        localNetwork = localNetwork,
+                        onPing = { onSendCommand(RemoteAction.PING, null) },
+                        onForceReconnect = onForceReconnect
+                    )
+                    MacrosAndLocationDeck(
+                        liveState = liveState,
+                        onRunMacro = onRunMacro,
+                        onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) }
+                    )
+                    RemoteControlsDeck(
+                        liveState = liveState,
+                        onSendCommand = onSendCommand
+                    )
+                    CameraAndShellDeck(
+                        liveState = liveState,
+                        onStartLiveStream = onStartLiveStream,
+                        onStopLiveStream = onStopLiveStream,
+                        onToggleStreamLens = onToggleStreamLens,
+                        onToggleStreamMute = onToggleStreamMute,
+                        onToggleStreamQuality = onToggleStreamQuality,
+                        onSendCommand = onSendCommand
+                    )
+                    RecentCommandLogCard(commands = commands)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TargetTelemetryCard(
+    target: SavedTargetDevice,
+    mqttStatus: MqttLinkStatus,
+    liveState: ControllerLiveState,
+    localNetwork: NetworkTransport,
+    onPing: () -> Unit,
+    onForceReconnect: () -> Unit
+) {
+    val brokerConnected = mqttStatus.phase == MqttConnectionPhase.CONNECTED
+    val isReconnecting = !brokerConnected || localNetwork == NetworkTransport.OFFLINE
+    val statusText = when {
+        localNetwork == NetworkTransport.OFFLINE -> "No Network • Retrying every 3s"
+        !brokerConnected -> mqttStatus.statusDetail
+        liveState.targetOnline -> "Target ONLINE • 5s Heartbeat Active"
+        else -> "Target OFFLINE (${liveState.presenceSource}) • QoS 1 Queuing"
+    }
+    val statusAccent = when {
+        isReconnecting -> AmberReconnect
+        liveState.targetOnline -> EmeraldSignal
+        else -> CrimsonAlert
+    }
+
+    val telemetry = liveState.telemetry
+    val titleName = liveState.targetDisplayNameOverride ?: target.displayName
+
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, statusAccent.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    AnimatedPulseBeacon(
+                        isOnline = brokerConnected && liveState.targetOnline,
+                        isReconnecting = isReconnecting
+                    )
+                    Column {
+                        Text(
+                            text = titleName,
+                            style = MaterialTheme.typography.headlineSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "ID: ${target.deviceId}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = statusAccent
+                        )
+                    }
+                }
+                FilledTonalButton(
+                    onClick = onPing,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("ping_target_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.NetworkPing,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Ping")
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TelemetryChip(
+                    icon = Icons.Rounded.CloudDone,
+                    label = if (brokerConnected) "MQTT WSS OK" else "Retry #${mqttStatus.reconnectAttempt}",
+                    accentColor = if (brokerConnected) EmeraldSignal else AmberReconnect
+                )
+                TelemetryChip(
+                    icon = if (telemetry.charging) Icons.Rounded.BatteryChargingFull else Icons.Rounded.BatteryStd,
+                    label = "${telemetry.batteryPct}%${if (telemetry.charging) " Charging" else ""}",
+                    accentColor = if (telemetry.batteryPct <= 20) CrimsonAlert else EmeraldSignal
+                )
+                TelemetryChip(
+                    icon = when (telemetry.networkTransport) {
+                        NetworkTransport.WIFI -> Icons.Rounded.Wifi
+                        NetworkTransport.CELLULAR -> Icons.Rounded.CellTower
+                        NetworkTransport.ETHERNET -> Icons.Rounded.Wifi
+                        NetworkTransport.OFFLINE -> Icons.Rounded.WifiOff
+                    },
+                    label = "${telemetry.networkTransport.name} • ${telemetry.ringerMode.label}",
+                    accentColor = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            val context = LocalContext.current
+            var hasNotifPerm by remember {
+                mutableStateOf(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                    } else true
+                )
+            }
+            val notifLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission()
+            ) { hasNotifPerm = it }
+
+            if (!hasNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                OutlinedButton(
+                    onClick = { notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("enable_alerts_button")
+                ) {
+                    Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Text("Enable Low-Battery & Offline Alerts")
+                }
+            }
+
+            if (isReconnecting) {
+                OutlinedButton(
+                    onClick = onForceReconnect,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Autorenew, contentDescription = null)
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Text("Reconnect Now")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MacrosAndLocationDeck(
+    liveState: ControllerLiveState,
+    onRunMacro: (RemoteMacro) -> Unit,
+    onLocate: () -> Unit
+) {
+    val context = LocalContext.current
+    val fix = liveState.lastLocation
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Rounded.RocketLaunch, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Text("Quick Macros & Locate", style = MaterialTheme.typography.titleLarge)
+                }
+                FilledTonalButton(
+                    onClick = onLocate,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("cmd_locate_ping")
+                ) {
+                    Icon(Icons.Rounded.LocationOn, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text("Locate")
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                RemoteMacro.entries.forEach { macro ->
+                    OutlinedButton(
+                        onClick = { onRunMacro(macro) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("macro_${macro.name.lowercase()}")
+                    ) {
+                        Text(macro.label, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+
+            if (fix != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.testTag("open_location_map"),
+                    onClick = {
+                        val mapUrl = String.format(Locale.US, "https://maps.google.com/?q=%.6f,%.6f", fix.latitude, fix.longitude)
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(mapUrl)))
+                        }
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = String.format(Locale.US, "%.4f, %.4f (±%.0fm)", fix.latitude, fix.longitude, fix.accuracyMeters),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = EmeraldSignal
+                            )
+                            Text(
+                                text = "${fix.provider.uppercase()} • ${formatTimestampShort(fix.capturedAtMs)} • Tap for Map",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open location in map", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteControlsDeck(
+    liveState: ControllerLiveState,
+    onSendCommand: (RemoteAction, String?) -> Unit
+) {
+    val telemetry = liveState.telemetry
+    val clipboard = LocalClipboardManager.current
+    var volumeSliderValue by remember(telemetry.volumePct) {
+        mutableFloatStateOf(telemetry.volumePct.toFloat())
+    }
+    var vibratePattern by remember { mutableStateOf("350,150,500") }
+    var ttsInput by remember { mutableStateOf("") }
+    var utilityInput by remember { mutableStateOf("") }
+    var phoneNumberInput by remember { mutableStateOf("") }
+    var smsBodyInput by remember { mutableStateOf("") }
+
+    // 1. Hardware Controls (Torch, Find Alarm, Volume, Ringer Mode, Custom Vibration)
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Hardware & Volume", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    text = "${volumeSliderValue.roundToInt()}%",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                val torchActive = telemetry.torchOn
+                Button(
+                    onClick = {
+                        onSendCommand(
+                            if (torchActive) RemoteAction.TORCH_OFF else RemoteAction.TORCH_ON,
+                            null
+                        )
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (torchActive) AmberReconnect else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (torchActive) MaterialTheme.colorScheme.onTertiary else MaterialTheme.colorScheme.onSurface
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(56.dp)
+                        .testTag("cmd_torch_toggle")
+                ) {
+                    Icon(
+                        imageVector = if (torchActive) Icons.Rounded.FlashlightOn else Icons.Rounded.FlashlightOff,
+                        contentDescription = null
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(if (torchActive) "Flashlight ON" else "Flashlight", fontWeight = FontWeight.SemiBold)
+                }
+
+                val ringing = telemetry.ringing
+                Button(
+                    onClick = {
+                        onSendCommand(
+                            if (ringing) RemoteAction.FIND_RING_STOP else RemoteAction.FIND_RING_START,
+                            null
+                        )
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (ringing) CrimsonAlert else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (ringing) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onSurface
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(56.dp)
+                        .testTag("cmd_find_ring_toggle")
+                ) {
+                    Icon(
+                        imageVector = if (ringing) Icons.Rounded.NotificationsOff else Icons.Rounded.NotificationsActive,
+                        contentDescription = null
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(if (ringing) "Stop Alarm" else "Loud Alarm", fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalIconButton(
+                    onClick = { onSendCommand(RemoteAction.VOLUME_DOWN, null) },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("cmd_volume_down")
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.VolumeDown, contentDescription = "Volume down")
+                }
+                Slider(
+                    value = volumeSliderValue,
+                    onValueChange = { volumeSliderValue = it },
+                    onValueChangeFinished = {
+                        onSendCommand(RemoteAction.VOLUME_SET, volumeSliderValue.roundToInt().toString())
+                    },
+                    valueRange = 0f..100f,
+                    modifier = Modifier.weight(1f)
+                )
+                FilledTonalIconButton(
+                    onClick = { onSendCommand(RemoteAction.VOLUME_UP, null) },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("cmd_volume_up")
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "Volume up")
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                RingerModeOption.entries.forEach { option ->
+                    val selected = telemetry.ringerMode == option
+                    OutlinedButton(
+                        onClick = { onSendCommand(RemoteAction.RINGER_MODE, option.name) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = if (selected) {
+                            ButtonDefaults.outlinedButtonColors(
+                                containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                contentColor = MaterialTheme.colorScheme.primary
+                            )
+                        } else ButtonDefaults.outlinedButtonColors(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
+                    ) {
+                        Text(option.label)
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = vibratePattern,
+                    onValueChange = { vibratePattern = it.take(40) },
+                    label = { Text("Vibration ms") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                FilledTonalButton(
+                    onClick = { onSendCommand(RemoteAction.VIBRATE_PATTERN, vibratePattern) },
+                    modifier = Modifier.height(52.dp)
+                ) {
+                    Icon(Icons.Rounded.Vibration, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text("Pulse")
+                }
+            }
+        }
+    }
+
+    // 2. Media, TTS, Two-Way Clipboard & Open URL
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("Media, TTS & Two-Way Clipboard", style = MaterialTheme.typography.titleLarge)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilledTonalIconButton(
+                    onClick = { onSendCommand(RemoteAction.MEDIA_PREV, null) },
+                    modifier = Modifier.size(52.dp)
+                ) {
+                    Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous track")
+                }
+                FilledIconButton(
+                    onClick = { onSendCommand(RemoteAction.MEDIA_PLAY_PAUSE, null) },
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier.size(58.dp)
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = "Play or pause media")
+                }
+                FilledTonalIconButton(
+                    onClick = { onSendCommand(RemoteAction.MEDIA_NEXT, null) },
+                    modifier = Modifier.size(52.dp)
+                ) {
+                    Icon(Icons.Rounded.SkipNext, contentDescription = "Next track")
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = ttsInput,
+                    onValueChange = { ttsInput = it.take(300) },
+                    label = { Text("Text-to-Speech") },
+                    placeholder = { Text("Make Target phone speak...") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                FilledTonalButton(
+                    onClick = {
+                        onSendCommand(RemoteAction.TTS_SPEAK, ttsInput)
+                        ttsInput = ""
+                    },
+                    enabled = ttsInput.isNotBlank(),
+                    modifier = Modifier.height(52.dp)
+                ) {
+                    Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text("Speak")
+                }
+            }
+
+            OutlinedTextField(
+                value = utilityInput,
+                onValueChange = { utilityInput = it.take(400) },
+                label = { Text("Clipboard Text or https:// YouTube URL") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("remote_payload_input")
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = {
+                        onSendCommand(RemoteAction.CLIPBOARD_PUSH, utilityInput)
+                        utilityInput = ""
+                    },
+                    enabled = utilityInput.isNotBlank(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(46.dp)
+                        .testTag("cmd_push_clipboard")
+                ) {
+                    Icon(Icons.Rounded.ContentPasteGo, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text("Push")
+                }
+                OutlinedButton(
+                    onClick = { onSendCommand(RemoteAction.CLIPBOARD_PULL, null) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(46.dp)
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text("Pull Clip")
+                }
+                OutlinedButton(
+                    onClick = {
+                        onSendCommand(RemoteAction.OPEN_URL, utilityInput)
+                        utilityInput = ""
+                    },
+                    enabled = utilityInput.trim().startsWith("https://", ignoreCase = true),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(46.dp)
+                        .testTag("cmd_open_url")
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text("Open URL")
+                }
+            }
+
+            if (liveState.pulledClipboard.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    onClick = { clipboard.setText(AnnotatedString(liveState.pulledClipboard)) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Target Clip: ${liveState.pulledClipboard}",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy target clipboard", modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Phone Call / SMS & System Navigation
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("Phone Call, SMS & System Nav", style = MaterialTheme.typography.titleLarge)
+
+            OutlinedTextField(
+                value = phoneNumberInput,
+                onValueChange = { phoneNumberInput = it.take(20) },
+                label = { Text("Phone Number") },
+                placeholder = { Text("+15551234567") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = smsBodyInput,
+                onValueChange = { smsBodyInput = it.take(300) },
+                label = { Text("SMS Message") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = { onSendCommand(RemoteAction.CALL_DIAL, phoneNumberInput) },
+                    enabled = phoneNumberInput.trim().length >= 3,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                ) {
+                    Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Call")
+                }
+                OutlinedButton(
+                    onClick = {
+                        val payload = JSONObject().apply {
+                            put("to", phoneNumberInput.trim())
+                            put("body", smsBodyInput.trim())
+                        }.toString()
+                        onSendCommand(RemoteAction.SMS_COMPOSE, payload)
+                    },
+                    enabled = phoneNumberInput.trim().length >= 3 && smsBodyInput.isNotBlank(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                ) {
+                    Icon(Icons.Rounded.Sms, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Send SMS")
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                NavPadButton(
+                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                    label = "Back",
+                    onClick = { onSendCommand(RemoteAction.NAV_BACK, null) },
+                    modifier = Modifier.weight(1f)
+                )
+                NavPadButton(
+                    icon = Icons.Rounded.Home,
+                    label = "Home",
+                    onClick = { onSendCommand(RemoteAction.NAV_HOME, null) },
+                    modifier = Modifier.weight(1f)
+                )
+                NavPadButton(
+                    icon = Icons.Rounded.ViewCarousel,
+                    label = "Recents",
+                    onClick = { onSendCommand(RemoteAction.NAV_RECENTS, null) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                NavPadButton(
+                    icon = Icons.Rounded.NotificationsActive,
+                    label = "Shade",
+                    onClick = { onSendCommand(RemoteAction.NAV_NOTIFICATIONS, null) },
+                    modifier = Modifier.weight(1f)
+                )
+                NavPadButton(
+                    icon = Icons.Rounded.Lock,
+                    label = "Lock Screen",
+                    onClick = { onSendCommand(RemoteAction.NAV_LOCK, null) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CameraAndShellDeck(
+    liveState: ControllerLiveState,
+    onStartLiveStream: () -> Unit,
+    onStopLiveStream: () -> Unit,
+    onToggleStreamLens: () -> Unit,
+    onToggleStreamMute: () -> Unit,
+    onToggleStreamQuality: () -> Unit,
+    onSendCommand: (RemoteAction, String?) -> Unit
+) {
+    var shellInput by remember { mutableStateOf("uname -a") }
+
+    LiveCameraStreamCard(
+        liveState = liveState,
+        onStartStream = onStartLiveStream,
+        onStopStream = onStopLiveStream,
+        onToggleLens = onToggleStreamLens,
+        onToggleMute = onToggleStreamMute,
+        onToggleQuality = onToggleStreamQuality,
+        onSendCommand = onSendCommand,
+        onSavePhoto = { ctx, bytes, lens -> savePhotoToDevice(ctx, bytes, lens) }
+    )
+
+    // Termux / Shell Executor Card
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.Terminal, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text("Termux / Shell Executor", style = MaterialTheme.typography.titleLarge)
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf("uname -a", "uptime", "df -h", "battery").forEach { quickCmd ->
+                    OutlinedButton(
+                        onClick = {
+                            shellInput = quickCmd
+                            onSendCommand(RemoteAction.SHELL_EXEC, quickCmd)
+                        },
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text(quickCmd, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = shellInput,
+                    onValueChange = { shellInput = it.take(240) },
+                    label = { Text("Command") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                FilledIconButton(
+                    onClick = { onSendCommand(RemoteAction.SHELL_EXEC, shellInput) },
+                    enabled = shellInput.isNotBlank(),
+                    modifier = Modifier.size(50.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Execute command")
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 72.dp, max = 180.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF06090F))
+                    .padding(10.dp)
+            ) {
+                Text(
+                    text = liveState.shellOutput,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = Color(0xFFA5F3FC)
+                )
+            }
+        }
+    }
+}
+
+private fun savePhotoToDevice(context: Context, jpegBytes: ByteArray, lens: String) {
+    val fileName = "PulseLink_${lens}_${System.currentTimeMillis()}.jpg"
+    val saved = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/PulseLink")
+            }
+            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return@runCatching false
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(jpegBytes)
+            }
+            true
+        } else {
+            val dir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: return@runCatching false
+            java.io.File(dir, fileName).writeBytes(jpegBytes)
+            true
+        }
+    }.getOrDefault(false)
+
+    Toast.makeText(
+        context,
+        if (saved) "Saved $fileName" else "Unable to save photo",
+        Toast.LENGTH_SHORT
+    ).show()
+}
+
+@Composable
+private fun NavPadButton(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    FilledTonalButton(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier.height(50.dp)
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.size(6.dp))
+        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun RecentCommandLogCard(commands: List<CommandRecord>) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("Live MQTT Command Acks", style = MaterialTheme.typography.titleLarge)
+            if (commands.isEmpty()) {
+                Text(
+                    text = "No commands sent yet. Tap Ping or any control above.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                commands.take(8).forEach { cmd ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = cmd.action.title,
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = cmd.resultMessage,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Column(horizontalAlignment = Alignment.End) {
+                            CommandStatusBadge(cmd.status)
+                            Text(
+                                text = formatTimestampShort(cmd.timestampMs),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

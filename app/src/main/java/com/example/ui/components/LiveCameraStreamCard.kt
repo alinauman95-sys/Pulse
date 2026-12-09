@@ -1,0 +1,417 @@
+package com.example.ui.components
+
+import android.content.Context
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.CameraFront
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FlipCameraAndroid
+import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.example.model.CameraLensOption
+import com.example.model.RemoteAction
+import com.example.model.StreamAudioState
+import com.example.model.StreamQuality
+import com.example.model.StreamVideoState
+import com.example.ui.theme.AmberReconnect
+import com.example.ui.theme.CrimsonAlert
+import com.example.ui.theme.EmeraldSignal
+import com.example.viewmodel.ControllerLiveState
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun LiveCameraStreamCard(
+    liveState: ControllerLiveState,
+    onStartStream: () -> Unit,
+    onStopStream: () -> Unit,
+    onToggleLens: () -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleQuality: () -> Unit,
+    onSendCommand: (RemoteAction, String?) -> Unit,
+    onSavePhoto: (Context, ByteArray, String) -> Unit
+) {
+    val context = LocalContext.current
+    val streamStatus = liveState.streamStatus
+    val isLive = streamStatus.videoState == StreamVideoState.STREAMING ||
+        streamStatus.videoState == StreamVideoState.STARTING
+
+    val streamBitmap = remember(liveState.latestStreamFrame?.seq, liveState.latestStreamFrame?.capturedAtMs) {
+        liveState.latestStreamFrame?.jpegBytes?.let { bytes ->
+            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+        }
+    }
+
+    val photo = liveState.capturedPhoto
+    val photoBitmap = remember(photo?.commandId) {
+        photo?.jpegBytes?.let { bytes ->
+            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+        }
+    }
+
+    val videoBadgeColor = when (streamStatus.videoState) {
+        StreamVideoState.STREAMING -> EmeraldSignal
+        StreamVideoState.STARTING -> AmberReconnect
+        StreamVideoState.ERROR -> CrimsonAlert
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val videoBadgeText = when (streamStatus.videoState) {
+        StreamVideoState.STREAMING -> if (liveState.streamFps > 0) "VIDEO LIVE • ${liveState.streamFps} FPS" else "VIDEO LIVE"
+        StreamVideoState.STARTING -> "CONNECTING..."
+        StreamVideoState.ERROR -> "VIDEO ERROR"
+        StreamVideoState.STOPPED -> "VIDEO STOPPED"
+        StreamVideoState.IDLE -> "VIDEO IDLE"
+    }
+
+    val effectiveAudioLabel = when {
+        liveState.streamMuted -> "AUDIO MUTED"
+        !isLive && streamStatus.audioState != StreamAudioState.DENIED -> "AUDIO READY"
+        streamStatus.audioState == StreamAudioState.STREAMING -> "AUDIO LIVE"
+        streamStatus.audioState == StreamAudioState.DENIED -> "MIC DENIED"
+        streamStatus.audioState == StreamAudioState.UNAVAILABLE -> "AUDIO UNAVAILABLE"
+        streamStatus.audioState == StreamAudioState.MUTED -> "AUDIO MUTED"
+        else -> "AUDIO ${streamStatus.audioState.label.uppercase()}"
+    }
+    val audioBadgeColor = when {
+        liveState.streamMuted -> AmberReconnect
+        isLive && streamStatus.audioState == StreamAudioState.STREAMING -> EmeraldSignal
+        streamStatus.audioState == StreamAudioState.DENIED || streamStatus.audioState == StreamAudioState.UNAVAILABLE -> CrimsonAlert
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(
+            width = if (isLive) 1.5.dp else 1.dp,
+            color = if (isLive) EmeraldSignal.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Videocam,
+                        contentDescription = null,
+                        tint = if (isLive) EmeraldSignal else MaterialTheme.colorScheme.primary
+                    )
+                    Text("Live Camera & Audio", style = MaterialTheme.typography.titleLarge)
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(99.dp),
+                    color = videoBadgeColor.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, videoBadgeColor.copy(alpha = 0.5f))
+                ) {
+                    Text(
+                        text = videoBadgeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = videoBadgeColor,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(99.dp),
+                    color = audioBadgeColor.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, audioBadgeColor.copy(alpha = 0.5f))
+                ) {
+                    Text(
+                        text = effectiveAudioLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = audioBadgeColor,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            // Start / Stop Live Stream Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onStartStream,
+                    enabled = !isLive,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_start_live_stream")
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text("Start Live Stream", maxLines = 1)
+                }
+
+                Button(
+                    onClick = onStopStream,
+                    enabled = isLive,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = CrimsonAlert,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_stop_live_stream")
+                ) {
+                    Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text("Stop Live Stream", maxLines = 1)
+                }
+            }
+
+            // Front/Back, Mute/Unmute, Quality Toggles
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                FilledTonalButton(
+                    onClick = onToggleLens,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_toggle_stream_lens")
+                ) {
+                    Icon(Icons.Rounded.FlipCameraAndroid, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(
+                        if (liveState.selectedStreamLens == CameraLensOption.FRONT) "Cam: Front" else "Cam: Back",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onToggleMute,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (liveState.streamMuted) AmberReconnect.copy(alpha = 0.22f)
+                        else MaterialTheme.colorScheme.secondaryContainer
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_toggle_stream_audio")
+                ) {
+                    Icon(
+                        imageVector = if (liveState.streamMuted) {
+                            Icons.AutoMirrored.Rounded.VolumeOff
+                        } else {
+                            Icons.AutoMirrored.Rounded.VolumeUp
+                        },
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(
+                        if (liveState.streamMuted) "Audio Muted" else "Audio On",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onToggleQuality,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_toggle_stream_quality")
+                ) {
+                    Icon(Icons.Rounded.HighQuality, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(
+                        if (liveState.selectedStreamQuality == StreamQuality.MEDIUM) "Medium Data" else "Low Data",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
+
+            if (streamStatus.message.isNotBlank() && streamStatus.videoState != StreamVideoState.IDLE) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (streamStatus.videoState == StreamVideoState.ERROR) {
+                        CrimsonAlert.copy(alpha = 0.14f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = streamStatus.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (streamStatus.videoState == StreamVideoState.ERROR) {
+                            CrimsonAlert
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    )
+                }
+            }
+
+            // Live Stream Frame OR Still Photo Preview
+            val activeBitmap = when {
+                isLive && streamBitmap != null -> streamBitmap
+                streamBitmap != null && photoBitmap == null -> streamBitmap
+                else -> photoBitmap ?: streamBitmap
+            }
+
+            if (activeBitmap != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(230.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    Image(
+                        bitmap = activeBitmap.asImageBitmap(),
+                        contentDescription = if (isLive) "Live camera feed from Target device" else "Captured Target camera image",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (isLive && streamBitmap != null) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = CrimsonAlert.copy(alpha = 0.9f),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = "LIVE • ${liveState.selectedStreamLens.label.uppercase()} • ${liveState.selectedStreamQuality.width}p",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onError,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    } else if (photo != null && photoBitmap != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .align(Alignment.BottomCenter)
+                                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${photo.lens} Snapshot • ${formatTimestampShort(photo.capturedAtMs)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            FilledTonalButton(
+                                onClick = { onSavePhoto(context, photo.jpegBytes, photo.lens) },
+                                modifier = Modifier.height(36.dp)
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.size(4.dp))
+                                Text("Save", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Tap Start Live Stream for continuous camera & audio, or use Back/Front Cam below for a single snapshot.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+
+            // Single Photo Snapshot Buttons
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = { onSendCommand(RemoteAction.CAMERA_SNAP, "BACK") },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_snap_back")
+                ) {
+                    Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Back Snap")
+                }
+                OutlinedButton(
+                    onClick = { onSendCommand(RemoteAction.CAMERA_SNAP, "FRONT") },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_snap_front")
+                ) {
+                    Icon(Icons.Rounded.CameraFront, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Front Snap")
+                }
+            }
+        }
+    }
+}
