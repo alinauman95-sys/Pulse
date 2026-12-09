@@ -430,8 +430,15 @@ class TargetCommandExecutor(
 
     private fun openHttpsUrl(payload: String?): Pair<Boolean, String> {
         val raw = payload?.trim().orEmpty()
+        if (raw.isEmpty() || raw.any { it.isWhitespace() || it.isISOControl() }) {
+            return false to "URL cannot contain whitespace or control characters"
+        }
         val parsed = runCatching { Uri.parse(raw) }.getOrNull()
-        if (parsed == null || parsed.scheme?.lowercase() != "https" || parsed.host.isNullOrBlank()) {
+        if (parsed == null ||
+            parsed.scheme?.lowercase() != "https" ||
+            parsed.host.isNullOrBlank() ||
+            !parsed.userInfo.isNullOrEmpty()
+        ) {
             return false to "Only valid https:// URLs can be opened remotely"
         }
         return try {

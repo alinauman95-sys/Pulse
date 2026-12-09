@@ -35,7 +35,12 @@ BROKER_PORT = 8884
 HEARTBEAT_SECONDS = 5
 REPLAY_WINDOW_MS = 300_000
 MAX_REPLAY_CACHE = 500
+MAX_CMD_BYTES = 65_536
 PHONE_RE = re.compile(r"^[+0-9#*()][+0-9#*\-() ]{2,19}$")
+
+
+def sanitize_device_id(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_\-]", "", str(raw or "").strip())[:48]
 
 
 def load_or_create_config():
@@ -46,6 +51,10 @@ def load_or_create_config():
             pass
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             cfg = json.load(f)
+        clean_id = sanitize_device_id(cfg.get("device_id", ""))
+        if len(clean_id) < 4:
+            raise ValueError("Invalid device_id in config.json (must match [A-Za-z0-9_-]{4,48})")
+        cfg["device_id"] = clean_id
         if "allow_shell" not in cfg:
             cfg["allow_shell"] = True
         return cfg
@@ -192,10 +201,10 @@ def capture_camera_frame_bytes(lens: str, size=(640, 640), quality=68):
     cam_id = "1" if lens.upper() == "FRONT" else "0"
     fd, tmp_path = tempfile.mkstemp(prefix="pulselink_snap_", suffix=".jpg")
     os.close(fd)
-    ok, err = run_termux(["termux-camera-photo", "-c", cam_id, tmp_path], timeout=18)
-    if not ok or not os.path.exists(tmp_path):
-        return False, f"Camera failed ({err or 'grant Camera permission to Termux:API'})", ""
     try:
+        ok, err = run_termux(["termux-camera-photo", "-c", cam_id, tmp_path], timeout=18)
+        if not ok or not os.path.exists(tmp_path):
+            return False, f"Camera failed ({err or 'grant Camera permission to Termux:API'})", ""
         try:
             from PIL import Image
             import io
@@ -517,8 +526,9 @@ def execute_action(action: str, payload: str, state: TargetState, cfg: dict, cli
         return ok, "Spoke text aloud" if ok else "termux-tts-speak unavailable", extra, media_event
 
     if norm == "CLIPBOARD_PUSH":
-        ok, _ = run_termux(["termux-clipboard-set", payload or ""])
-        return ok, f"Copied {len(payload or '')} chars to clipboard" if ok else "Clipboard failed", extra, media_event
+        clip_text = (payload or "")[:8000]
+        ok, _ = run_termux(["termux-clipboard-set", clip_text])
+        return ok, f"Copied {len(clip_text)} chars to clipboard" if ok else "Clipboard failed", extra, media_event
 
     if norm == "CLIPBOARD_PULL":
         ok, out = run_termux(["termux-clipboard-get"])
@@ -527,10 +537,10 @@ def execute_action(action: str, payload: str, state: TargetState, cfg: dict, cli
 
     if norm == "OPEN_URL":
         cleaned = (payload or "").strip()
-        if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
             return False, "URL cannot contain whitespace or control characters", extra, media_event
         parsed = urlparse(cleaned)
-        if parsed.scheme.lower() == "https" and parsed.netloc:
+        if parsed.scheme.lower() == "https" and parsed.netloc and not parsed.username and not parsed.password:
             ok, _ = run_termux(["termux-open-url", cleaned])
             return ok, f"Opened {parsed.netloc}" if ok else "termux-open-url failed", extra, media_event
         return False, "Only valid https:// URLs can be opened remotely", extra, media_event
@@ -662,6 +672,8 @@ def main():
             publish_telemetry(c, cfg, state)
 
     def on_message(c, _userdata, msg):
+        if not msg.payload or len(msg.payload) > MAX_CMD_BYTES:
+            return
         try:
             data = json.loads(msg.payload.decode("utf-8"))
         except Exception:

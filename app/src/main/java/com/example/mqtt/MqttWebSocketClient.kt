@@ -379,6 +379,14 @@ class MqttWebSocketClient(
         onConnAckSuccess: (Boolean) -> Unit
     ) {
         synchronized(readBuffer) {
+            if (chunk.size > MAX_INCOMING_PACKET_BYTES ||
+                readBuffer.size() + chunk.size > MAX_INCOMING_PACKET_BYTES
+            ) {
+                Log.w(TAG, "Incoming MQTT buffer exceeded ${MAX_INCOMING_PACKET_BYTES}B; resetting connection")
+                readBuffer.reset()
+                webSocket.cancel()
+                return
+            }
             readBuffer.write(chunk)
             val bytes = readBuffer.toByteArray()
             var offset = 0
@@ -391,6 +399,7 @@ class MqttWebSocketClient(
                 var remainingLength = 0
                 var lenBytes = 0
                 var incompleteVarInt = false
+                var malformedVarInt = false
 
                 while (true) {
                     val idx = offset + 1 + lenBytes
@@ -402,10 +411,19 @@ class MqttWebSocketClient(
                     remainingLength += (encodedByte and 0x7F) * multiplier
                     lenBytes++
                     if ((encodedByte and 0x80) == 0) break
+                    if (lenBytes >= 4) {
+                        malformedVarInt = true
+                        break
+                    }
                     multiplier *= 128
-                    if (lenBytes >= 4) break
                 }
 
+                if (malformedVarInt || remainingLength < 0 || remainingLength > MAX_INCOMING_PACKET_BYTES) {
+                    Log.w(TAG, "Rejected malformed or oversized MQTT packet (len=$remainingLength)")
+                    readBuffer.reset()
+                    webSocket.cancel()
+                    return
+                }
                 if (incompleteVarInt) break
                 val totalPacketLen = 1 + lenBytes + remainingLength
                 if (offset + totalPacketLen > bytes.size) break
@@ -422,6 +440,24 @@ class MqttWebSocketClient(
                 readBuffer.write(bytes, offset, bytes.size - offset)
             }
         }
+    }
+
+    internal fun validateIncomingFrameForTest(packetBytes: ByteArray): Boolean {
+        if (packetBytes.size > MAX_INCOMING_PACKET_BYTES || packetBytes.size < 2) return false
+        var multiplier = 1
+        var remainingLength = 0
+        var lenBytes = 0
+        while (true) {
+            val idx = 1 + lenBytes
+            if (idx >= packetBytes.size) return false
+            val encodedByte = packetBytes[idx].toInt() and 0xFF
+            remainingLength += (encodedByte and 0x7F) * multiplier
+            lenBytes++
+            if ((encodedByte and 0x80) == 0) break
+            if (lenBytes >= 4) return false
+            multiplier *= 128
+        }
+        return remainingLength in 0..MAX_INCOMING_PACKET_BYTES
     }
 
     private fun processPacket(
@@ -594,5 +630,6 @@ class MqttWebSocketClient(
         private const val BASE_RETRY_MS = 3_000L
         private const val MAX_RETRY_MS = 30_000L
         private const val MAX_QOS0_QUEUE_BYTES = 384_000L
+        internal const val MAX_INCOMING_PACKET_BYTES = 2 * 1024 * 1024
     }
 }

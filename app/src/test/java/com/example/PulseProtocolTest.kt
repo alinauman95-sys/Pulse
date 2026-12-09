@@ -195,4 +195,68 @@ class PulseProtocolTest {
         assertEquals(0x30.toByte(), pkt[0])
         assertTrue(pkt.size > msg.toByteArray().size)
     }
+
+    @Test
+    fun mqttFrameValidation_rejectsOversizedAndMalformedVarIntFrames() {
+        val client = MqttWebSocketClient()
+        // Valid minimal PINGRESP (0xD0, 0x00)
+        assertTrue(client.validateIncomingFrameForTest(byteArrayOf(0xD0.toByte(), 0x00)))
+        // Oversized remainingLength (> 2 MB): 0x80 0x80 0x80 0x02 = 4,194,304 bytes
+        assertFalse(
+            client.validateIncomingFrameForTest(
+                byteArrayOf(0x30, 0x80.toByte(), 0x80.toByte(), 0x80.toByte(), 0x02)
+            )
+        )
+        // Malformed 4+ continuation bits varint
+        assertFalse(
+            client.validateIncomingFrameForTest(
+                byteArrayOf(0x30, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x01)
+            )
+        )
+    }
+
+    @Test
+    fun telemetryParser_enforcesDeviceIdAndHmacBinding() {
+        val deviceId = "PL-AUDIT123"
+        val pin = "A9K2M7P4R8T3"
+        val ts = System.currentTimeMillis()
+        val canonical = "$deviceId|TestPhone|88|false|WIFI|false|60|false|NORMAL|false|$ts"
+        val sig = CryptoAuth.signBody(pin, canonical)
+        assertTrue(
+            PulseTopics.verifyTelemetryFields(
+                secretPin = pin,
+                expectedDeviceId = deviceId,
+                deviceId = deviceId,
+                displayName = "TestPhone",
+                batteryPct = 88,
+                charging = false,
+                network = "WIFI",
+                torchOn = false,
+                volumePct = 60,
+                ringing = false,
+                ringerModeRaw = "NORMAL",
+                accessibilityEnabled = false,
+                ts = ts,
+                sig = sig
+            )
+        )
+        assertFalse(
+            PulseTopics.verifyTelemetryFields(
+                secretPin = pin,
+                expectedDeviceId = "PL-OTHER999",
+                deviceId = deviceId,
+                displayName = "TestPhone",
+                batteryPct = 88,
+                charging = false,
+                network = "WIFI",
+                torchOn = false,
+                volumePct = 60,
+                ringing = false,
+                ringerModeRaw = "NORMAL",
+                accessibilityEnabled = false,
+                ts = ts,
+                sig = sig
+            )
+        )
+    }
 }

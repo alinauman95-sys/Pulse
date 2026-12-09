@@ -225,7 +225,32 @@ object PulseTopics {
         }.toString()
     }
 
-    fun parseTelemetry(jsonRaw: String, secretPin: String): Pair<String?, TargetTelemetrySnapshot>? {
+    internal fun verifyTelemetryFields(
+        secretPin: String,
+        expectedDeviceId: String?,
+        deviceId: String,
+        displayName: String,
+        batteryPct: Int,
+        charging: Boolean,
+        network: String,
+        torchOn: Boolean,
+        volumePct: Int,
+        ringing: Boolean,
+        ringerModeRaw: String,
+        accessibilityEnabled: Boolean,
+        ts: Long,
+        sig: String
+    ): Boolean {
+        if (expectedDeviceId != null && deviceId != expectedDeviceId) return false
+        val canonical = "$deviceId|$displayName|$batteryPct|$charging|$network|$torchOn|$volumePct|$ringing|$ringerModeRaw|$accessibilityEnabled|$ts"
+        return CryptoAuth.verifyBody(secretPin, canonical, sig)
+    }
+
+    fun parseTelemetry(
+        jsonRaw: String,
+        secretPin: String,
+        expectedDeviceId: String? = null
+    ): Pair<String?, TargetTelemetrySnapshot>? {
         val obj = runCatching { JSONObject(jsonRaw) }.getOrNull() ?: return null
         val deviceId = obj.optString("deviceId")
         val displayName = obj.optString("displayName")
@@ -240,8 +265,23 @@ object PulseTopics {
         val ts = obj.optLong("ts", 0L)
         val sig = obj.optString("sig", "")
 
-        val canonical = "$deviceId|$displayName|$batteryPct|$charging|$network|$torchOn|$volumePct|$ringing|$ringerModeRaw|$a11y|$ts"
-        if (!CryptoAuth.verifyBody(secretPin, canonical, sig)) {
+        if (!verifyTelemetryFields(
+                secretPin = secretPin,
+                expectedDeviceId = expectedDeviceId,
+                deviceId = deviceId,
+                displayName = displayName,
+                batteryPct = batteryPct,
+                charging = charging,
+                network = network,
+                torchOn = torchOn,
+                volumePct = volumePct,
+                ringing = ringing,
+                ringerModeRaw = ringerModeRaw,
+                accessibilityEnabled = a11y,
+                ts = ts,
+                sig = sig
+            )
+        ) {
             return null
         }
         val safeDisplayName = displayName.takeIf { it.isNotBlank() }

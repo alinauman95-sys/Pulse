@@ -118,6 +118,10 @@ class PulseLinkViewModel(
     private var wasOnlineBeforeDrop: Boolean = false
     private var fpsWindowStartMs: Long = 0L
     private var fpsFrameCounter: Int = 0
+    private var lastTelemetryTs: Long = 0L
+    private val seenInboundIds = LinkedHashSet<String>()
+    private val seenInboundOrder = ArrayDeque<String>()
+    private val inboundDedupLock = Any()
 
     init {
         viewModelScope.launch {
@@ -172,6 +176,11 @@ class PulseLinkViewModel(
                     activeMqttSessionKey = newKey
                     fpsWindowStartMs = 0L
                     fpsFrameCounter = 0
+                    lastTelemetryTs = 0L
+                    synchronized(inboundDedupLock) {
+                        seenInboundIds.clear()
+                        seenInboundOrder.clear()
+                    }
                     _controllerLive.value = ControllerLiveState()
                     _controllerCommands.value = emptyList()
                     appendControllerEvent(
@@ -253,8 +262,14 @@ class PulseLinkViewModel(
                 )
             }
             PulseTopics.telemetry(target.deviceId) -> {
-                val parsed = PulseTopics.parseTelemetry(payload, target.secretPin) ?: return
+                val parsed = PulseTopics.parseTelemetry(
+                    jsonRaw = payload,
+                    secretPin = target.secretPin,
+                    expectedDeviceId = target.deviceId
+                ) ?: return
                 val telemetry = parsed.second
+                if (telemetry.updatedAtMs < lastTelemetryTs) return
+                lastTelemetryTs = telemetry.updatedAtMs
                 wasOnlineBeforeDrop = true
                 if (!telemetry.charging && telemetry.batteryPct <= 15 && !lowBatteryAlertedForTarget) {
                     lowBatteryAlertedForTarget = true
@@ -274,7 +289,8 @@ class PulseLinkViewModel(
             }
             PulseTopics.ack(target.deviceId) -> {
                 val obj = runCatching { JSONObject(payload) }.getOrNull() ?: return
-                val cmdId = obj.optString("id")
+                val cmdId = obj.optString("id").trim()
+                if (cmdId.isBlank()) return
                 val actionRaw = obj.optString("action")
                 val statusRaw = obj.optString("status")
                 val msg = obj.optString("message", "Done")
@@ -284,6 +300,7 @@ class PulseLinkViewModel(
                 val canonical = "$cmdId|$actionRaw|$statusRaw|$msg|$ts"
                 if (!CryptoAuth.isTimestampFresh(ts)) return
                 if (!CryptoAuth.verifyBody(target.secretPin, canonical, sig)) return
+                if (!recordInboundNonce("ack:$cmdId")) return
 
                 val parsedStatus = CommandStatus.fromRaw(statusRaw)
                 val parsedAction = RemoteAction.fromRaw(actionRaw)
@@ -311,8 +328,12 @@ class PulseLinkViewModel(
                 )
             }
             PulseTopics.media(target.deviceId) -> {
-                when (val media = PulseTopics.parseMedia(payload, target.secretPin)) {
+                val parsedMedia = PulseTopics.parseMedia(payload, target.secretPin) ?: return
+                val mediaId = runCatching { JSONObject(payload).optString("id").trim() }.getOrDefault("")
+                if (mediaId.isBlank() || !recordInboundNonce("media:$mediaId")) return
+                when (parsedMedia) {
                     is PulseTopics.ParsedMedia.Photo -> {
+                        val media = parsedMedia
                         _controllerLive.value = _controllerLive.value.copy(capturedPhoto = media.photo)
                         appendControllerEvent(
                             ConnectionEventType.COMMAND_EXECUTED,
@@ -320,13 +341,13 @@ class PulseLinkViewModel(
                         )
                     }
                     is PulseTopics.ParsedMedia.Shell -> {
-                        _controllerLive.value = _controllerLive.value.copy(shellOutput = media.output)
+                        _controllerLive.value = _controllerLive.value.copy(shellOutput = parsedMedia.output)
                     }
                     is PulseTopics.ParsedMedia.Location -> {
-                        _controllerLive.value = _controllerLive.value.copy(lastLocation = media.fix)
+                        _controllerLive.value = _controllerLive.value.copy(lastLocation = parsedMedia.fix)
                         appendControllerEvent(
                             ConnectionEventType.COMMAND_EXECUTED,
-                            "Location fix: ${"%.4f".format(media.fix.latitude)}, ${"%.4f".format(media.fix.longitude)}"
+                            "Location fix: ${"%.4f".format(parsedMedia.fix.latitude)}, ${"%.4f".format(parsedMedia.fix.longitude)}"
                         )
                     }
                     is PulseTopics.ParsedMedia.VideoFrame -> {
@@ -346,7 +367,7 @@ class PulseLinkViewModel(
                             cur.streamStatus
                         }
                         _controllerLive.value = cur.copy(
-                            latestStreamFrame = media.frame,
+                            latestStreamFrame = parsedMedia.frame,
                             streamFps = nextFps,
                             streamStatus = promotedStatus
                         )
@@ -356,7 +377,7 @@ class PulseLinkViewModel(
                         val streamActive = cur.streamStatus.videoState == StreamVideoState.STREAMING ||
                             cur.streamStatus.videoState == StreamVideoState.STARTING
                         if (!cur.streamMuted && streamActive) {
-                            audioPlayer.enqueueUlawChunk(media.chunk.sampleRateHz, media.chunk.ulawBytes)
+                            audioPlayer.enqueueUlawChunk(parsedMedia.chunk.sampleRateHz, parsedMedia.chunk.ulawBytes)
                             if (cur.streamStatus.audioState != StreamAudioState.STREAMING) {
                                 _controllerLive.value = cur.copy(
                                     streamStatus = cur.streamStatus.copy(audioState = StreamAudioState.STREAMING)
@@ -365,21 +386,20 @@ class PulseLinkViewModel(
                         }
                     }
                     is PulseTopics.ParsedMedia.StreamStatus -> {
-                        if (media.status.videoState == StreamVideoState.STOPPED ||
-                            media.status.videoState == StreamVideoState.ERROR
+                        if (parsedMedia.status.videoState == StreamVideoState.STOPPED ||
+                            parsedMedia.status.videoState == StreamVideoState.ERROR
                         ) {
                             audioPlayer.stopPlayback()
                             fpsFrameCounter = 0
                             fpsWindowStartMs = 0L
                         }
                         _controllerLive.value = _controllerLive.value.copy(
-                            streamStatus = media.status,
-                            streamFps = if (media.status.videoState == StreamVideoState.STOPPED ||
-                                media.status.videoState == StreamVideoState.ERROR
+                            streamStatus = parsedMedia.status,
+                            streamFps = if (parsedMedia.status.videoState == StreamVideoState.STOPPED ||
+                                parsedMedia.status.videoState == StreamVideoState.ERROR
                             ) 0 else _controllerLive.value.streamFps
                         )
                     }
-                    null -> Unit
                 }
             }
         }
@@ -754,6 +774,16 @@ class PulseLinkViewModel(
         _controllerEvents.value = (listOf(evt) + _controllerEvents.value).take(40)
     }
 
+    private fun recordInboundNonce(key: String): Boolean = synchronized(inboundDedupLock) {
+        if (!seenInboundIds.add(key)) return@synchronized false
+        seenInboundOrder.addLast(key)
+        if (seenInboundOrder.size > MAX_INBOUND_NONCE_CACHE) {
+            val oldest = seenInboundOrder.removeFirst()
+            seenInboundIds.remove(oldest)
+        }
+        true
+    }
+
     override fun onCleared() {
         super.onCleared()
         audioPlayer.release()
@@ -767,5 +797,6 @@ class PulseLinkViewModel(
     private companion object {
         const val TAG = "PulseLinkVM"
         const val ALERT_CHANNEL_ID = "pulselink_smart_alerts"
+        const val MAX_INBOUND_NONCE_CACHE = 600
     }
 }

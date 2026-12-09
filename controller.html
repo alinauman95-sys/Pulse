@@ -147,7 +147,7 @@
       color: var(--cyan);
       border-color: var(--cyan);
     }
-    button.small { min-height: 44px; padding: 8px 12px; font-size: 12px; border-radius: 10px; }
+    button.small { min-height: 48px; padding: 8px 12px; font-size: 12px; border-radius: 10px; }
     input[type="range"] {
       padding: 0;
       height: 36px;
@@ -497,7 +497,10 @@
     fpsCount: 0,
     audioCtx: null,
     gainNode: null,
-    nextAudioPlayTime: 0
+    nextAudioPlayTime: 0,
+    lastTelemetryTs: 0,
+    seenMsgIds: new Set(),
+    seenMsgOrder: []
   };
 
   // G.711 mu-law 8-bit -> Float32 PCM decode lookup table (matches Android G711UlawCodec)
@@ -595,15 +598,38 @@
     return cid;
   }
 
+  function sanitizeDeviceId(raw) {
+    return String(raw || "").trim().replace(/[^A-Za-z0-9_\-]/g, "").slice(0, 48);
+  }
+
+  function recordInboundNonce(key) {
+    if (!key || state.seenMsgIds.has(key)) return false;
+    state.seenMsgIds.add(key);
+    state.seenMsgOrder.push(key);
+    if (state.seenMsgOrder.length > 600) {
+      const oldest = state.seenMsgOrder.shift();
+      state.seenMsgIds.delete(oldest);
+    }
+    return true;
+  }
+
   function loadStorage() {
     state.clientId = getOrCreateClientId();
     try {
-      state.devices = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
-      if (!Array.isArray(state.devices)) state.devices = [];
+      const rawList = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+      state.devices = Array.isArray(rawList)
+        ? rawList
+            .map((d) => ({
+              deviceId: sanitizeDeviceId(d?.deviceId),
+              secretPin: String(d?.secretPin || "").trim(),
+              displayName: String(d?.displayName || "").trim().slice(0, 48)
+            }))
+            .filter((d) => d.deviceId.length >= 4 && d.secretPin.length >= 8)
+        : [];
     } catch (_) {
       state.devices = [];
     }
-    state.activeId = localStorage.getItem(ACTIVE_KEY) || (state.devices[0]?.deviceId || "");
+    state.activeId = sanitizeDeviceId(localStorage.getItem(ACTIVE_KEY) || "") || (state.devices[0]?.deviceId || "");
   }
 
   function persistStorage() {
@@ -643,16 +669,16 @@
     const txt = String(raw || "").trim();
     if (txt.toLowerCase().startsWith("pulselink://")) {
       const u = new URL(txt);
-      const id = (u.searchParams.get("id") || "").trim();
+      const id = sanitizeDeviceId(u.searchParams.get("id") || "");
       const pin = (u.searchParams.get("pin") || "").trim();
-      const name = (u.searchParams.get("name") || id).trim();
+      const name = (u.searchParams.get("name") || id).trim().slice(0, 48) || id;
       if (id.length >= 4 && pin.length >= 8) return { deviceId: id, secretPin: pin, displayName: name };
     }
     if (txt.startsWith("{")) {
       const obj = JSON.parse(txt);
-      const id = String(obj.deviceId || obj.id || "").trim();
+      const id = sanitizeDeviceId(obj.deviceId || obj.id || "");
       const pin = String(obj.secretPin || obj.pin || "").trim();
-      const name = String(obj.displayName || obj.name || id).trim();
+      const name = String(obj.displayName || obj.name || id).trim().slice(0, 48) || id;
       if (id.length >= 4 && pin.length >= 8) return { deviceId: id, secretPin: pin, displayName: name };
     }
     return null;
@@ -678,6 +704,9 @@
     resetStreamPlayback();
     state.streamVideoState = "IDLE";
     state.streamAudioState = "IDLE";
+    state.lastTelemetryTs = 0;
+    state.seenMsgIds.clear();
+    state.seenMsgOrder = [];
     state.telemetry = { torchOn: false, ringing: false, volumePct: 50, ringerMode: "NORMAL" };
     if (state.mqttClient) {
       try { state.mqttClient.end(true); } catch (_) {}
@@ -743,6 +772,7 @@
     client.on("message", async (topic, payloadBuf) => {
       const current = getActiveDevice();
       if (!current || topic.indexOf(`pulselink/v1/${current.deviceId}/`) !== 0) return;
+      if (!payloadBuf || payloadBuf.length > 1600000) return;
       let data;
       try { data = JSON.parse(payloadBuf.toString()); } catch (_) { return; }
 
@@ -762,11 +792,15 @@
         appendLog(`Presence -> ${data.status} (${state.presenceSource})`);
         refreshStatusBadges();
       } else if (topic.endsWith("/telemetry")) {
+        if (data.deviceId !== current.deviceId) return;
+        const telTs = Number(data.ts || 0);
+        if (!Number.isFinite(telTs) || telTs < state.lastTelemetryTs) return;
         const displayName = String(data.displayName || "");
         const ringerMode = String(data.ringerMode || "NORMAL");
         const canonical = `${data.deviceId}|${displayName}|${data.batteryPct}|${data.charging}|${data.network}|${data.torchOn}|${data.volumePct}|${data.ringing}|${ringerMode}|${data.accessibilityEnabled}|${data.ts}`;
         const expectedSig = await hmacSha256Hex(current.secretPin, canonical);
         if (!constantTimeEquals(expectedSig, data.sig)) return;
+        state.lastTelemetryTs = telTs;
         state.telemetry = {
           batteryPct: data.batteryPct ?? 100,
           charging: Boolean(data.charging),
@@ -781,11 +815,14 @@
         if (displayName) el("targetTitle").textContent = displayName;
         refreshStatusBadges();
       } else if (topic.endsWith("/ack")) {
+        const ackId = String(data.id || "").trim();
+        if (!ackId) return;
         const tsNum = Number(data.ts || 0);
         if (!Number.isFinite(tsNum) || Math.abs(Date.now() - tsNum) > 300000) return;
         const canonical = `${data.id}|${data.action}|${data.status}|${data.message}|${data.ts}`;
         const expectedSig = await hmacSha256Hex(current.secretPin, canonical);
         if (!constantTimeEquals(expectedSig, data.sig)) return;
+        if (!recordInboundNonce("ack:" + ackId)) return;
         appendLog(`${data.action} [${data.status}]: ${data.message}`);
         if (data.action === "CLIPBOARD_PULL" && data.status === "ACKED") {
           el("pulledClipBox").textContent = "Target Clipboard: " + (data.extra || data.message);
@@ -795,11 +832,14 @@
           term.textContent = `$ ${data.message}\n` + (data.extra || "");
         }
       } else if (topic.endsWith("/media")) {
+        const mediaId = String(data.id || "").trim();
+        if (!mediaId) return;
         const tsNum = Number(data.ts || 0);
         if (!Number.isFinite(tsNum) || Math.abs(Date.now() - tsNum) > 300000) return;
         const canonical = `${data.id}|${data.kind}|${data.ts}`;
         const expectedSig = await hmacSha256Hex(current.secretPin, canonical);
         if (!constantTimeEquals(expectedSig, data.sig)) return;
+        if (!recordInboundNonce("media:" + mediaId)) return;
         if (data.kind === "PHOTO" && typeof data.base64 === "string" && data.base64.length <= 1400000 && /^[A-Za-z0-9+/=]+$/.test(data.base64)) {
           const dataUrl = "data:image/jpeg;base64," + data.base64;
           el("capturedPhoto").src = dataUrl;
@@ -1057,11 +1097,11 @@
   }
 
   function savePairedDevice(deviceId, secretPin, displayName) {
-    const id = deviceId.trim();
-    const pin = secretPin.trim();
-    const name = (displayName || id).trim();
+    const id = sanitizeDeviceId(deviceId);
+    const pin = String(secretPin || "").trim();
+    const name = (String(displayName || id)).trim().slice(0, 48) || id;
     if (id.length < 4 || pin.length < 8) {
-      showToast("Device_ID (4+ chars) and Secret_PIN (8+ chars) required");
+      showToast("Device_ID (4+ valid chars) and Secret_PIN (8+ chars) required");
       return;
     }
     state.devices = state.devices.filter((d) => d.deviceId !== id);
@@ -1125,8 +1165,9 @@
   el("openUrlBtn").onclick = () => {
     const raw = el("clipboardInput").value.trim();
     try {
+      if (!raw || /[\s\u0000-\u001F]/.test(raw)) throw new Error("invalid chars");
       const u = new URL(raw);
-      if (u.protocol !== "https:") throw new Error("https required");
+      if (u.protocol !== "https:" || u.username || u.password) throw new Error("https required");
       sendCommand("OPEN_URL", u.toString());
     } catch (_) {
       showToast("Enter a valid https:// URL");

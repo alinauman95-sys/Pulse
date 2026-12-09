@@ -42,28 +42,38 @@ jobs:
         shell: bash
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          mkdir -p "$SDK_ROOT"
+          SUDO=""
+          if ! mkdir -p "$SDK_ROOT" 2>/dev/null || [ ! -w "$SDK_ROOT" ]; then
+            if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+              SUDO="sudo -E"
+              $SUDO mkdir -p "$SDK_ROOT"
+            else
+              SDK_ROOT="${HOME}/android-sdk"
+              mkdir -p "$SDK_ROOT"
+            fi
+          fi
+
           SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n1 || true)"
           if [ -z "$SDKMANAGER" ]; then
             TMP_TOOLS="$(mktemp -d)"
             curl -sSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o "$TMP_TOOLS/cmdline-tools.zip"
             unzip -q "$TMP_TOOLS/cmdline-tools.zip" -d "$TMP_TOOLS"
-            mkdir -p "$SDK_ROOT/cmdline-tools/latest"
-            cp -R "$TMP_TOOLS/cmdline-tools/." "$SDK_ROOT/cmdline-tools/latest/"
+            $SUDO mkdir -p "$SDK_ROOT/cmdline-tools/latest"
+            $SUDO cp -R "$TMP_TOOLS/cmdline-tools/." "$SDK_ROOT/cmdline-tools/latest/"
             rm -rf "$TMP_TOOLS"
             SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           fi
-          chmod +x "$SDKMANAGER"
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+          if [ ! -x "$SDKMANAGER" ]; then
+            $SUDO chmod +x "$SDKMANAGER"
+          fi
+          { yes || true; } | $SUDO "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          $SUDO "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
             "platform-tools" \
             "platforms;android-36.1" \
             "build-tools;36.0.0"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          if [ -d "$SDK_ROOT/cmdline-tools/latest/bin" ]; then
-            echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          fi
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
       - name: Cache & setup Gradle
