@@ -39,7 +39,32 @@ jobs:
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_ROOT"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n1 || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            TMP_TOOLS="$(mktemp -d)"
+            curl -sSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o "$TMP_TOOLS/cmdline-tools.zip"
+            unzip -q "$TMP_TOOLS/cmdline-tools.zip" -d "$TMP_TOOLS"
+            mkdir -p "$SDK_ROOT/cmdline-tools/latest"
+            cp -R "$TMP_TOOLS/cmdline-tools/." "$SDK_ROOT/cmdline-tools/latest/"
+            rm -rf "$TMP_TOOLS"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          chmod +x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" \
+            "platforms;android-36.1" \
+            "build-tools;36.0.0"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          if [ -d "$SDK_ROOT/cmdline-tools/latest/bin" ]; then
+            echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          fi
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
       - name: Cache & setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -48,7 +73,7 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Run protocol unit tests
-        run: ./gradlew :app:testDebugUnitTest --tests com.example.PulseProtocolTest
+        run: ./gradlew :app:testDebugUnitTest --tests com.example.PulseProtocolTest --no-daemon --max-workers=2
 
       - name: Prepare release signing keystore
         id: signing
@@ -84,7 +109,7 @@ jobs:
           fi
 
       - name: Build signed Release APK
-        run: ./gradlew :app:assembleRelease
+        run: ./gradlew :app:assembleRelease --no-daemon --max-workers=2
 
       - name: Stage Release APK & Checksum
         id: assets

@@ -166,4 +166,33 @@ class PulseProtocolTest {
         assertTrue(CryptoAuth.verifyBody(pin, "ss_1|STREAM_STATUS|$ts", ssSig))
         assertFalse(CryptoAuth.verifyBody("WRONGPIN1234", "ac_1|AUDIO_CHUNK|$ts", acSig))
     }
+
+    @Test
+    fun g711UlawCodec_handlesEmptyAndExtremePcmBoundariesCleanly() {
+        assertEquals(0, G711UlawCodec.encodePcm16ToUlaw(shortArrayOf()).size)
+        assertEquals(0, G711UlawCodec.decodeUlawToPcm16(byteArrayOf()).size)
+        val extremes = shortArrayOf(Short.MIN_VALUE, Short.MAX_VALUE, -32767, 32767, 0)
+        val encoded = G711UlawCodec.encodePcm16ToUlaw(extremes)
+        assertEquals(extremes.size, encoded.size)
+        val decoded = G711UlawCodec.decodeUlawToPcm16(encoded)
+        assertEquals(extremes.size, decoded.size)
+        assertTrue(decoded[0] < -30000)
+        assertTrue(decoded[1] > 30000)
+    }
+
+    @Test
+    fun mqttPublishPacket_encodesQos0MediaAndUnicodePayloadCleanly() {
+        val client = MqttWebSocketClient()
+        val msg = "{\"kind\":\"SHELL\",\"output\":\"✓ Connected\"}"
+        val pkt = client.encodePublishPacket(
+            topic = "pulselink/v1/PL-TEST1234/media",
+            message = msg,
+            qos = 0,
+            retain = false,
+            packetId = 0
+        )
+        // QoS 0, retain=false -> header byte 0x30
+        assertEquals(0x30.toByte(), pkt[0])
+        assertTrue(pkt.size > msg.toByteArray().size)
+    }
 }

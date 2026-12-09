@@ -387,9 +387,11 @@ def start_live_stream(client, cfg, state: TargetState, raw_payload: str):
                     ["termux-microphone-record", "-f", rec_path, "-l", "1", "-e", "aac"],
                     timeout=5,
                 )
-                if state.stream_stop_event.wait(1.05):
+                interrupted = state.stream_stop_event.wait(1.05)
+                if ok_rec:
+                    run_termux(["termux-microphone-record", "-q"], timeout=3)
+                if interrupted:
                     break
-                run_termux(["termux-microphone-record", "-q"], timeout=3)
                 if not ok_rec or not os.path.exists(rec_path) or os.path.getsize(rec_path) == 0:
                     publish_media_packet(
                         client,
@@ -452,42 +454,45 @@ def execute_action(action: str, payload: str, state: TargetState, cfg: dict, cli
     media_event = None
     norm = action.strip().upper()
 
-    if action == "TORCH_ON":
+    if norm == "TORCH_ON":
         ok, _ = run_termux(["termux-torch", "on"])
         if ok:
             state.torch_on = True
         return ok, "Flashlight turned ON" if ok else "termux-torch unavailable", extra, media_event
 
-    if action == "TORCH_OFF":
+    if norm == "TORCH_OFF":
         ok, _ = run_termux(["termux-torch", "off"])
         if ok:
             state.torch_on = False
         return ok, "Flashlight turned OFF" if ok else "termux-torch unavailable", extra, media_event
 
-    if action == "FIND_RING_START":
+    if norm == "FIND_RING_START":
         start_alarm_loop(state)
         return True, "Loud Find-My-Phone alarm started", extra, media_event
 
-    if action == "FIND_RING_STOP":
+    if norm == "FIND_RING_STOP":
         state.ring_stop_event.set()
         state.ringing = False
         return True, "Target alarm silenced", extra, media_event
 
-    if action == "VOLUME_SET":
-        pct = max(0, min(100, int(payload or "50")))
+    if norm == "VOLUME_SET":
+        try:
+            pct = max(0, min(100, int((payload or "50").strip())))
+        except ValueError:
+            return False, "Invalid volume percentage", extra, media_event
         vol = round(pct * 15 / 100)
         ok, _ = run_termux(["termux-volume", "music", str(vol)])
         return ok, f"Media volume set to {pct}%" if ok else "termux-volume unavailable", extra, media_event
 
-    if action in ("VOLUME_UP", "VOLUME_DOWN"):
+    if norm in ("VOLUME_UP", "VOLUME_DOWN"):
         cur = read_volume_pct()
-        nxt = max(0, min(100, cur + (10 if action == "VOLUME_UP" else -10)))
+        nxt = max(0, min(100, cur + (10 if norm == "VOLUME_UP" else -10)))
         vol = round(nxt * 15 / 100)
         ok, _ = run_termux(["termux-volume", "music", str(vol)])
         return ok, f"Volume adjusted to {nxt}%" if ok else "termux-volume unavailable", extra, media_event
 
-    if action == "RINGER_MODE":
-        mode = (payload or "NORMAL").upper()
+    if norm == "RINGER_MODE":
+        mode = (payload or "NORMAL").strip().upper()
         state.ringer_mode = mode if mode in ("NORMAL", "VIBRATE", "SILENT") else "NORMAL"
         if mode == "SILENT":
             run_termux(["termux-volume", "ring", "0"])
@@ -498,29 +503,29 @@ def execute_action(action: str, payload: str, state: TargetState, cfg: dict, cli
             run_termux(["termux-volume", "ring", "7"])
         return True, f"Ringer mode updated to {state.ringer_mode}", extra, media_event
 
-    if action == "VIBRATE_PATTERN":
+    if norm == "VIBRATE_PATTERN":
         parts = [max(50, min(5000, int(p.strip()))) for p in (payload or "500").split(",") if p.strip().isdigit()]
         total_ms = sum(parts[:8]) if parts else 500
         ok, _ = run_termux(["termux-vibrate", "-f", "-d", str(min(5000, total_ms))])
         return ok, f"Vibrated ({total_ms}ms)", extra, media_event
 
-    if action == "TTS_SPEAK":
+    if norm == "TTS_SPEAK":
         txt = (payload or "").strip()[:400]
         if not txt:
             return False, "TTS text is empty", extra, media_event
         ok, _ = run_termux(["termux-tts-speak", txt], timeout=20)
         return ok, "Spoke text aloud" if ok else "termux-tts-speak unavailable", extra, media_event
 
-    if action == "CLIPBOARD_PUSH":
+    if norm == "CLIPBOARD_PUSH":
         ok, _ = run_termux(["termux-clipboard-set", payload or ""])
         return ok, f"Copied {len(payload or '')} chars to clipboard" if ok else "Clipboard failed", extra, media_event
 
-    if action == "CLIPBOARD_PULL":
+    if norm == "CLIPBOARD_PULL":
         ok, out = run_termux(["termux-clipboard-get"])
         extra = out[:1000] if ok else ""
         return ok, (out[:180] if ok and out else "(Clipboard empty)"), extra, media_event
 
-    if action == "OPEN_URL":
+    if norm == "OPEN_URL":
         cleaned = (payload or "").strip()
         if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
             return False, "URL cannot contain whitespace or control characters", extra, media_event
@@ -530,14 +535,14 @@ def execute_action(action: str, payload: str, state: TargetState, cfg: dict, cli
             return ok, f"Opened {parsed.netloc}" if ok else "termux-open-url failed", extra, media_event
         return False, "Only valid https:// URLs can be opened remotely", extra, media_event
 
-    if action == "CALL_DIAL":
+    if norm == "CALL_DIAL":
         num = (payload or "").strip()
         if not PHONE_RE.fullmatch(num):
             return False, "Invalid phone number format", extra, media_event
         ok, err = run_termux(["termux-telephony-call", num])
         return ok, f"Dialed {num}" if ok else f"Call failed: {err}", extra, media_event
 
-    if action == "SMS_COMPOSE":
+    if norm == "SMS_COMPOSE":
         try:
             obj = json.loads(payload or "{}")
             to = str(obj.get("to", "")).strip()
@@ -565,7 +570,7 @@ def execute_action(action: str, payload: str, state: TargetState, cfg: dict, cli
         ok, msg = stop_live_stream(client, cfg, state, reason="Live stream stopped")
         return ok, msg, extra, media_event
 
-    if action == "SHELL_EXEC":
+    if norm == "SHELL_EXEC":
         if not cfg.get("allow_shell", True):
             return False, "Shell execution disabled in config.json", extra, media_event
         cmd_str = (payload or "").strip()
@@ -582,11 +587,11 @@ def execute_action(action: str, payload: str, state: TargetState, cfg: dict, cli
         except Exception as exc:
             return False, str(exc), str(exc), media_event
 
-    if action == "MEDIA_PLAY_PAUSE":
+    if norm == "MEDIA_PLAY_PAUSE":
         ok, _ = run_termux(["termux-media-player", "play"])
         return ok, "Toggled media playback" if ok else "termux-media-player unavailable", extra, media_event
 
-    if action == "PING":
+    if norm == "PING":
         return True, "Pong from Termux persistent agent", extra, media_event
 
     return False, f"Action {action} requires native Android APK mode", extra, media_event
@@ -742,6 +747,17 @@ def main():
         print("\n[PulseLink] Stopping agent cleanly...")
     finally:
         stop_live_stream(client, cfg, state, reason="Termux agent stopped")
+        try:
+            if client.is_connected():
+                client.publish(
+                    f"{prefix}/presence",
+                    json.dumps({"deviceId": device_id, "status": "OFFLINE", "source": "STOPPED"}),
+                    qos=1,
+                    retain=True,
+                )
+            client.disconnect()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

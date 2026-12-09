@@ -17,6 +17,7 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioManager
@@ -25,6 +26,8 @@ import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -35,8 +38,6 @@ import android.speech.tts.TextToSpeech
 import android.util.Base64
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
-import androidx.core.location.LocationManagerCompat
-import androidx.core.os.CancellationSignal
 import com.example.model.CameraLensOption
 import com.example.model.RemoteAction
 import com.example.model.RemoteLocationFix
@@ -306,7 +307,9 @@ class TargetCommandExecutor(
         if (!ttsReady) {
             Handler(context.mainLooper).postDelayed({
                 if (ttsReady) {
-                    textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "pl_tts_${System.currentTimeMillis()}")
+                    runCatching {
+                        textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "pl_tts_${System.currentTimeMillis()}")
+                    }
                 }
             }, 650L)
             return true to "Initializing speech engine for \"${text.take(28)}\""
@@ -552,6 +555,10 @@ class TargetCommandExecutor(
                 val device = withTimeoutOrNull(5000L) { cameraOpened.await() }
                     ?: return@withContext Triple(false, "Timed out opening $lens camera", null)
 
+                val sensorOrientation = runCatching {
+                    camManager.getCameraCharacteristics(camId).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+                }.getOrDefault(0)
+
                 @Suppress("DEPRECATION")
                 device.createCaptureSession(
                     listOf(reader.surface),
@@ -562,6 +569,7 @@ class TargetCommandExecutor(
                                     addTarget(reader.surface)
                                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                    set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
                                 }.build()
                                 session.capture(req, null, handler)
                             }.onFailure {
@@ -681,21 +689,44 @@ class TargetCommandExecutor(
 
             val deferred = CompletableDeferred<Location?>()
             val cancelSignal = CancellationSignal()
-            runCatching {
-                LocationManagerCompat.getCurrentLocation(
-                    lm,
-                    provider,
-                    cancelSignal,
-                    ContextCompat.getMainExecutor(context)
-                ) { loc ->
-                    if (!deferred.isCompleted) deferred.complete(loc)
+            var legacyListener: LocationListener? = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching {
+                    lm.getCurrentLocation(
+                        provider,
+                        cancelSignal,
+                        ContextCompat.getMainExecutor(context)
+                    ) { loc ->
+                        if (!deferred.isCompleted) deferred.complete(loc)
+                    }
+                }.onFailure {
+                    if (!deferred.isCompleted) deferred.complete(null)
                 }
-            }.onFailure {
-                if (!deferred.isCompleted) deferred.complete(null)
+            } else {
+                val listener = object : LocationListener {
+                    override fun onLocationChanged(location: Location) {
+                        if (!deferred.isCompleted) deferred.complete(location)
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+                    override fun onProviderEnabled(provider: String) = Unit
+                    override fun onProviderDisabled(provider: String) = Unit
+                }
+                legacyListener = listener
+                @Suppress("DEPRECATION")
+                runCatching {
+                    lm.requestSingleUpdate(provider, listener, context.mainLooper)
+                }.onFailure {
+                    if (!deferred.isCompleted) deferred.complete(null)
+                }
             }
 
             val fresh = withTimeoutOrNull(4500L) { deferred.await() }
-            if (fresh == null) cancelSignal.cancel()
+            if (fresh == null) {
+                cancelSignal.cancel()
+                legacyListener?.let { l -> runCatching { lm.removeUpdates(l) } }
+            }
 
             val resolved = fresh
                 ?: runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()

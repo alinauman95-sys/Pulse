@@ -116,7 +116,7 @@
     button {
       border: 0;
       border-radius: 13px;
-      min-height: 46px;
+      min-height: 48px;
       padding: 10px 14px;
       font-size: 14px;
       font-weight: 600;
@@ -147,7 +147,7 @@
       color: var(--cyan);
       border-color: var(--cyan);
     }
-    button.small { min-height: 36px; padding: 6px 10px; font-size: 12px; border-radius: 10px; }
+    button.small { min-height: 44px; padding: 8px 12px; font-size: 12px; border-radius: 10px; }
     input[type="range"] {
       padding: 0;
       height: 36px;
@@ -360,7 +360,10 @@
     <section class="card">
       <div class="card-title">
         <span>Live Camera &amp; Audio</span>
-        <span id="photoMeta" class="muted mono">Idle</span>
+        <div class="row" style="gap:6px;">
+          <span id="photoMeta" class="muted mono">Idle</span>
+          <button id="savePhotoBtn" class="small hidden" type="button">Save Photo</button>
+        </div>
       </div>
       <div class="chips" style="margin-bottom:10px;">
         <span id="videoStreamBadge" class="chip">VIDEO IDLE</span>
@@ -675,6 +678,7 @@
     resetStreamPlayback();
     state.streamVideoState = "IDLE";
     state.streamAudioState = "IDLE";
+    state.telemetry = { torchOn: false, ringing: false, volumePct: 50, ringerMode: "NORMAL" };
     if (state.mqttClient) {
       try { state.mqttClient.end(true); } catch (_) {}
       state.mqttClient = null;
@@ -682,9 +686,21 @@
     }
   }
 
+  function resetDashboardForTargetSwitch() {
+    el("pulledClipBox").textContent = "";
+    el("shellOutput").textContent = "$ Ready for signed command output...";
+    el("photoBox").style.display = "none";
+    el("capturedPhoto").removeAttribute("src");
+    el("liveOverlayBadge").classList.add("hidden");
+    el("savePhotoBtn").classList.add("hidden");
+    el("photoMeta").textContent = "Idle";
+    el("streamStatusMsg").textContent = "Ready for live stream or snapshot";
+  }
+
   function ensureMqttConnected(target) {
     if (state.mqttClient && state.subscribedDeviceId === target.deviceId) return;
     disconnectMqtt();
+    resetDashboardForTargetSwitch();
 
     const prefix = `pulselink/v1/${target.deviceId}`;
     state.subscribedDeviceId = target.deviceId;
@@ -733,7 +749,16 @@
       if (topic.endsWith("/presence")) {
         state.presenceOnline = String(data.status || "").toUpperCase() === "ONLINE";
         state.presenceSource = data.source || "LWT";
-        if (state.presenceOnline) state.lastHeartbeatMs = Date.now();
+        if (state.presenceOnline) {
+          state.lastHeartbeatMs = Date.now();
+        } else if (state.streamVideoState === "STREAMING" || state.streamVideoState === "STARTING") {
+          resetStreamPlayback();
+          state.streamVideoState = "STOPPED";
+          state.streamAudioState = "STOPPED";
+          el("liveOverlayBadge").classList.add("hidden");
+          el("streamStatusMsg").textContent = "Target went offline; live stream ended";
+          refreshStreamBadges();
+        }
         appendLog(`Presence -> ${data.status} (${state.presenceSource})`);
         refreshStatusBadges();
       } else if (topic.endsWith("/telemetry")) {
@@ -776,9 +801,12 @@
         const expectedSig = await hmacSha256Hex(current.secretPin, canonical);
         if (!constantTimeEquals(expectedSig, data.sig)) return;
         if (data.kind === "PHOTO" && typeof data.base64 === "string" && data.base64.length <= 1400000 && /^[A-Za-z0-9+/=]+$/.test(data.base64)) {
-          el("capturedPhoto").src = "data:image/jpeg;base64," + data.base64;
+          const dataUrl = "data:image/jpeg;base64," + data.base64;
+          el("capturedPhoto").src = dataUrl;
           el("photoBox").style.display = "block";
           el("liveOverlayBadge").classList.add("hidden");
+          el("savePhotoBtn").classList.remove("hidden");
+          el("savePhotoBtn").dataset.lens = data.lens || "CAM";
           el("photoMeta").textContent = `${data.lens || "CAM"} • ${new Date().toLocaleTimeString()}`;
           appendLog("Received Base64 camera snapshot");
         } else if (data.kind === "VIDEO_FRAME" && typeof data.base64 === "string" && data.base64.length <= 600000 && /^[A-Za-z0-9+/=]+$/.test(data.base64)) {
@@ -793,6 +821,7 @@
           state.streamVideoState = "STREAMING";
           el("capturedPhoto").src = "data:image/jpeg;base64," + data.base64;
           el("photoBox").style.display = "block";
+          el("savePhotoBtn").classList.add("hidden");
           el("liveOverlayBadge").textContent = `LIVE • ${data.lens || state.streamLens} • ${data.h || 240}p`;
           el("liveOverlayBadge").classList.remove("hidden");
           el("photoMeta").textContent = `Stream ${state.streamFps || 1} fps`;
@@ -1168,20 +1197,57 @@
     }
   };
 
-  el("snapBackBtn").onclick = () => {
-    el("photoMeta").textContent = "Capturing back...";
-    sendCommand("CAMERA_SNAP", "BACK");
+  el("savePhotoBtn").onclick = () => {
+    const src = el("capturedPhoto").src || "";
+    if (!src.startsWith("data:image/")) return;
+    const lens = el("savePhotoBtn").dataset.lens || "CAM";
+    const a = document.createElement("a");
+    a.href = src;
+    a.download = `PulseLink_${lens}_${Date.now()}.jpg`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
   };
-  el("snapFrontBtn").onclick = () => {
-    el("photoMeta").textContent = "Capturing front...";
-    sendCommand("CAMERA_SNAP", "FRONT");
-  };
+
+  function prepareForSnapshot(lens) {
+    if (state.streamVideoState === "STREAMING" || state.streamVideoState === "STARTING") {
+      resetStreamPlayback();
+      state.streamVideoState = "STOPPED";
+      state.streamAudioState = "STOPPED";
+      el("liveOverlayBadge").classList.add("hidden");
+      el("streamStatusMsg").textContent = "Stopped live stream for snapshot";
+      refreshStreamBadges();
+    }
+    el("photoMeta").textContent = `Capturing ${lens.toLowerCase()}...`;
+    sendCommand("CAMERA_SNAP", lens);
+  }
+
+  el("snapBackBtn").onclick = () => prepareForSnapshot("BACK");
+  el("snapFrontBtn").onclick = () => prepareForSnapshot("FRONT");
   el("shellRunBtn").onclick = () => {
     const cmd = el("shellInput").value.trim();
-    if (!cmd) return;
+    if (!cmd) return showToast("Enter a shell command first");
     el("shellOutput").textContent = `$ ${cmd}\nRunning...`;
     sendCommand("SHELL_EXEC", cmd);
   };
+  el("shellInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") el("shellRunBtn").click();
+  });
+  el("ttsInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") el("ttsSendBtn").click();
+  });
+  el("devicesModal").addEventListener("click", (e) => {
+    if (e.target === el("devicesModal")) el("devicesModal").classList.add("hidden");
+  });
+  el("qrModal").addEventListener("click", (e) => {
+    if (e.target === el("qrModal")) stopQrScanner();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (!el("qrModal").classList.contains("hidden")) stopQrScanner();
+      if (!el("devicesModal").classList.contains("hidden")) el("devicesModal").classList.add("hidden");
+    }
+  });
   el("clearShellBtn").onclick = () => { el("shellOutput").textContent = "$ Ready..."; };
   document.querySelectorAll(".quick-cmd").forEach((btn) => {
     btn.addEventListener("click", () => {

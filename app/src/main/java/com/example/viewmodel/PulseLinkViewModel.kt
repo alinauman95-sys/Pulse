@@ -217,9 +217,25 @@ class PulseLinkViewModel(
                 val status = obj.optString("status", "OFFLINE")
                 val source = obj.optString("source", "LWT")
                 val online = status.equals("ONLINE", ignoreCase = true)
-                _controllerLive.value = _controllerLive.value.copy(
+                val curLive = _controllerLive.value
+                val streamWasActive = curLive.streamStatus.videoState == StreamVideoState.STREAMING ||
+                    curLive.streamStatus.videoState == StreamVideoState.STARTING
+                if (!online && streamWasActive) {
+                    audioPlayer.stopPlayback()
+                    fpsFrameCounter = 0
+                    fpsWindowStartMs = 0L
+                }
+                _controllerLive.value = curLive.copy(
                     targetOnline = online,
-                    presenceSource = source
+                    presenceSource = source,
+                    streamFps = if (!online && streamWasActive) 0 else curLive.streamFps,
+                    streamStatus = if (!online && streamWasActive) {
+                        curLive.streamStatus.copy(
+                            videoState = StreamVideoState.STOPPED,
+                            audioState = StreamAudioState.STOPPED,
+                            message = "Target went offline; live stream ended"
+                        )
+                    } else curLive.streamStatus
                 )
                 if (online) {
                     wasOnlineBeforeDrop = true
@@ -448,6 +464,24 @@ class PulseLinkViewModel(
             _uiMessages.tryEmit("Pair a Target phone first")
             return
         }
+        if (action == RemoteAction.CAMERA_SNAP) {
+            val curLive = _controllerLive.value
+            if (curLive.streamStatus.videoState == StreamVideoState.STREAMING ||
+                curLive.streamStatus.videoState == StreamVideoState.STARTING
+            ) {
+                audioPlayer.stopPlayback()
+                fpsFrameCounter = 0
+                fpsWindowStartMs = 0L
+                _controllerLive.value = curLive.copy(
+                    streamStatus = curLive.streamStatus.copy(
+                        videoState = StreamVideoState.STOPPED,
+                        audioState = StreamAudioState.STOPPED,
+                        message = "Stopped live stream for snapshot"
+                    ),
+                    streamFps = 0
+                )
+            }
+        }
         val cmdId = "cmd-${UUID.randomUUID().toString().take(8)}"
         val json = PulseTopics.buildSignedCommandJson(
             commandId = cmdId,
@@ -632,6 +666,22 @@ class PulseLinkViewModel(
         if (snap.role == DeviceRole.TARGET) {
             if (enabled) startTargetServiceSafely(fromBoot = false) else stopTargetServiceSafely()
         } else if (snap.role == DeviceRole.CONTROLLER && !enabled) {
+            audioPlayer.stopPlayback()
+            fpsFrameCounter = 0
+            fpsWindowStartMs = 0L
+            val curLive = _controllerLive.value
+            if (curLive.streamStatus.videoState == StreamVideoState.STREAMING ||
+                curLive.streamStatus.videoState == StreamVideoState.STARTING
+            ) {
+                _controllerLive.value = curLive.copy(
+                    streamStatus = curLive.streamStatus.copy(
+                        videoState = StreamVideoState.STOPPED,
+                        audioState = StreamAudioState.STOPPED,
+                        message = "MQTT disconnected"
+                    ),
+                    streamFps = 0
+                )
+            }
             controllerMqtt.disconnectCleanly()
             activeMqttSessionKey = ""
         }

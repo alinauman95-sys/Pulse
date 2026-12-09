@@ -235,6 +235,7 @@ private fun CameraQrPreview(
 
     DisposableEffect(lifecycleOwner) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+        var activeAnalysis: ImageAnalysis? = null
         val listener = Runnable {
             val provider = runCatching { cameraProviderFuture.get() }.getOrNull() ?: return@Runnable
             val preview = Preview.Builder().build().also {
@@ -258,6 +259,7 @@ private fun CameraQrPreview(
                 .setResolutionSelector(resolutionSelector)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
+            activeAnalysis = analysis
 
             analysis.setAnalyzer(executor) { imageProxy ->
                 if (alreadyDecoded) {
@@ -268,8 +270,10 @@ private fun CameraQrPreview(
                     val plane = imageProxy.planes.firstOrNull()
                     if (plane != null) {
                         val buffer = plane.buffer
-                        val bytes = ByteArray(buffer.remaining())
-                        buffer.get(bytes)
+                        val remaining = buffer.remaining()
+                        val minLen = maxOf(remaining, plane.rowStride * imageProxy.height)
+                        val bytes = ByteArray(minLen)
+                        buffer.get(bytes, 0, remaining)
                         val source = PlanarYUVLuminanceSource(
                             bytes,
                             plane.rowStride,
@@ -309,6 +313,7 @@ private fun CameraQrPreview(
         cameraProviderFuture.addListener(listener, ContextCompat.getMainExecutor(context))
 
         onDispose {
+            runCatching { activeAnalysis?.clearAnalyzer() }
             runCatching {
                 if (cameraProviderFuture.isDone) {
                     cameraProviderFuture.get().unbindAll()

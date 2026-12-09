@@ -360,7 +360,9 @@ fun LiveCameraStreamCard(
                             )
                             FilledTonalButton(
                                 onClick = { onSavePhoto(context, photo.jpegBytes, photo.lens) },
-                                modifier = Modifier.height(36.dp)
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("btn_save_photo")
                             ) {
                                 Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.size(4.dp))

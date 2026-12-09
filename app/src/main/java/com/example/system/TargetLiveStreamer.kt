@@ -453,17 +453,20 @@ class TargetLiveStreamer(
         val yRowStride = yPlane.rowStride
         val yPixelStride = yPlane.pixelStride
         var pos = 0
-        if (yPixelStride == 1 && yRowStride == width) {
+        if (yPixelStride == 1 && yRowStride == width && yBuffer.remaining() >= ySize) {
             yBuffer.get(nv21, 0, ySize)
             pos = ySize
         } else {
             val rowBuf = ByteArray(yRowStride)
             for (row in 0 until height) {
                 val len = minOf(yRowStride, yBuffer.remaining())
-                yBuffer.get(rowBuf, 0, len)
+                if (len > 0) {
+                    yBuffer.get(rowBuf, 0, len)
+                }
                 var col = 0
                 while (col < width) {
-                    nv21[pos++] = rowBuf[col * yPixelStride]
+                    val srcIdx = col * yPixelStride
+                    nv21[pos++] = if (srcIdx < len) rowBuf[srcIdx] else 0
                     col++
                 }
             }

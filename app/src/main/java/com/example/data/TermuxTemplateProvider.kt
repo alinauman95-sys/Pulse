@@ -28,8 +28,9 @@ object TermuxTemplateProvider {
     """.trimIndent()
 
     fun buildSetupCommands(): String = """
-        pkg update -y && pkg install -y python termux-api python-pillow
+        pkg update -y && pkg install -y python termux-api python-pillow ffmpeg
         pip install paho-mqtt
         mkdir -p ~/.termux/boot ~/pulselink
+        chmod 600 ~/pulselink/config.json 2>/dev/null || true
     """.trimIndent()
 }

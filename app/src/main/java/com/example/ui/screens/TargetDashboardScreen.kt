@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -222,7 +223,7 @@ fun TargetDashboardScreen(
                         }
                         FilledTonalButton(
                             onClick = onForceReconnect,
-                            modifier = Modifier.height(44.dp)
+                            modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Icon(Icons.Rounded.Autorenew, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.size(4.dp))
@@ -529,7 +530,7 @@ private fun PermissionActionRow(
         Spacer(modifier = Modifier.size(8.dp))
         Button(
             onClick = onClick,
-            modifier = Modifier.height(46.dp)
+            modifier = Modifier.heightIn(min = 48.dp)
         ) {
             Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.size(6.dp))

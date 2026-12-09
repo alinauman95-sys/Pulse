@@ -24,17 +24,26 @@ class ControllerAudioPlayer {
     private var audioTrack: AudioTrack? = null
     private var activeSampleRateHz: Int = 0
 
+    private fun runOnAudioThread(task: () -> Unit) {
+        if (released || executor.isShutdown) return
+        runCatching {
+            executor.execute {
+                if (!released) task()
+            }
+        }
+    }
+
     fun setMuted(isMuted: Boolean) {
         muted = isMuted
         if (isMuted) {
-            executor.execute {
+            runOnAudioThread {
                 runCatching {
                     audioTrack?.pause()
                     audioTrack?.flush()
                 }
             }
         } else {
-            executor.execute {
+            runOnAudioThread {
                 runCatching {
                     val track = audioTrack
                     if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
@@ -49,10 +58,10 @@ class ControllerAudioPlayer {
         if (muted || released || ulawBytes.isEmpty()) return
         val rate = sampleRateHz.coerceIn(8000, 16000)
         val pcmSamples = G711UlawCodec.decodeUlawToPcm16(ulawBytes)
-        executor.execute {
-            if (muted || released) return@execute
+        runOnAudioThread {
+            if (muted || released) return@runOnAudioThread
             ensureTrack(rate)
-            val track = audioTrack ?: return@execute
+            val track = audioTrack ?: return@runOnAudioThread
             if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                 runCatching { track.play() }
             }
@@ -63,8 +72,7 @@ class ControllerAudioPlayer {
     }
 
     fun stopPlayback() {
-        if (released) return
-        executor.execute {
+        runOnAudioThread {
             releaseTrackLocked()
         }
     }
@@ -72,8 +80,10 @@ class ControllerAudioPlayer {
     fun release() {
         released = true
         runCatching {
-            executor.execute { releaseTrackLocked() }
-            executor.shutdown()
+            if (!executor.isShutdown) {
+                executor.execute { releaseTrackLocked() }
+                executor.shutdown()
+            }
         }
     }
 

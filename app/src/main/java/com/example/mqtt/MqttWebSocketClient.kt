@@ -149,6 +149,9 @@ class MqttWebSocketClient(
     ): Boolean {
         val ws = activeWebSocket
         if (ws != null && connAckReceived) {
+            if (qos == 0 && ws.queueSize() > MAX_QOS0_QUEUE_BYTES) {
+                return false
+            }
             val packetId = if (qos > 0) nextPacketId() else 0
             val packet = encodePublishPacket(topic, payload, qos, retain, packetId)
             val sent = ws.send(packet.toByteString())
@@ -170,6 +173,9 @@ class MqttWebSocketClient(
         cleanDisconnectRequested.set(true)
         keepAliveJob?.cancel()
         loopJob?.cancel()
+        synchronized(outboundLock) {
+            pendingOutboundQueue.clear()
+        }
         val ws = activeWebSocket
         activeWebSocket = null
         connAckReceived = false
@@ -311,8 +317,10 @@ class MqttWebSocketClient(
             latch.await()
         } finally {
             keepAliveJob?.cancel()
-            activeWebSocket = null
-            connAckReceived = false
+            if (activeWebSocket === ws) {
+                activeWebSocket = null
+                connAckReceived = false
+            }
             runCatching { ws.cancel() }
         }
         return result
@@ -585,5 +593,6 @@ class MqttWebSocketClient(
         private const val KEEP_ALIVE_PING_INTERVAL_MS = 20_000L
         private const val BASE_RETRY_MS = 3_000L
         private const val MAX_RETRY_MS = 30_000L
+        private const val MAX_QOS0_QUEUE_BYTES = 384_000L
     }
 }

@@ -515,6 +515,7 @@ private fun RemoteControlsDeck(
     onSendCommand: (RemoteAction, String?) -> Unit
 ) {
     val telemetry = liveState.telemetry
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var volumeSliderValue by remember(telemetry.volumePct) {
         mutableFloatStateOf(telemetry.volumePct.toFloat())
@@ -656,7 +657,7 @@ private fun RemoteControlsDeck(
                         } else ButtonDefaults.outlinedButtonColors(),
                         modifier = Modifier
                             .weight(1f)
-                            .height(44.dp)
+                            .heightIn(min = 48.dp)
                     ) {
                         Text(option.label)
                     }
@@ -779,7 +780,7 @@ private fun RemoteControlsDeck(
                     enabled = utilityInput.isNotBlank(),
                     modifier = Modifier
                         .weight(1f)
-                        .height(46.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("cmd_push_clipboard")
                 ) {
                     Icon(Icons.Rounded.ContentPasteGo, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -790,7 +791,7 @@ private fun RemoteControlsDeck(
                     onClick = { onSendCommand(RemoteAction.CLIPBOARD_PULL, null) },
                     modifier = Modifier
                         .weight(1f)
-                        .height(46.dp)
+                        .heightIn(min = 48.dp)
                 ) {
                     Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.size(4.dp))
@@ -804,7 +805,7 @@ private fun RemoteControlsDeck(
                     enabled = utilityInput.trim().startsWith("https://", ignoreCase = true),
                     modifier = Modifier
                         .weight(1f)
-                        .height(46.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("cmd_open_url")
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -817,7 +818,11 @@ private fun RemoteControlsDeck(
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                    onClick = { clipboard.setText(AnnotatedString(liveState.pulledClipboard)) }
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    onClick = {
+                        clipboard.setText(AnnotatedString(liveState.pulledClipboard))
+                        Toast.makeText(context, "Copied Target clipboard", Toast.LENGTH_SHORT).show()
+                    }
                 ) {
                     Row(
                         modifier = Modifier
@@ -1000,7 +1005,7 @@ private fun CameraAndShellDeck(
                             shellInput = quickCmd
                             onSendCommand(RemoteAction.SHELL_EXEC, quickCmd)
                         },
-                        modifier = Modifier.height(34.dp)
+                        modifier = Modifier.heightIn(min = 48.dp)
                     ) {
                         Text(quickCmd, style = MaterialTheme.typography.labelSmall)
                     }
