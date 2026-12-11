@@ -72,7 +72,8 @@ enum class ConnectionEventType(val label: String) {
     BOOT_RECOVERY("Boot Auto-Recovery"),
     SERVICE_STARTED("Foreground Listener Armed"),
     COMMAND_EXECUTED("Command Executed"),
-    COMMAND_FAILED("Command Failed");
+    COMMAND_FAILED("Command Failed"),
+    MOTION_DETECTED("Motion Guard Alert");
 
     companion object {
         fun fromRaw(raw: String?): ConnectionEventType =
@@ -102,6 +103,9 @@ enum class RemoteAction(val title: String) {
     CAMERA_SNAP("Camera Capture"),
     STREAM_START("Start Live Stream"),
     STREAM_STOP("Stop Live Stream"),
+    STREAM_ZOOM("Stream Zoom"),
+    GUARD_MODE("Motion Guard Mode"),
+    NOTIF_DISMISS("Dismiss Notification"),
     SHELL_EXEC("Shell / Diagnostics"),
     LOCATE_PING("Locate Target"),
     NAV_BACK("Back"),
@@ -109,6 +113,7 @@ enum class RemoteAction(val title: String) {
     NAV_RECENTS("Recents"),
     NAV_NOTIFICATIONS("Notifications"),
     NAV_LOCK("Lock Screen"),
+    WAKE_SCREEN("Wake / Unlock"),
     PING("Latency Ping");
 
     companion object {
@@ -120,6 +125,21 @@ enum class RemoteAction(val title: String) {
                 else -> entries.firstOrNull { it.name.equals(normalized, ignoreCase = true) } ?: PING
             }
         }
+    }
+}
+
+enum class GuardSensitivity(
+    val label: String,
+    val pixelDeltaThreshold: Int,
+    val motionPctThreshold: Int
+) {
+    LOW("Low", 30, 26),
+    MEDIUM("Med", 22, 16),
+    HIGH("High", 14, 9);
+
+    companion object {
+        fun fromRaw(raw: String?): GuardSensitivity =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: MEDIUM
     }
 }
 
@@ -164,6 +184,25 @@ enum class StreamQuality(
     }
 }
 
+enum class StreamAutoStopOption(val minutes: Int, val label: String) {
+    FIVE_MIN(5, "Timer: 5m"),
+    TEN_MIN(10, "Timer: 10m"),
+    THREE_MIN(3, "Timer: 3m"),
+    OFF(0, "Timer: Off");
+
+    fun next(): StreamAutoStopOption = when (this) {
+        FIVE_MIN -> TEN_MIN
+        TEN_MIN -> THREE_MIN
+        THREE_MIN -> OFF
+        OFF -> FIVE_MIN
+    }
+
+    companion object {
+        fun fromMinutes(minutes: Int): StreamAutoStopOption =
+            entries.firstOrNull { it.minutes == minutes } ?: FIVE_MIN
+    }
+}
+
 enum class StreamVideoState(val label: String) {
     IDLE("Idle"),
     STARTING("Connecting"),
@@ -191,6 +230,36 @@ enum class StreamAudioState(val label: String) {
     }
 }
 
+data class CustomMacroStep(
+    val action: RemoteAction,
+    val payload: String = ""
+)
+
+data class CustomMacro(
+    val id: String,
+    val name: String,
+    val steps: List<CustomMacroStep>
+)
+
+data class MirroredNotification(
+    val id: String,
+    val key: String,
+    val packageName: String,
+    val appName: String,
+    val title: String,
+    val text: String,
+    val otpCode: String?,
+    val postedAtMs: Long
+)
+
+data class MotionAlertEvent(
+    val id: String,
+    val scorePct: Int,
+    val lens: CameraLensOption,
+    val jpegBytes: ByteArray?,
+    val capturedAtMs: Long = System.currentTimeMillis()
+)
+
 data class SavedTargetDevice(
     val deviceId: String,
     val secretPin: String,
@@ -202,7 +271,8 @@ data class TargetLocalIdentity(
     val deviceId: String,
     val secretPin: String,
     val displayName: String,
-    val armed: Boolean
+    val armed: Boolean,
+    val notifOtpOnly: Boolean = false
 )
 
 data class PersistentStoreSnapshot(
@@ -212,10 +282,15 @@ data class PersistentStoreSnapshot(
     val savedTargets: List<SavedTargetDevice> = emptyList(),
     val targetIdentity: TargetLocalIdentity = TargetLocalIdentity("", "", "Target Phone", false),
     val autoReconnectEnabled: Boolean = true,
-    val bootRecoveryPending: Boolean = false
+    val bootRecoveryPending: Boolean = false,
+    val customMacros: List<CustomMacro> = emptyList(),
+    val customBrokerUrl: String = ""
 ) {
     val activeTarget: SavedTargetDevice?
         get() = savedTargets.firstOrNull { it.deviceId == activeTargetId } ?: savedTargets.firstOrNull()
+
+    val effectiveBrokerUrl: String
+        get() = customBrokerUrl.ifBlank { "wss://broker.hivemq.com:8884/mqtt" }
 }
 
 data class TargetTelemetrySnapshot(
@@ -228,7 +303,10 @@ data class TargetTelemetrySnapshot(
     val accessibilityEnabled: Boolean = false,
     val ringerMode: RingerModeOption = RingerModeOption.NORMAL,
     val clipboardText: String = "",
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val storageFreeMb: Int = 0,
+    val ramFreePct: Int = 0,
+    val batteryTempTenthsC: Int = 0
 )
 
 data class RemoteCapturedPhoto(
@@ -267,7 +345,9 @@ data class RemoteStreamStatus(
     val lens: CameraLensOption = CameraLensOption.BACK,
     val quality: StreamQuality = StreamQuality.LOW,
     val message: String = "Stream idle",
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val autoStopMin: Int = 5,
+    val zoomRatio: Float = 1.0f
 )
 
 data class CommandRecord(

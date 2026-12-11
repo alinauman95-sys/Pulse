@@ -4,13 +4,23 @@ import org.json.JSONObject
 
 object TermuxTemplateProvider {
 
-    fun buildConfigJson(deviceId: String, secretPin: String, displayName: String): String {
+    fun buildConfigJson(
+        deviceId: String,
+        secretPin: String,
+        displayName: String,
+        brokerUrl: String = "wss://broker.hivemq.com:8884/mqtt"
+    ): String {
+        val parsed = runCatching { java.net.URI(brokerUrl) }.getOrNull()
+        val host = parsed?.host?.takeIf { it.isNotBlank() } ?: "broker.hivemq.com"
+        val port = parsed?.port?.takeIf { it > 0 } ?: 8884
+        val path = parsed?.rawPath?.takeIf { it.isNotBlank() } ?: "/mqtt"
         return JSONObject().apply {
             put("device_id", deviceId)
             put("secret_pin", secretPin)
             put("display_name", displayName)
-            put("broker_host", "broker.hivemq.com")
-            put("broker_port", 8884)
+            put("broker_host", host)
+            put("broker_port", port)
+            put("broker_ws_path", path)
             put("clean_session", false)
             put("allow_shell", true)
         }.toString(2)

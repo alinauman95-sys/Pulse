@@ -10,6 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -28,6 +30,7 @@ import com.example.model.CommandStatus
 import com.example.model.ConnectionEventRecord
 import com.example.model.ConnectionEventType
 import com.example.model.DeviceRole
+import com.example.model.GuardSensitivity
 import com.example.model.MqttConnectionPhase
 import com.example.model.MqttLinkStatus
 import com.example.model.NetworkTransport
@@ -68,7 +71,10 @@ data class TargetServiceRuntimeState(
     val liveStreaming: Boolean = false,
     val streamLens: CameraLensOption = CameraLensOption.BACK,
     val streamAudioActive: Boolean = false,
-    val streamStatusMessage: String = ""
+    val streamStatusMessage: String = "",
+    val guardArmed: Boolean = false,
+    val guardLens: CameraLensOption = CameraLensOption.BACK,
+    val guardStatusMessage: String = ""
 )
 
 class RemoteTargetService : Service() {
@@ -77,21 +83,28 @@ class RemoteTargetService : Service() {
     private lateinit var store: PairingStore
     private lateinit var inspector: TargetDeviceInspector
     private lateinit var liveStreamer: TargetLiveStreamer
+    private lateinit var motionGuard: TargetMotionGuard
+    private lateinit var intercomPlayer: ControllerAudioPlayer
     private lateinit var executor: TargetCommandExecutor
     private lateinit var mqttClient: MqttWebSocketClient
 
     private var heartbeatJob: Job? = null
     private var messageCollectorJob: Job? = null
     private var statusCollectorJob: Job? = null
+    private var streamAutoStopJob: Job? = null
+    private var deterrentJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private var activeDeviceId: String = ""
     private var activeSecretPin: String = ""
     private var activeDisplayName: String = ""
+    private var activeBrokerUrl: String = ""
     private var hadNetworkDrop: Boolean = false
     private var lastKnownTransport: NetworkTransport = NetworkTransport.WIFI
     private val processedCommandIds = LinkedHashSet<String>()
     private val processedCommandOrder = ArrayDeque<String>()
+    private val processedIntercomIds = LinkedHashSet<String>()
+    private val processedIntercomOrder = ArrayDeque<String>()
     private val commandDedupLock = Any()
 
     override fun onCreate() {
@@ -99,6 +112,7 @@ class RemoteTargetService : Service() {
         store = PairingStore(applicationContext)
         inspector = TargetDeviceInspector(applicationContext)
         mqttClient = MqttWebSocketClient()
+        intercomPlayer = ControllerAudioPlayer()
         liveStreamer = TargetLiveStreamer(
             context = applicationContext,
             onVideoFrame = { seq, lens, quality, b64Jpeg ->
@@ -126,6 +140,10 @@ class RemoteTargetService : Service() {
             },
             onStatusChanged = { status ->
                 val isLive = status.videoState == StreamVideoState.STREAMING || status.videoState == StreamVideoState.STARTING
+                if (!isLive) {
+                    streamAutoStopJob?.cancel()
+                    streamAutoStopJob = null
+                }
                 val audioLive = isLive && status.audioState == StreamAudioState.STREAMING
                 _runtimeState.value = _runtimeState.value.copy(
                     liveStreaming = isLive,
@@ -143,22 +161,137 @@ class RemoteTargetService : Service() {
                 }
             }
         )
+        motionGuard = TargetMotionGuard(
+            context = applicationContext,
+            onMotionDetected = { scorePct, lens, b64Jpeg, sirenEnabled ->
+                if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return@TargetMotionGuard
+                val alertId = "ma_${UUID.randomUUID().toString().take(8)}"
+                val alertJson = PulseTopics.buildSignedMotionAlertJson(
+                    alertId = alertId,
+                    scorePct = scorePct,
+                    lens = lens,
+                    base64Jpeg = b64Jpeg,
+                    secretPin = activeSecretPin
+                )
+                mqttClient.publish(PulseTopics.media(activeDeviceId), alertJson, qos = 1, retain = false)
+                if (sirenEnabled) {
+                    triggerDeterrentBurst(lens)
+                }
+                appendEvent(
+                    ConnectionEventType.MOTION_DETECTED,
+                    if (sirenEnabled) {
+                        "Motion Guard triggered ($scorePct% on ${lens.label}) • Siren + strobe burst"
+                    } else {
+                        "Motion Guard triggered ($scorePct% on ${lens.label} camera)"
+                    }
+                )
+            },
+            onGuardStatusChanged = { armed, lens, message ->
+                _runtimeState.value = _runtimeState.value.copy(
+                    guardArmed = armed,
+                    guardLens = lens,
+                    guardStatusMessage = message
+                )
+                if (activeDeviceId.isNotBlank() && activeSecretPin.isNotBlank()) {
+                    val statusJson = PulseTopics.buildSignedGuardStatusJson(
+                        statusId = "gs_${UUID.randomUUID().toString().take(8)}",
+                        armed = armed,
+                        lens = lens,
+                        message = message,
+                        secretPin = activeSecretPin
+                    )
+                    mqttClient.publish(PulseTopics.media(activeDeviceId), statusJson, qos = 1, retain = false)
+                }
+            }
+        )
+        PulseNotificationListenerService.setNotificationCallback { captured ->
+            if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return@setNotificationCallback
+            val snap = store.currentSnapshot()
+            if (snap.role != DeviceRole.TARGET || !snap.targetIdentity.armed) return@setNotificationCallback
+            if (snap.targetIdentity.notifOtpOnly &&
+                PulseTopics.extractOtpCode("${captured.title} ${captured.text}") == null
+            ) {
+                return@setNotificationCallback
+            }
+            val payload = PulseTopics.buildSignedNotificationMediaJson(
+                notifId = "ntf_${UUID.randomUUID().toString().take(10)}",
+                key = captured.key,
+                packageName = captured.packageName,
+                appName = captured.appName,
+                title = captured.title,
+                text = captured.text,
+                postedAtMs = captured.postedAtMs,
+                secretPin = activeSecretPin
+            )
+            mqttClient.publish(PulseTopics.media(activeDeviceId), payload, qos = 1, retain = false)
+        }
         val streamController = object : LiveStreamController {
             override fun isStreaming(): Boolean = liveStreamer.isStreaming
 
             override fun startStream(
                 lens: CameraLensOption,
                 quality: StreamQuality,
-                includeAudio: Boolean
+                includeAudio: Boolean,
+                autoStopMin: Int,
+                initialTorch: Boolean,
+                initialZoom: Float
             ): RemoteStreamStatus {
                 runCatching { startForegroundWithGrantedTypes(fromBoot = false) }
-                return liveStreamer.start(lens, quality, includeAudio)
+                streamAutoStopJob?.cancel()
+                val status = liveStreamer.start(
+                    lens = lens,
+                    quality = quality,
+                    includeAudio = includeAudio,
+                    autoStopMin = autoStopMin,
+                    initialTorch = initialTorch,
+                    initialZoom = initialZoom
+                )
+                if (status.videoState != StreamVideoState.ERROR && autoStopMin > 0) {
+                    streamAutoStopJob = serviceScope.launch {
+                        delay(autoStopMin.toLong() * 60_000L)
+                        if (liveStreamer.isStreaming) {
+                            liveStreamer.stop("Auto-stopped after ${autoStopMin}m safety timer")
+                            publishOnlineAndTelemetry()
+                        }
+                    }
+                }
+                return status
             }
 
-            override fun stopStream(reason: String): RemoteStreamStatus =
-                liveStreamer.stop(reason)
+            override fun stopStream(reason: String): RemoteStreamStatus {
+                streamAutoStopJob?.cancel()
+                streamAutoStopJob = null
+                return liveStreamer.stop(reason)
+            }
+
+            override fun setStreamTorch(enabled: Boolean): Boolean =
+                liveStreamer.setTorchEnabled(enabled)
+
+            override fun setStreamZoom(zoomRatio: Float): Pair<Boolean, String> =
+                liveStreamer.setZoomRatio(zoomRatio)
         }
-        executor = TargetCommandExecutor(applicationContext, inspector, streamController)
+        val guardController = object : MotionGuardController {
+            override fun isArmed(): Boolean = motionGuard.isArmed
+
+            override fun startGuard(
+                lens: CameraLensOption,
+                sensitivity: GuardSensitivity,
+                sirenEnabled: Boolean
+            ): Pair<Boolean, String> {
+                runCatching { startForegroundWithGrantedTypes(fromBoot = false) }
+                return motionGuard.start(lens, sensitivity, sirenEnabled)
+            }
+
+            override fun stopGuard(reason: String): Pair<Boolean, String> {
+                deterrentJob?.cancel()
+                deterrentJob = null
+                return motionGuard.stop(reason)
+            }
+
+            override fun setGuardTorch(enabled: Boolean): Boolean =
+                motionGuard.setTorchEnabled(enabled)
+        }
+        executor = TargetCommandExecutor(applicationContext, inspector, streamController, guardController)
         createSilentNotificationChannel()
     }
 
@@ -222,16 +355,23 @@ class RemoteTargetService : Service() {
         val identity = snap.targetIdentity
         if (snap.role != DeviceRole.TARGET || !identity.armed || identity.deviceId.isBlank() || identity.secretPin.isBlank()) {
             Log.w(TAG, "Target mode not armed; stopping RemoteTargetService")
+            streamAutoStopJob?.cancel()
             liveStreamer.stop("Target disarmed")
+            motionGuard.stop("Target disarmed")
+            intercomPlayer.stopPlayback()
             _runtimeState.value = TargetServiceRuntimeState(running = false)
             stopSelf()
             return
         }
 
         val credentialsChanged = activeDeviceId != identity.deviceId || activeSecretPin != identity.secretPin
+        val targetBroker = snap.effectiveBrokerUrl
+        val brokerChanged = activeBrokerUrl != targetBroker
         activeDeviceId = identity.deviceId
         activeSecretPin = identity.secretPin
         activeDisplayName = identity.displayName
+        activeBrokerUrl = targetBroker
+        mqttClient.setBrokerUrl(targetBroker)
         if (snap.bootRecoveryPending) {
             store.setBootRecoveryPending(false)
         }
@@ -253,18 +393,22 @@ class RemoteTargetService : Service() {
             if (fromBoot || snap.bootRecoveryPending) "Target service auto-recovered after reboot" else "ForegroundService armed for $activeDeviceId"
         )
 
-        if (credentialsChanged || statusCollectorJob == null) {
+        if (credentialsChanged || brokerChanged || statusCollectorJob == null) {
             observeMqttStatus()
             observeIncomingCommands()
             registerNetworkWatchdog()
             startHeartbeatLoop()
 
+            val hostLabel = targetBroker.removePrefix("wss://").substringBefore("/")
             mqttClient.startPersistentSession(
                 clientId = "pl_tgt_${activeDeviceId}",
-                subscriptions = listOf(MqttTopicSubscription(PulseTopics.command(activeDeviceId), qos = 1)),
+                subscriptions = listOf(
+                    MqttTopicSubscription(PulseTopics.command(activeDeviceId), qos = 1),
+                    MqttTopicSubscription(PulseTopics.intercom(activeDeviceId), qos = 0)
+                ),
                 will = MqttWillConfig(
                     topic = PulseTopics.presence(activeDeviceId),
-                    message = PulseTopics.buildPresenceJson(activeDeviceId, "OFFLINE", "LWT"),
+                    message = PulseTopics.buildSignedPresenceJson(activeDeviceId, "OFFLINE", "LWT", activeSecretPin),
                     qos = 1,
                     retain = true
                 ),
@@ -272,7 +416,7 @@ class RemoteTargetService : Service() {
                     publishOnlineAndTelemetry()
                     appendEvent(
                         ConnectionEventType.RECONNECTED,
-                        if (sessionPresent) "Resumed persistent MQTT session (clean_session=False)" else "Connected to broker.hivemq.com:8884"
+                        if (sessionPresent) "Resumed persistent MQTT session (clean_session=False)" else "Connected to $hostLabel"
                     )
                     updateNotification("Connected • $activeDeviceId")
                 }
@@ -299,10 +443,30 @@ class RemoteTargetService : Service() {
         messageCollectorJob?.cancel()
         messageCollectorJob = serviceScope.launch {
             mqttClient.incomingMessages.collect { msg ->
-                if (msg.topic != PulseTopics.command(activeDeviceId)) return@collect
-                handleIncomingCommandPayload(msg.payload)
+                when (msg.topic) {
+                    PulseTopics.command(activeDeviceId) -> handleIncomingCommandPayload(msg.payload)
+                    PulseTopics.intercom(activeDeviceId) -> handleIncomingIntercomPayload(msg.payload)
+                }
             }
         }
+    }
+
+    private fun handleIncomingIntercomPayload(rawJson: String) {
+        val (chunkId, chunk) = PulseTopics.parseIntercomChunk(rawJson, activeSecretPin) ?: return
+        val isFresh = synchronized(commandDedupLock) {
+            if (!processedIntercomIds.add(chunkId)) {
+                false
+            } else {
+                processedIntercomOrder.addLast(chunkId)
+                if (processedIntercomOrder.size > 600) {
+                    val oldest = processedIntercomOrder.removeFirst()
+                    processedIntercomIds.remove(oldest)
+                }
+                true
+            }
+        }
+        if (!isFresh) return
+        intercomPlayer.enqueueUlawChunk(chunk.sampleRateHz, chunk.ulawBytes)
     }
 
     private suspend fun handleIncomingCommandPayload(rawJson: String) {
@@ -396,7 +560,7 @@ class RemoteTargetService : Service() {
         if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return
         mqttClient.publish(
             topic = PulseTopics.presence(activeDeviceId),
-            payload = PulseTopics.buildPresenceJson(activeDeviceId, "ONLINE", "TARGET"),
+            payload = PulseTopics.buildSignedPresenceJson(activeDeviceId, "ONLINE", "TARGET", activeSecretPin),
             qos = 1,
             retain = true
         )
@@ -412,6 +576,33 @@ class RemoteTargetService : Service() {
             qos = 1,
             retain = true
         )
+    }
+
+    private fun triggerDeterrentBurst(lens: CameraLensOption) {
+        deterrentJob?.cancel()
+        deterrentJob = serviceScope.launch {
+            val toneGen = runCatching { ToneGenerator(AudioManager.STREAM_ALARM, 95) }.getOrNull()
+            try {
+                repeat(3) {
+                    if (!motionGuard.isArmed) return@launch
+                    runCatching { toneGen?.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 520) }
+                    if (lens == CameraLensOption.BACK) {
+                        motionGuard.setTorchEnabled(true)
+                    }
+                    delay(360L)
+                    if (lens == CameraLensOption.BACK && motionGuard.isArmed) {
+                        motionGuard.setTorchEnabled(false)
+                    }
+                    delay(260L)
+                }
+            } finally {
+                runCatching { toneGen?.stopTone() }
+                runCatching { toneGen?.release() }
+                if (lens == CameraLensOption.BACK && motionGuard.isArmed) {
+                    motionGuard.setTorchEnabled(executor.torchOn)
+                }
+            }
+        }
     }
 
     private fun startHeartbeatLoop() {
@@ -524,11 +715,16 @@ class RemoteTargetService : Service() {
     }
 
     override fun onDestroy() {
+        streamAutoStopJob?.cancel()
+        deterrentJob?.cancel()
+        PulseNotificationListenerService.setNotificationCallback(null)
         runCatching { liveStreamer.stop("Target service stopped") }
-        if (activeDeviceId.isNotBlank()) {
+        runCatching { motionGuard.stop("Target service stopped") }
+        runCatching { intercomPlayer.release() }
+        if (activeDeviceId.isNotBlank() && activeSecretPin.isNotBlank()) {
             mqttClient.publish(
                 topic = PulseTopics.presence(activeDeviceId),
-                payload = PulseTopics.buildPresenceJson(activeDeviceId, "OFFLINE", "STOPPED"),
+                payload = PulseTopics.buildSignedPresenceJson(activeDeviceId, "OFFLINE", "STOPPED", activeSecretPin),
                 qos = 1,
                 retain = true
             )

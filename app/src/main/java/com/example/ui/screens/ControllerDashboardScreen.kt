@@ -50,12 +50,15 @@ import androidx.compose.material.icons.rounded.CellTower
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPasteGo
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FlashlightOff
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NetworkPing
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
@@ -65,6 +68,7 @@ import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Sms
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.ViewCarousel
@@ -107,7 +111,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.model.CameraLensOption
 import com.example.model.CommandRecord
+import com.example.model.CustomMacro
+import com.example.model.CustomMacroStep
+import com.example.model.GuardSensitivity
+import com.example.model.MirroredNotification
 import com.example.model.MqttConnectionPhase
 import com.example.model.MqttLinkStatus
 import com.example.model.NetworkTransport
@@ -116,7 +125,10 @@ import com.example.model.RingerModeOption
 import com.example.model.SavedTargetDevice
 import com.example.ui.components.AnimatedPulseBeacon
 import com.example.ui.components.CommandStatusBadge
+import com.example.ui.components.CustomMacroBuilderDialog
 import com.example.ui.components.LiveCameraStreamCard
+import com.example.ui.components.MirroredNotificationsCard
+import com.example.ui.components.MotionGuardCard
 import com.example.ui.components.TelemetryChip
 import com.example.ui.components.formatTimestampShort
 import com.example.ui.theme.AmberReconnect
@@ -135,13 +147,26 @@ fun ControllerDashboardScreen(
     liveState: ControllerLiveState,
     localNetwork: NetworkTransport,
     commands: List<CommandRecord>,
+    customMacros: List<CustomMacro>,
     onSendCommand: (RemoteAction, String?) -> Unit,
     onStartLiveStream: () -> Unit,
     onStopLiveStream: () -> Unit,
     onToggleStreamLens: () -> Unit,
     onToggleStreamMute: () -> Unit,
     onToggleStreamQuality: () -> Unit,
+    onToggleIntercom: () -> Unit,
+    onCycleAutoStop: () -> Unit,
+    onCycleStreamZoom: () -> Unit,
+    onToggleGuard: () -> Unit,
+    onSelectGuardLens: (CameraLensOption) -> Unit,
+    onSelectGuardSensitivity: (GuardSensitivity) -> Unit,
+    onToggleGuardSiren: () -> Unit,
+    onDismissNotification: (MirroredNotification) -> Unit,
+    onClearNotifications: () -> Unit,
     onRunMacro: (RemoteMacro) -> Unit,
+    onSaveCustomMacro: (String, List<CustomMacroStep>) -> Unit,
+    onDeleteCustomMacro: (String) -> Unit,
+    onRunCustomMacro: (CustomMacro) -> Unit,
     onForceReconnect: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -151,6 +176,10 @@ fun ControllerDashboardScreen(
         }
         return
     }
+
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var showMacroBuilder by remember { mutableStateOf(false) }
 
     BoxWithConstraints(
         modifier = modifier
@@ -181,8 +210,28 @@ fun ControllerDashboardScreen(
                     )
                     MacrosAndLocationDeck(
                         liveState = liveState,
+                        customMacros = customMacros,
                         onRunMacro = onRunMacro,
+                        onRunCustomMacro = onRunCustomMacro,
+                        onDeleteCustomMacro = onDeleteCustomMacro,
+                        onOpenMacroBuilder = { showMacroBuilder = true },
                         onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) }
+                    )
+                    MotionGuardCard(
+                        liveState = liveState,
+                        onToggleGuard = onToggleGuard,
+                        onSelectLens = onSelectGuardLens,
+                        onSelectSensitivity = onSelectGuardSensitivity,
+                        onToggleSiren = onToggleGuardSiren
+                    )
+                    MirroredNotificationsCard(
+                        notifications = liveState.mirroredNotifications,
+                        onCopyOtp = { otp ->
+                            clipboard.setText(AnnotatedString(otp))
+                            Toast.makeText(context, "Copied OTP $otp", Toast.LENGTH_SHORT).show()
+                        },
+                        onDismissNotification = onDismissNotification,
+                        onClearAll = onClearNotifications
                     )
                     CameraAndShellDeck(
                         liveState = liveState,
@@ -191,6 +240,9 @@ fun ControllerDashboardScreen(
                         onToggleStreamLens = onToggleStreamLens,
                         onToggleStreamMute = onToggleStreamMute,
                         onToggleStreamQuality = onToggleStreamQuality,
+                        onToggleIntercom = onToggleIntercom,
+                        onCycleAutoStop = onCycleAutoStop,
+                        onCycleStreamZoom = onCycleStreamZoom,
                         onSendCommand = onSendCommand
                     )
                     RecentCommandLogCard(commands = commands)
@@ -230,8 +282,28 @@ fun ControllerDashboardScreen(
                     )
                     MacrosAndLocationDeck(
                         liveState = liveState,
+                        customMacros = customMacros,
                         onRunMacro = onRunMacro,
+                        onRunCustomMacro = onRunCustomMacro,
+                        onDeleteCustomMacro = onDeleteCustomMacro,
+                        onOpenMacroBuilder = { showMacroBuilder = true },
                         onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) }
+                    )
+                    MotionGuardCard(
+                        liveState = liveState,
+                        onToggleGuard = onToggleGuard,
+                        onSelectLens = onSelectGuardLens,
+                        onSelectSensitivity = onSelectGuardSensitivity,
+                        onToggleSiren = onToggleGuardSiren
+                    )
+                    MirroredNotificationsCard(
+                        notifications = liveState.mirroredNotifications,
+                        onCopyOtp = { otp ->
+                            clipboard.setText(AnnotatedString(otp))
+                            Toast.makeText(context, "Copied OTP $otp", Toast.LENGTH_SHORT).show()
+                        },
+                        onDismissNotification = onDismissNotification,
+                        onClearAll = onClearNotifications
                     )
                     RemoteControlsDeck(
                         liveState = liveState,
@@ -244,12 +316,25 @@ fun ControllerDashboardScreen(
                         onToggleStreamLens = onToggleStreamLens,
                         onToggleStreamMute = onToggleStreamMute,
                         onToggleStreamQuality = onToggleStreamQuality,
+                        onToggleIntercom = onToggleIntercom,
+                        onCycleAutoStop = onCycleAutoStop,
+                        onCycleStreamZoom = onCycleStreamZoom,
                         onSendCommand = onSendCommand
                     )
                     RecentCommandLogCard(commands = commands)
                 }
             }
         }
+    }
+
+    if (showMacroBuilder) {
+        CustomMacroBuilderDialog(
+            onSave = { name, steps ->
+                onSaveCustomMacro(name, steps)
+                showMacroBuilder = false
+            },
+            onDismiss = { showMacroBuilder = false }
+        )
     }
 }
 
@@ -364,6 +449,31 @@ private fun TargetTelemetryCard(
                     label = "${telemetry.networkTransport.name} • ${telemetry.ringerMode.label}",
                     accentColor = MaterialTheme.colorScheme.primary
                 )
+                liveState.lastRttMs?.let { rtt ->
+                    TelemetryChip(
+                        icon = Icons.Rounded.Speed,
+                        label = "RTT ${rtt}ms",
+                        accentColor = if (rtt <= 600L) EmeraldSignal else AmberReconnect
+                    )
+                }
+                if (telemetry.storageFreeMb > 0 || telemetry.ramFreePct > 0 || telemetry.batteryTempTenthsC > 0) {
+                    val vitalsParts = buildList {
+                        if (telemetry.storageFreeMb > 0) {
+                            add("${String.format(Locale.US, "%.1f", telemetry.storageFreeMb / 1024f)}GB free")
+                        }
+                        if (telemetry.ramFreePct > 0) {
+                            add("RAM ${telemetry.ramFreePct}%")
+                        }
+                        if (telemetry.batteryTempTenthsC > 0) {
+                            add("${String.format(Locale.US, "%.1f", telemetry.batteryTempTenthsC / 10f)}°C")
+                        }
+                    }
+                    TelemetryChip(
+                        icon = Icons.Rounded.Memory,
+                        label = vitalsParts.joinToString(" • "),
+                        accentColor = MaterialTheme.colorScheme.secondary
+                    )
+                }
             }
 
             val context = LocalContext.current
@@ -413,7 +523,11 @@ private fun TargetTelemetryCard(
 @Composable
 private fun MacrosAndLocationDeck(
     liveState: ControllerLiveState,
+    customMacros: List<CustomMacro>,
     onRunMacro: (RemoteMacro) -> Unit,
+    onRunCustomMacro: (CustomMacro) -> Unit,
+    onDeleteCustomMacro: (String) -> Unit,
+    onOpenMacroBuilder: () -> Unit,
     onLocate: () -> Unit
 ) {
     val context = LocalContext.current
@@ -467,6 +581,38 @@ private fun MacrosAndLocationDeck(
                     ) {
                         Text(macro.label, style = MaterialTheme.typography.labelMedium)
                     }
+                }
+                customMacros.forEach { macro ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FilledTonalButton(
+                            onClick = { onRunCustomMacro(macro) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("custom_macro_${macro.id}")
+                        ) {
+                            Text("${macro.name} (${macro.steps.size})", style = MaterialTheme.typography.labelMedium)
+                        }
+                        androidx.compose.material3.IconButton(
+                            onClick = { onDeleteCustomMacro(macro.id) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "Delete custom macro ${macro.name}",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                OutlinedButton(
+                    onClick = onOpenMacroBuilder,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_new_custom_macro")
+                ) {
+                    Text("+ Custom Macro", style = MaterialTheme.typography.labelMedium)
                 }
             }
 
@@ -947,6 +1093,12 @@ private fun RemoteControlsDeck(
                     onClick = { onSendCommand(RemoteAction.NAV_LOCK, null) },
                     modifier = Modifier.weight(1f)
                 )
+                NavPadButton(
+                    icon = Icons.Rounded.LockOpen,
+                    label = "Wake / Unlock",
+                    onClick = { onSendCommand(RemoteAction.WAKE_SCREEN, null) },
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     }
@@ -961,6 +1113,9 @@ private fun CameraAndShellDeck(
     onToggleStreamLens: () -> Unit,
     onToggleStreamMute: () -> Unit,
     onToggleStreamQuality: () -> Unit,
+    onToggleIntercom: () -> Unit,
+    onCycleAutoStop: () -> Unit,
+    onCycleStreamZoom: () -> Unit,
     onSendCommand: (RemoteAction, String?) -> Unit
 ) {
     var shellInput by remember { mutableStateOf("uname -a") }
@@ -972,6 +1127,9 @@ private fun CameraAndShellDeck(
         onToggleLens = onToggleStreamLens,
         onToggleMute = onToggleStreamMute,
         onToggleQuality = onToggleStreamQuality,
+        onToggleIntercom = onToggleIntercom,
+        onCycleAutoStop = onCycleAutoStop,
+        onCycleZoom = onCycleStreamZoom,
         onSendCommand = onSendCommand,
         onSavePhoto = { ctx, bytes, lens -> savePhotoToDevice(ctx, bytes, lens) }
     )

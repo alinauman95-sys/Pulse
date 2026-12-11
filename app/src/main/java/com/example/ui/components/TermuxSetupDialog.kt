@@ -38,13 +38,15 @@ fun TermuxSetupDialog(
     deviceId: String,
     secretPin: String,
     displayName: String,
+    brokerUrl: String = "wss://broker.hivemq.com:8884/mqtt",
     onCopied: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     val setupCmds = TermuxTemplateProvider.buildSetupCommands()
-    val configJson = TermuxTemplateProvider.buildConfigJson(deviceId, secretPin, displayName)
+    val configJson = TermuxTemplateProvider.buildConfigJson(deviceId, secretPin, displayName, brokerUrl)
     val bootScript = TermuxTemplateProvider.buildBootScript()
+    val hostLabel = brokerUrl.removePrefix("wss://").substringBefore("/")
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -76,7 +78,7 @@ fun TermuxSetupDialog(
                 }
 
                 Text(
-                    text = "Run a headless Target agent in Termux over broker.hivemq.com:8884 with termux-wake-lock and automatic boot recovery:",
+                    text = "Run a headless Target agent in Termux over $hostLabel with termux-wake-lock and automatic boot recovery:",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

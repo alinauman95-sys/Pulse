@@ -25,7 +25,12 @@ import com.example.model.CommandRecord
 import com.example.model.CommandStatus
 import com.example.model.ConnectionEventRecord
 import com.example.model.ConnectionEventType
+import com.example.model.CustomMacro
+import com.example.model.CustomMacroStep
 import com.example.model.DeviceRole
+import com.example.model.GuardSensitivity
+import com.example.model.MirroredNotification
+import com.example.model.MotionAlertEvent
 import com.example.model.MqttConnectionPhase
 import com.example.model.MqttLinkStatus
 import com.example.model.NetworkTransport
@@ -37,6 +42,7 @@ import com.example.model.RemoteStreamStatus
 import com.example.model.RemoteVideoFrame
 import com.example.model.RingerModeOption
 import com.example.model.StreamAudioState
+import com.example.model.StreamAutoStopOption
 import com.example.model.StreamQuality
 import com.example.model.StreamVideoState
 import com.example.model.TargetTelemetrySnapshot
@@ -45,6 +51,7 @@ import com.example.mqtt.MqttTopicSubscription
 import com.example.mqtt.MqttWebSocketClient
 import com.example.mqtt.PulseTopics
 import com.example.system.ControllerAudioPlayer
+import com.example.system.ControllerIntercomStreamer
 import com.example.system.RemoteTargetService
 import com.example.system.TargetDeviceInspector
 import com.example.system.TargetServiceRuntimeState
@@ -68,6 +75,7 @@ enum class RemoteMacro(val label: String) {
 data class ControllerLiveState(
     val targetOnline: Boolean = false,
     val presenceSource: String = "LWT / Pending",
+    val lastRttMs: Long? = null,
     val telemetry: TargetTelemetrySnapshot = TargetTelemetrySnapshot(),
     val targetDisplayNameOverride: String? = null,
     val pulledClipboard: String = "",
@@ -79,7 +87,17 @@ data class ControllerLiveState(
     val streamFps: Int = 0,
     val streamMuted: Boolean = false,
     val selectedStreamLens: CameraLensOption = CameraLensOption.BACK,
-    val selectedStreamQuality: StreamQuality = StreamQuality.LOW
+    val selectedStreamQuality: StreamQuality = StreamQuality.LOW,
+    val selectedAutoStopOption: StreamAutoStopOption = StreamAutoStopOption.FIVE_MIN,
+    val selectedStreamZoom: Float = 1.0f,
+    val intercomActive: Boolean = false,
+    val guardArmed: Boolean = false,
+    val guardLens: CameraLensOption = CameraLensOption.BACK,
+    val guardSensitivity: GuardSensitivity = GuardSensitivity.MEDIUM,
+    val guardSirenOnMotion: Boolean = false,
+    val guardStatusMessage: String = "Guard standby",
+    val latestMotionAlert: MotionAlertEvent? = null,
+    val mirroredNotifications: List<MirroredNotification> = emptyList()
 )
 
 class PulseLinkViewModel(
@@ -93,6 +111,22 @@ class PulseLinkViewModel(
 
     private val controllerMqtt = MqttWebSocketClient()
     private val audioPlayer = ControllerAudioPlayer()
+    private val intercomStreamer = ControllerIntercomStreamer(appContext) { seq, rateHz, b64Ulaw ->
+        val target = store.currentSnapshot().activeTarget ?: return@ControllerIntercomStreamer
+        val json = PulseTopics.buildSignedIntercomChunkJson(
+            chunkId = "ic_${seq}_${System.currentTimeMillis()}",
+            seq = seq,
+            sampleRateHz = rateHz,
+            base64Ulaw = b64Ulaw,
+            secretPin = target.secretPin
+        )
+        controllerMqtt.publish(
+            topic = PulseTopics.intercom(target.deviceId),
+            payload = json,
+            qos = 0,
+            retain = false
+        )
+    }
     val controllerMqttStatus: StateFlow<MqttLinkStatus> = controllerMqtt.linkStatus
 
     private val _controllerLive = MutableStateFlow(ControllerLiveState())
@@ -122,6 +156,8 @@ class PulseLinkViewModel(
     private val seenInboundIds = LinkedHashSet<String>()
     private val seenInboundOrder = ArrayDeque<String>()
     private val inboundDedupLock = Any()
+    private val pendingCommandSentAtMs = LinkedHashMap<String, Long>()
+    private val pendingRttLock = Any()
 
     init {
         viewModelScope.launch {
@@ -137,9 +173,10 @@ class PulseLinkViewModel(
         viewModelScope.launch {
             controllerMqtt.linkStatus.collectLatest { status ->
                 if (status.phase == MqttConnectionPhase.CONNECTED && status.totalReconnects > 0) {
+                    val hostLabel = storeSnapshot.value.effectiveBrokerUrl.removePrefix("wss://").substringBefore("/")
                     appendControllerEvent(
                         ConnectionEventType.RECONNECTED,
-                        "Controller auto-reconnected to broker.hivemq.com:8884 (attempt #${status.totalReconnects})"
+                        "Controller auto-reconnected to $hostLabel (attempt #${status.totalReconnects})"
                     )
                 }
             }
@@ -150,6 +187,7 @@ class PulseLinkViewModel(
     private fun syncRoleSession(snap: PersistentStoreSnapshot) {
         when (snap.role) {
             DeviceRole.TARGET -> {
+                intercomStreamer.stop()
                 audioPlayer.stopPlayback()
                 if (activeMqttSessionKey.isNotEmpty()) {
                     controllerMqtt.disconnectCleanly()
@@ -163,6 +201,7 @@ class PulseLinkViewModel(
                 stopTargetServiceSafely()
                 val target = snap.activeTarget
                 if (target == null || !snap.autoReconnectEnabled) {
+                    intercomStreamer.stop()
                     audioPlayer.stopPlayback()
                     if (activeMqttSessionKey.isNotEmpty()) {
                         controllerMqtt.disconnectCleanly()
@@ -170,8 +209,11 @@ class PulseLinkViewModel(
                     }
                     return
                 }
-                val newKey = "${snap.controllerClientId}:${target.deviceId}:${target.secretPin}"
+                val brokerUrl = snap.effectiveBrokerUrl
+                controllerMqtt.setBrokerUrl(brokerUrl)
+                val newKey = "${snap.controllerClientId}:${target.deviceId}:${target.secretPin}:$brokerUrl"
                 if (activeMqttSessionKey != newKey) {
+                    intercomStreamer.stop()
                     audioPlayer.stopPlayback()
                     activeMqttSessionKey = newKey
                     fpsWindowStartMs = 0L
@@ -180,6 +222,9 @@ class PulseLinkViewModel(
                     synchronized(inboundDedupLock) {
                         seenInboundIds.clear()
                         seenInboundOrder.clear()
+                    }
+                    synchronized(pendingRttLock) {
+                        pendingCommandSentAtMs.clear()
                     }
                     _controllerLive.value = ControllerLiveState()
                     _controllerCommands.value = emptyList()
@@ -208,6 +253,7 @@ class PulseLinkViewModel(
                 }
             }
             DeviceRole.UNSET -> {
+                intercomStreamer.stop()
                 audioPlayer.stopPlayback()
                 stopTargetServiceSafely()
                 if (activeMqttSessionKey.isNotEmpty()) {
@@ -222,9 +268,14 @@ class PulseLinkViewModel(
         val target = storeSnapshot.value.activeTarget ?: return
         when (topic) {
             PulseTopics.presence(target.deviceId) -> {
-                val obj = runCatching { JSONObject(payload) }.getOrNull() ?: return
-                val status = obj.optString("status", "OFFLINE")
-                val source = obj.optString("source", "LWT")
+                val parsed = PulseTopics.parseSignedPresence(
+                    jsonRaw = payload,
+                    secretPin = target.secretPin,
+                    expectedDeviceId = target.deviceId
+                ) ?: return
+                if (!recordInboundNonce("presence:${parsed.source}:${parsed.timestampMs}:${parsed.status}")) return
+                val status = parsed.status
+                val source = parsed.source
                 val online = status.equals("ONLINE", ignoreCase = true)
                 val curLive = _controllerLive.value
                 val streamWasActive = curLive.streamStatus.videoState == StreamVideoState.STREAMING ||
@@ -304,27 +355,37 @@ class PulseLinkViewModel(
 
                 val parsedStatus = CommandStatus.fromRaw(statusRaw)
                 val parsedAction = RemoteAction.fromRaw(actionRaw)
-                if (parsedAction == RemoteAction.CLIPBOARD_PULL && parsedStatus == CommandStatus.ACKED) {
-                    _controllerLive.value = _controllerLive.value.copy(
-                        pulledClipboard = extra.ifBlank { msg }
-                    )
-                }
-                if (parsedAction == RemoteAction.SHELL_EXEC && extra.isNotBlank()) {
-                    _controllerLive.value = _controllerLive.value.copy(shellOutput = extra)
-                }
+                val rttMs = synchronized(pendingRttLock) {
+                    pendingCommandSentAtMs.remove(cmdId)
+                }?.let { sentAt -> (System.currentTimeMillis() - sentAt).coerceAtLeast(1L) }
 
+                _controllerLive.value = _controllerLive.value.copy(
+                    lastRttMs = rttMs ?: _controllerLive.value.lastRttMs,
+                    pulledClipboard = if (parsedAction == RemoteAction.CLIPBOARD_PULL && parsedStatus == CommandStatus.ACKED) {
+                        extra.ifBlank { msg }
+                    } else {
+                        _controllerLive.value.pulledClipboard
+                    },
+                    shellOutput = if (parsedAction == RemoteAction.SHELL_EXEC && extra.isNotBlank()) {
+                        extra
+                    } else {
+                        _controllerLive.value.shellOutput
+                    }
+                )
+
+                val displayMsg = if (rttMs != null) "$msg (${rttMs}ms)" else msg
                 val updatedList = _controllerCommands.value.map { record ->
                     if (record.id == cmdId) {
-                        record.copy(status = parsedStatus, resultMessage = msg, timestampMs = System.currentTimeMillis())
+                        record.copy(status = parsedStatus, resultMessage = displayMsg, timestampMs = System.currentTimeMillis())
                     } else record
                 }.let { list ->
                     if (list.any { it.id == cmdId }) list
-                    else listOf(CommandRecord(cmdId, parsedAction, null, parsedStatus, msg)) + list
+                    else listOf(CommandRecord(cmdId, parsedAction, null, parsedStatus, displayMsg)) + list
                 }
                 _controllerCommands.value = updatedList.take(30)
                 appendControllerEvent(
                     if (parsedStatus == CommandStatus.ACKED) ConnectionEventType.COMMAND_EXECUTED else ConnectionEventType.COMMAND_FAILED,
-                    "${parsedAction.title}: $msg"
+                    "${parsedAction.title}: $displayMsg"
                 )
             }
             PulseTopics.media(target.deviceId) -> {
@@ -395,9 +456,40 @@ class PulseLinkViewModel(
                         }
                         _controllerLive.value = _controllerLive.value.copy(
                             streamStatus = parsedMedia.status,
+                            selectedStreamZoom = parsedMedia.status.zoomRatio,
                             streamFps = if (parsedMedia.status.videoState == StreamVideoState.STOPPED ||
                                 parsedMedia.status.videoState == StreamVideoState.ERROR
                             ) 0 else _controllerLive.value.streamFps
+                        )
+                    }
+                    is PulseTopics.ParsedMedia.Notification -> {
+                        val incoming = parsedMedia.notification
+                        val existing = _controllerLive.value.mirroredNotifications
+                            .filterNot { it.key == incoming.key && incoming.key.isNotBlank() }
+                        _controllerLive.value = _controllerLive.value.copy(
+                            mirroredNotifications = (listOf(incoming) + existing).take(15)
+                        )
+                    }
+                    is PulseTopics.ParsedMedia.MotionAlert -> {
+                        val alert = parsedMedia.alert
+                        _controllerLive.value = _controllerLive.value.copy(
+                            latestMotionAlert = alert,
+                            guardArmed = true
+                        )
+                        appendControllerEvent(
+                            ConnectionEventType.MOTION_DETECTED,
+                            "Motion Alert on ${target.displayName} (${alert.scorePct}% on ${alert.lens.label})"
+                        )
+                        postControllerAlert(
+                            title = "Motion detected on ${target.displayName}",
+                            body = "${alert.scorePct}% change on ${alert.lens.label} camera."
+                        )
+                    }
+                    is PulseTopics.ParsedMedia.GuardStatus -> {
+                        _controllerLive.value = _controllerLive.value.copy(
+                            guardArmed = parsedMedia.armed,
+                            guardLens = parsedMedia.lens,
+                            guardStatusMessage = parsedMedia.message
                         )
                     }
                 }
@@ -454,7 +546,8 @@ class PulseLinkViewModel(
     fun activateTargetMode() {
         store.activateTargetMode(armed = true)
         startTargetServiceSafely(fromBoot = false)
-        _uiMessages.tryEmit("Target listener armed on broker.hivemq.com:8884")
+        val hostLabel = storeSnapshot.value.effectiveBrokerUrl.removePrefix("wss://").substringBefore("/")
+        _uiMessages.tryEmit("Target listener armed on $hostLabel")
     }
 
     fun updateTargetIdentity(deviceId: String, secretPin: String, displayName: String) {
@@ -509,6 +602,12 @@ class PulseLinkViewModel(
             payload = payload,
             secretPin = target.secretPin
         )
+        synchronized(pendingRttLock) {
+            if (pendingCommandSentAtMs.size >= 100) {
+                pendingCommandSentAtMs.keys.firstOrNull()?.let { pendingCommandSentAtMs.remove(it) }
+            }
+            pendingCommandSentAtMs[cmdId] = System.currentTimeMillis()
+        }
         val sentImmediately = controllerMqtt.publish(
             topic = PulseTopics.command(target.deviceId),
             payload = json,
@@ -532,6 +631,8 @@ class PulseLinkViewModel(
             put("lens", cur.selectedStreamLens.name)
             put("quality", cur.selectedStreamQuality.name)
             put("audio", !cur.streamMuted)
+            put("autoStopMin", cur.selectedAutoStopOption.minutes)
+            put("zoom", cur.selectedStreamZoom.toDouble())
         }.toString()
         audioPlayer.setMuted(cur.streamMuted)
         fpsFrameCounter = 0
@@ -542,11 +643,35 @@ class PulseLinkViewModel(
                 audioState = if (cur.streamMuted) StreamAudioState.MUTED else StreamAudioState.IDLE,
                 lens = cur.selectedStreamLens,
                 quality = cur.selectedStreamQuality,
-                message = "Requesting ${cur.selectedStreamLens.label} live stream..."
+                message = "Requesting ${cur.selectedStreamLens.label} live stream...",
+                autoStopMin = cur.selectedAutoStopOption.minutes,
+                zoomRatio = cur.selectedStreamZoom
             ),
             streamFps = 0
         )
         sendRemoteCommand(RemoteAction.STREAM_START, payload)
+    }
+
+    fun cycleStreamZoom() {
+        val cur = _controllerLive.value
+        val nextZoom = when {
+            cur.selectedStreamZoom < 1.4f -> 1.5f
+            cur.selectedStreamZoom < 1.9f -> 2.0f
+            cur.selectedStreamZoom < 2.8f -> 3.0f
+            else -> 1.0f
+        }
+        val isStreaming = cur.streamStatus.videoState == StreamVideoState.STREAMING ||
+            cur.streamStatus.videoState == StreamVideoState.STARTING
+        _controllerLive.value = cur.copy(
+            selectedStreamZoom = nextZoom,
+            streamStatus = if (isStreaming) cur.streamStatus.copy(zoomRatio = nextZoom) else cur.streamStatus
+        )
+        if (isStreaming) {
+            val payload = JSONObject().apply { put("zoom", nextZoom.toDouble()) }.toString()
+            sendRemoteCommand(RemoteAction.STREAM_ZOOM, payload)
+        } else {
+            _uiMessages.tryEmit("Stream zoom preset: ${String.format(java.util.Locale.US, "%.1fx", nextZoom)}")
+        }
     }
 
     fun stopLiveStream() {
@@ -592,6 +717,160 @@ class PulseLinkViewModel(
             cur.streamStatus.videoState == StreamVideoState.STARTING
         ) {
             startLiveStream()
+        }
+    }
+
+    fun cycleAutoStopOption() {
+        val cur = _controllerLive.value
+        val nextOption = cur.selectedAutoStopOption.next()
+        _controllerLive.value = cur.copy(selectedAutoStopOption = nextOption)
+        _uiMessages.tryEmit("Stream safety ${nextOption.label}")
+        if (cur.streamStatus.videoState == StreamVideoState.STREAMING ||
+            cur.streamStatus.videoState == StreamVideoState.STARTING
+        ) {
+            startLiveStream()
+        }
+    }
+
+    fun toggleIntercom() {
+        val cur = _controllerLive.value
+        if (cur.intercomActive) {
+            intercomStreamer.stop()
+            _controllerLive.value = cur.copy(intercomActive = false)
+            _uiMessages.tryEmit("Intercom stopped")
+            return
+        }
+        if (storeSnapshot.value.activeTarget == null) {
+            _uiMessages.tryEmit("Pair a Target phone first")
+            return
+        }
+        val (ok, msg) = intercomStreamer.start()
+        _controllerLive.value = _controllerLive.value.copy(intercomActive = ok)
+        _uiMessages.tryEmit(msg)
+    }
+
+    fun toggleGuardMode() {
+        val cur = _controllerLive.value
+        val nextArmed = !cur.guardArmed
+        val payload = JSONObject().apply {
+            put("enabled", nextArmed)
+            put("lens", cur.guardLens.name)
+            put("sensitivity", cur.guardSensitivity.name)
+            put("siren", cur.guardSirenOnMotion)
+        }.toString()
+        sendRemoteCommand(RemoteAction.GUARD_MODE, payload)
+    }
+
+    fun selectGuardLens(lens: CameraLensOption) {
+        val cur = _controllerLive.value
+        _controllerLive.value = cur.copy(guardLens = lens)
+        if (cur.guardArmed) {
+            val payload = JSONObject().apply {
+                put("enabled", true)
+                put("lens", lens.name)
+                put("sensitivity", cur.guardSensitivity.name)
+                put("siren", cur.guardSirenOnMotion)
+            }.toString()
+            sendRemoteCommand(RemoteAction.GUARD_MODE, payload)
+        }
+    }
+
+    fun selectGuardSensitivity(sensitivity: GuardSensitivity) {
+        val cur = _controllerLive.value
+        _controllerLive.value = cur.copy(guardSensitivity = sensitivity)
+        if (cur.guardArmed) {
+            val payload = JSONObject().apply {
+                put("enabled", true)
+                put("lens", cur.guardLens.name)
+                put("sensitivity", sensitivity.name)
+                put("siren", cur.guardSirenOnMotion)
+            }.toString()
+            sendRemoteCommand(RemoteAction.GUARD_MODE, payload)
+        } else {
+            _uiMessages.tryEmit("Guard sensitivity: ${sensitivity.label}")
+        }
+    }
+
+    fun toggleGuardSiren() {
+        val cur = _controllerLive.value
+        val nextSiren = !cur.guardSirenOnMotion
+        _controllerLive.value = cur.copy(guardSirenOnMotion = nextSiren)
+        if (cur.guardArmed) {
+            val payload = JSONObject().apply {
+                put("enabled", true)
+                put("lens", cur.guardLens.name)
+                put("sensitivity", cur.guardSensitivity.name)
+                put("siren", nextSiren)
+            }.toString()
+            sendRemoteCommand(RemoteAction.GUARD_MODE, payload)
+        } else {
+            _uiMessages.tryEmit(if (nextSiren) "Motion deterrent siren + strobe armed" else "Motion deterrent siren disabled")
+        }
+    }
+
+    fun setTargetNotifOtpOnly(enabled: Boolean) {
+        store.setTargetNotifOtpOnly(enabled)
+        _uiMessages.tryEmit(
+            if (enabled) "Privacy filter on: only OTP notifications mirror"
+            else "All Target notifications will mirror"
+        )
+    }
+
+    fun updateCustomBrokerUrl(rawUrl: String): Boolean {
+        val result = store.setCustomBrokerUrl(rawUrl)
+        return result.fold(
+            onSuccess = { effective ->
+                if (storeSnapshot.value.role == DeviceRole.TARGET && storeSnapshot.value.targetIdentity.armed) {
+                    startTargetServiceSafely(fromBoot = false)
+                }
+                val hostLabel = effective.removePrefix("wss://").substringBefore("/")
+                _uiMessages.tryEmit("MQTT WSS broker set to $hostLabel")
+                true
+            },
+            onFailure = { err ->
+                _uiMessages.tryEmit(err.localizedMessage ?: "Invalid wss:// broker URL")
+                false
+            }
+        )
+    }
+
+    fun dismissMirroredNotification(item: MirroredNotification) {
+        _controllerLive.value = _controllerLive.value.copy(
+            mirroredNotifications = _controllerLive.value.mirroredNotifications.filterNot { it.id == item.id }
+        )
+        sendRemoteCommand(RemoteAction.NOTIF_DISMISS, item.key)
+    }
+
+    fun clearMirroredNotifications() {
+        _controllerLive.value = _controllerLive.value.copy(mirroredNotifications = emptyList())
+    }
+
+    fun saveCustomMacro(name: String, steps: List<CustomMacroStep>) {
+        store.saveCustomMacro(name, steps)
+            .onSuccess { macro ->
+                _uiMessages.tryEmit("Saved custom macro: ${macro.name}")
+            }
+            .onFailure { err ->
+                _uiMessages.tryEmit(err.localizedMessage ?: "Unable to save macro")
+            }
+    }
+
+    fun deleteCustomMacro(macroId: String) {
+        store.deleteCustomMacro(macroId)
+        _uiMessages.tryEmit("Removed custom macro")
+    }
+
+    fun runCustomMacro(macro: CustomMacro) {
+        if (storeSnapshot.value.activeTarget == null) {
+            _uiMessages.tryEmit("Pair a Target phone first")
+            return
+        }
+        viewModelScope.launch {
+            macro.steps.forEachIndexed { idx, step ->
+                if (idx > 0) kotlinx.coroutines.delay(220L)
+                sendRemoteCommand(step.action, step.payload.ifBlank { null })
+            }
+            _uiMessages.tryEmit("Ran macro: ${macro.name}")
         }
     }
 
@@ -686,12 +965,14 @@ class PulseLinkViewModel(
         if (snap.role == DeviceRole.TARGET) {
             if (enabled) startTargetServiceSafely(fromBoot = false) else stopTargetServiceSafely()
         } else if (snap.role == DeviceRole.CONTROLLER && !enabled) {
+            intercomStreamer.stop()
             audioPlayer.stopPlayback()
             fpsFrameCounter = 0
             fpsWindowStartMs = 0L
             val curLive = _controllerLive.value
             if (curLive.streamStatus.videoState == StreamVideoState.STREAMING ||
-                curLive.streamStatus.videoState == StreamVideoState.STARTING
+                curLive.streamStatus.videoState == StreamVideoState.STARTING ||
+                curLive.intercomActive
             ) {
                 _controllerLive.value = curLive.copy(
                     streamStatus = curLive.streamStatus.copy(
@@ -699,7 +980,8 @@ class PulseLinkViewModel(
                         audioState = StreamAudioState.STOPPED,
                         message = "MQTT disconnected"
                     ),
-                    streamFps = 0
+                    streamFps = 0,
+                    intercomActive = false
                 )
             }
             controllerMqtt.disconnectCleanly()
@@ -786,6 +1068,7 @@ class PulseLinkViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        intercomStreamer.stop()
         audioPlayer.release()
         controllerMqtt.shutdown()
         networkCallback?.let { cb ->

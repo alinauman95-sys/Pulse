@@ -20,6 +20,7 @@ import android.media.AudioRecord
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -34,6 +35,7 @@ import com.example.mqtt.G711UlawCodec
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 /**
  * Streams live Camera2 preview frames (JPEG) + optional AudioRecord microphone audio (G.711 mu-law)
@@ -53,12 +55,21 @@ class TargetLiveStreamer(
     private var currentLens: CameraLensOption = CameraLensOption.BACK
     private var currentQuality: StreamQuality = StreamQuality.LOW
     private var currentAudioState: StreamAudioState = StreamAudioState.IDLE
+    private var currentAutoStopMin: Int = 5
+    private var currentZoomRatio: Float = 1.0f
+    private var maxZoomRatio: Float = 3.0f
+    private var minZoomRatio: Float = 1.0f
+    private var activeArraySize: Rect? = null
+
+    @Volatile
+    private var torchEnabled: Boolean = false
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private var imageReader: ImageReader? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
+    private var previewSurface: android.view.Surface? = null
 
     private var audioRecord: AudioRecord? = null
     private var audioThread: Thread? = null
@@ -70,13 +81,18 @@ class TargetLiveStreamer(
     fun start(
         lens: CameraLensOption,
         quality: StreamQuality,
-        includeAudio: Boolean
+        includeAudio: Boolean,
+        autoStopMin: Int = 5,
+        initialTorch: Boolean = false,
+        initialZoom: Float = 1.0f
     ): RemoteStreamStatus {
         synchronized(lock) {
             stopLocked(emitStoppedStatus = false, reason = "")
 
             currentLens = lens
             currentQuality = quality
+            currentAutoStopMin = autoStopMin.coerceIn(0, 60)
+            torchEnabled = initialTorch && lens == CameraLensOption.BACK
             videoSeq.set(0L)
             audioSeq.set(0L)
 
@@ -88,7 +104,8 @@ class TargetLiveStreamer(
                     audioState = StreamAudioState.STOPPED,
                     lens = lens,
                     quality = quality,
-                    message = "Camera permission denied on Target device"
+                    message = "Camera permission denied on Target device",
+                    autoStopMin = currentAutoStopMin
                 )
                 onStatusChanged(denied)
                 return denied
@@ -128,9 +145,19 @@ class TargetLiveStreamer(
                 return noCam
             }
 
-            val sensorOrientation = runCatching {
-                camManager.getCameraCharacteristics(camId).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-            }.getOrDefault(0)
+            val chars = runCatching { camManager.getCameraCharacteristics(camId) }.getOrNull()
+            val sensorOrientation = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            activeArraySize = chars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val range = chars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                minZoomRatio = range?.lower ?: 1.0f
+                maxZoomRatio = (range?.upper ?: 3.0f).coerceAtLeast(minZoomRatio)
+            } else {
+                minZoomRatio = 1.0f
+                maxZoomRatio = (chars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f)
+                    .coerceAtLeast(1.0f)
+            }
+            currentZoomRatio = initialZoom.coerceIn(minZoomRatio, minOf(3.0f, maxZoomRatio))
 
             active.set(true)
 
@@ -148,7 +175,9 @@ class TargetLiveStreamer(
                 audioState = currentAudioState,
                 lens = lens,
                 quality = quality,
-                message = "Starting ${lens.label} ${quality.label} ($audioNote)..."
+                message = "Starting ${lens.label} ${quality.label} ($audioNote)...",
+                autoStopMin = currentAutoStopMin,
+                zoomRatio = currentZoomRatio
             )
             onStatusChanged(startingStatus)
 
@@ -188,32 +217,34 @@ class TargetLiveStreamer(
             try {
                 camManager.openCamera(camId, object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        if (!active.get()) {
-                            runCatching { camera.close() }
-                            return
-                        }
-                        cameraDevice = camera
-                        val surface = imageReader?.surface ?: return
+                        val surface = synchronized(lock) {
+                            if (!active.get()) {
+                                runCatching { camera.close() }
+                                return
+                            }
+                            cameraDevice = camera
+                            imageReader?.surface
+                        } ?: return
+
                         @Suppress("DEPRECATION")
                         runCatching {
                             camera.createCaptureSession(
                                 listOf(surface),
                                 object : CameraCaptureSession.StateCallback() {
                                     override fun onConfigured(session: CameraCaptureSession) {
-                                        if (!active.get()) {
-                                            runCatching { session.close() }
-                                            return
+                                        val shouldRun = synchronized(lock) {
+                                            if (!active.get() || cameraDevice !== camera) {
+                                                runCatching { session.close() }
+                                                false
+                                            } else {
+                                                captureSession = session
+                                                previewSurface = surface
+                                                true
+                                            }
                                         }
-                                        captureSession = session
+                                        if (!shouldRun) return
                                         runCatching {
-                                            val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                                addTarget(surface)
-                                                set(
-                                                    CaptureRequest.CONTROL_AF_MODE,
-                                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                                                )
-                                                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                                            }.build()
+                                            val req = buildPreviewRequest(camera, surface, torchEnabled, currentZoomRatio)
                                             session.setRepeatingRequest(req, null, handler)
                                             onStatusChanged(
                                                 RemoteStreamStatus(
@@ -221,7 +252,9 @@ class TargetLiveStreamer(
                                                     audioState = currentAudioState,
                                                     lens = lens,
                                                     quality = quality,
-                                                    message = "Live ${lens.label} (${quality.label}) • $audioNote"
+                                                    message = "Live ${lens.label} (${quality.label}) • $audioNote",
+                                                    autoStopMin = currentAutoStopMin,
+                                                    zoomRatio = currentZoomRatio
                                                 )
                                             )
                                         }.onFailure { err ->
@@ -241,16 +274,22 @@ class TargetLiveStreamer(
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
-                        runCatching { camera.close() }
-                        if (active.get()) {
-                            failAndStopLocked("Camera disconnected or claimed by another app")
+                        synchronized(lock) {
+                            runCatching { camera.close() }
+                            if (cameraDevice === camera) cameraDevice = null
+                            if (active.get()) {
+                                failAndStopLocked("Camera disconnected or claimed by another app")
+                            }
                         }
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
-                        runCatching { camera.close() }
-                        if (active.get()) {
-                            failAndStopLocked("Camera stopped by OS or hardware policy (code $error)")
+                        synchronized(lock) {
+                            runCatching { camera.close() }
+                            if (cameraDevice === camera) cameraDevice = null
+                            if (active.get()) {
+                                failAndStopLocked("Camera stopped by OS or hardware policy (code $error)")
+                            }
                         }
                     }
                 }, handler)
@@ -284,6 +323,94 @@ class TargetLiveStreamer(
         }
     }
 
+    fun setTorchEnabled(enabled: Boolean): Boolean {
+        synchronized(lock) {
+            if (!active.get()) return false
+            torchEnabled = enabled
+            val cam = cameraDevice ?: return true
+            val session = captureSession ?: return true
+            val surface = previewSurface ?: return true
+            val handler = cameraHandler ?: return true
+            return runCatching {
+                val req = buildPreviewRequest(cam, surface, enabled, currentZoomRatio)
+                session.setRepeatingRequest(req, null, handler)
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    fun setZoomRatio(zoomRatio: Float): Pair<Boolean, String> {
+        synchronized(lock) {
+            val clamped = zoomRatio.coerceIn(minZoomRatio, minOf(3.0f, maxZoomRatio))
+            currentZoomRatio = clamped
+            if (!active.get()) {
+                return true to String.format(java.util.Locale.US, "Stream zoom preset to %.1fx", clamped)
+            }
+            val cam = cameraDevice ?: return false to "Camera not ready"
+            val session = captureSession ?: return false to "Stream session not ready"
+            val surface = previewSurface ?: return false to "Stream surface unavailable"
+            val handler = cameraHandler ?: return false to "Camera handler unavailable"
+            val ok = runCatching {
+                val req = buildPreviewRequest(cam, surface, torchEnabled, clamped)
+                session.setRepeatingRequest(req, null, handler)
+                true
+            }.getOrDefault(false)
+            return if (ok) {
+                val label = String.format(java.util.Locale.US, "Zoom set to %.1fx", clamped)
+                onStatusChanged(
+                    RemoteStreamStatus(
+                        videoState = StreamVideoState.STREAMING,
+                        audioState = currentAudioState,
+                        lens = currentLens,
+                        quality = currentQuality,
+                        message = "Live ${currentLens.label} (${currentQuality.label}) • $label",
+                        autoStopMin = currentAutoStopMin,
+                        zoomRatio = currentZoomRatio
+                    )
+                )
+                true to label
+            } else {
+                false to "Unable to apply zoom on this camera"
+            }
+        }
+    }
+
+    private fun buildPreviewRequest(
+        camera: CameraDevice,
+        surface: android.view.Surface,
+        torch: Boolean,
+        zoom: Float
+    ): CaptureRequest {
+        val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+            addTarget(surface)
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            set(
+                CaptureRequest.FLASH_MODE,
+                if (torch && currentLens == CameraLensOption.BACK) CaptureRequest.FLASH_MODE_TORCH
+                else CaptureRequest.FLASH_MODE_OFF
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom.coerceIn(minZoomRatio, maxZoomRatio))
+            } else {
+                activeArraySize?.let { sensorRect ->
+                    val z = zoom.coerceIn(1.0f, maxZoomRatio)
+                    if (z > 1.0f && sensorRect.width() > 4 && sensorRect.height() > 4) {
+                        val cropW = (sensorRect.width() / z).roundToInt().coerceAtLeast(2)
+                        val cropH = (sensorRect.height() / z).roundToInt().coerceAtLeast(2)
+                        val left = ((sensorRect.width() - cropW) / 2).coerceAtLeast(0)
+                        val top = ((sensorRect.height() - cropH) / 2).coerceAtLeast(0)
+                        set(
+                            CaptureRequest.SCALER_CROP_REGION,
+                            Rect(left, top, left + cropW, top + cropH)
+                        )
+                    }
+                }
+            }
+        }
+        return builder.build()
+    }
+
     fun stop(reason: String = "Live stream stopped"): RemoteStreamStatus {
         synchronized(lock) {
             return stopLocked(emitStoppedStatus = true, reason = reason)
@@ -294,6 +421,7 @@ class TargetLiveStreamer(
         synchronized(lock) {
             val lens = currentLens
             val quality = currentQuality
+            val autoMin = currentAutoStopMin
             stopLocked(emitStoppedStatus = false, reason = "")
             onStatusChanged(
                 RemoteStreamStatus(
@@ -301,7 +429,8 @@ class TargetLiveStreamer(
                     audioState = StreamAudioState.STOPPED,
                     lens = lens,
                     quality = quality,
-                    message = reason
+                    message = reason,
+                    autoStopMin = autoMin
                 )
             )
         }
@@ -309,6 +438,8 @@ class TargetLiveStreamer(
 
     private fun stopLocked(emitStoppedStatus: Boolean, reason: String): RemoteStreamStatus {
         val wasActive = active.getAndSet(false)
+        torchEnabled = false
+        previewSurface = null
         runCatching { captureSession?.stopRepeating() }
         runCatching { captureSession?.close() }
         captureSession = null
@@ -337,7 +468,8 @@ class TargetLiveStreamer(
             audioState = StreamAudioState.STOPPED,
             lens = currentLens,
             quality = currentQuality,
-            message = reason.ifBlank { "Live stream stopped" }
+            message = reason.ifBlank { "Live stream stopped" },
+            autoStopMin = currentAutoStopMin
         )
         if (emitStoppedStatus && wasActive) {
             onStatusChanged(stoppedStatus)

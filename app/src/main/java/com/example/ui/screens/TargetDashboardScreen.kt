@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Wifi
@@ -47,10 +48,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -69,6 +72,7 @@ import com.example.data.PairingStore
 import com.example.model.MqttConnectionPhase
 import com.example.model.TargetLocalIdentity
 import com.example.system.PulseAccessibilityService
+import com.example.system.PulseNotificationListenerService
 import com.example.system.TargetServiceRuntimeState
 import com.example.ui.components.AnimatedPulseBeacon
 import com.example.ui.components.CommandStatusBadge
@@ -87,6 +91,7 @@ fun TargetDashboardScreen(
     onForceReconnect: () -> Unit,
     onUpdateTargetIdentity: (deviceId: String, secretPin: String, displayName: String) -> Unit,
     onRegenerateIdentity: () -> Unit,
+    onToggleNotifOtpOnly: (Boolean) -> Unit,
     onOpenTermuxGuide: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -164,6 +169,7 @@ fun TargetDashboardScreen(
     val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
     val dndGranted = nm?.isNotificationPolicyAccessGranted ?: false
     val accessibilityEnabled = PulseAccessibilityService.isServiceEnabled(context)
+    val notificationMirrorEnabled = PulseNotificationListenerService.isListenerEnabled(context)
     val mqttConnected = serviceRuntime.mqttStatus.phase == MqttConnectionPhase.CONNECTED
     val qrPayload = remember(identity.deviceId, identity.secretPin, identity.displayName) {
         PairingStore.buildQrPayload(identity.deviceId, identity.secretPin, identity.displayName)
@@ -337,6 +343,13 @@ fun TargetDashboardScreen(
                                 accentColor = CrimsonAlert
                             )
                         }
+                        if (serviceRuntime.guardArmed) {
+                            TelemetryChip(
+                                icon = Icons.Rounded.Security,
+                                label = "GUARD ${serviceRuntime.guardLens.label}",
+                                accentColor = AmberReconnect
+                            )
+                        }
                     }
                 }
             }
@@ -428,6 +441,47 @@ fun TargetDashboardScreen(
                             )
                         }
                     )
+
+                    PermissionActionRow(
+                        title = "Notification Mirroring & OTP",
+                        subtitle = if (notificationMirrorEnabled) {
+                            "Enabled • Notifications & OTP codes mirror to Controller."
+                        } else {
+                            "Optional • Grant Notification Access to mirror alerts & OTP codes."
+                        },
+                        buttonText = if (notificationMirrorEnabled) "Manage" else "Enable",
+                        icon = Icons.Rounded.NotificationsActive,
+                        onClick = {
+                            context.startActivity(
+                                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        }
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("OTP-Only Privacy Filter", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Only forward notifications that contain 4–8 digit verification codes.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Switch(
+                            checked = identity.notifOtpOnly,
+                            onCheckedChange = onToggleNotifOtpOnly,
+                            modifier = Modifier.testTag("target_otp_only_switch")
+                        )
+                    }
 
                     OutlinedButton(
                         onClick = onOpenTermuxGuide,

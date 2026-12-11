@@ -1,7 +1,12 @@
 package com.example.ui.components
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -25,11 +30,17 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CameraFront
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FlashlightOff
+import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.FlipCameraAndroid
 import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -51,6 +62,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.example.model.CameraLensOption
 import com.example.model.RemoteAction
 import com.example.model.StreamAudioState
@@ -70,6 +82,9 @@ fun LiveCameraStreamCard(
     onToggleLens: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleQuality: () -> Unit,
+    onToggleIntercom: () -> Unit,
+    onCycleAutoStop: () -> Unit,
+    onCycleZoom: () -> Unit,
     onSendCommand: (RemoteAction, String?) -> Unit,
     onSavePhoto: (Context, ByteArray, String) -> Unit
 ) {
@@ -77,6 +92,15 @@ fun LiveCameraStreamCard(
     val streamStatus = liveState.streamStatus
     val isLive = streamStatus.videoState == StreamVideoState.STREAMING ||
         streamStatus.videoState == StreamVideoState.STARTING
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onToggleIntercom()
+        } else {
+            Toast.makeText(context, "Microphone permission is required for Intercom", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val streamBitmap = remember(liveState.latestStreamFrame?.seq, liveState.latestStreamFrame?.capturedAtMs) {
         liveState.latestStreamFrame?.jpegBytes?.let { bytes ->
@@ -279,6 +303,92 @@ fun LiveCameraStreamCard(
                     Spacer(modifier = Modifier.size(6.dp))
                     Text(
                         if (liveState.selectedStreamQuality == StreamQuality.MEDIUM) "Medium Data" else "Low Data",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+
+                val torchOn = liveState.telemetry.torchOn
+                FilledTonalButton(
+                    onClick = {
+                        onSendCommand(
+                            if (torchOn) RemoteAction.TORCH_OFF else RemoteAction.TORCH_ON,
+                            null
+                        )
+                    },
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (torchOn) AmberReconnect.copy(alpha = 0.25f)
+                        else MaterialTheme.colorScheme.secondaryContainer
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_stream_torch")
+                ) {
+                    Icon(
+                        imageVector = if (torchOn) Icons.Rounded.FlashlightOn else Icons.Rounded.FlashlightOff,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(if (torchOn) "Torch ON" else "Torch", style = MaterialTheme.typography.labelMedium)
+                }
+
+                OutlinedButton(
+                    onClick = onCycleAutoStop,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_stream_timer")
+                ) {
+                    Icon(Icons.Rounded.Timer, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(liveState.selectedAutoStopOption.label, style = MaterialTheme.typography.labelMedium)
+                }
+
+                OutlinedButton(
+                    onClick = onCycleZoom,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_stream_zoom")
+                ) {
+                    Icon(Icons.Rounded.ZoomIn, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(
+                        String.format(java.util.Locale.US, "Zoom %.1fx", liveState.selectedStreamZoom),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+
+                Button(
+                    onClick = {
+                        if (liveState.intercomActive) {
+                            onToggleIntercom()
+                        } else {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                onToggleIntercom()
+                            } else {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (liveState.intercomActive) CrimsonAlert else MaterialTheme.colorScheme.tertiary,
+                        contentColor = if (liveState.intercomActive) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onTertiary
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_toggle_intercom")
+                ) {
+                    Icon(
+                        imageVector = if (liveState.intercomActive) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(
+                        if (liveState.intercomActive) "Stop Intercom" else "Talk (Intercom)",
                         style = MaterialTheme.typography.labelMedium
                     )
                 }

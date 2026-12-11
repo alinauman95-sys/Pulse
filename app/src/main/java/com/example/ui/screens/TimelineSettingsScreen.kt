@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -21,8 +22,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SignalWifiOff
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Wifi
@@ -35,6 +38,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -70,12 +74,15 @@ fun TimelineSettingsScreen(
     events: List<ConnectionEventRecord>,
     onToggleAutoReconnect: (Boolean) -> Unit,
     onForceReconnect: () -> Unit,
+    onUpdateCustomBrokerUrl: (String) -> Boolean,
     onOpenTermuxGuide: () -> Unit,
     onResetOrUnpair: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var showUnpairConfirm by remember { mutableStateOf(false) }
+    var showBrokerDialog by remember { mutableStateOf(false) }
+    var brokerDraft by remember(snapshot.customBrokerUrl) { mutableStateOf(snapshot.customBrokerUrl) }
 
     Box(
         modifier = modifier
@@ -104,7 +111,7 @@ fun TimelineSettingsScreen(
                 ) {
                     Text("MQTT Broker & Auto-Reconnect", style = MaterialTheme.typography.titleLarge)
 
-                    InfoKeyValueRow("Broker", "wss://broker.hivemq.com:8884/mqtt")
+                    InfoKeyValueRow("Broker", snapshot.effectiveBrokerUrl)
                     InfoKeyValueRow("Session Mode", "clean_session = false (Persistent)")
                     InfoKeyValueRow("Last Will (LWT)", "Retained OFFLINE presence")
                     InfoKeyValueRow("APK Version", "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})")
@@ -149,6 +156,22 @@ fun TimelineSettingsScreen(
                         Icon(Icons.Rounded.Autorenew, contentDescription = null)
                         Spacer(modifier = Modifier.size(8.dp))
                         Text("Reconnect MQTT Session Now")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            brokerDraft = snapshot.customBrokerUrl
+                            showBrokerDialog = true
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_edit_broker")
+                    ) {
+                        Icon(Icons.Rounded.Dns, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text("Custom WSS Broker URL")
                     }
 
                     OutlinedButton(
@@ -232,6 +255,65 @@ fun TimelineSettingsScreen(
         }
     }
 
+    if (showBrokerDialog) {
+        AlertDialog(
+            onDismissRequest = { showBrokerDialog = false },
+            title = { Text("Custom Private WSS Broker") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Enter an encrypted wss:// endpoint (leave blank to use HiveMQ default). Both Controller & Target must share the same broker.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = brokerDraft,
+                        onValueChange = { brokerDraft = it.take(180) },
+                        label = { Text("wss://broker.example.com:8884/mqtt") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_custom_broker_url")
+                    )
+                    TextButton(
+                        onClick = {
+                            if (onUpdateCustomBrokerUrl("")) {
+                                showBrokerDialog = false
+                            }
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_reset_broker")
+                    ) {
+                        Text("Reset to HiveMQ Default")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (onUpdateCustomBrokerUrl(brokerDraft)) {
+                            showBrokerDialog = false
+                        }
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_save_broker")
+                ) {
+                    Text("Save Broker")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showBrokerDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     if (showUnpairConfirm) {
         AlertDialog(
             onDismissRequest = { showUnpairConfirm = false },
@@ -289,6 +371,7 @@ private fun TimelineEventRow(event: ConnectionEventRecord) {
         ConnectionEventType.SERVICE_STARTED -> Icons.Rounded.Bolt to Color(0xFF00E5FF)
         ConnectionEventType.COMMAND_EXECUTED -> Icons.Rounded.CheckCircle to Color(0xFF00E5FF)
         ConnectionEventType.COMMAND_FAILED -> Icons.Rounded.LinkOff to CrimsonAlert
+        ConnectionEventType.MOTION_DETECTED -> Icons.Rounded.Security to AmberReconnect
     }
 
     Row(

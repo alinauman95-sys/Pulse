@@ -290,8 +290,54 @@
         <span id="batteryBadge" class="chip">Battery: --%</span>
         <span id="networkBadge" class="chip cyan">Network: --</span>
         <span id="ringerBadge" class="chip">Ringer: --</span>
+        <span id="rttBadge" class="chip cyan hidden">RTT --ms</span>
+        <span id="vitalsBadge" class="chip hidden">Vitals --</span>
       </div>
       <div id="brokerDetail" class="muted mono">Broker: wss://broker.hivemq.com:8884/mqtt</div>
+    </section>
+
+    <!-- Quick & Custom Macros -->
+    <section class="card">
+      <div class="card-title">
+        <span>Quick &amp; Custom Macros</span>
+        <button id="openMacroModalBtn" class="small" type="button">+ Custom Macro</button>
+      </div>
+      <div id="macroChips" class="chips"></div>
+    </section>
+
+    <!-- Security Guard Mode -->
+    <section class="card">
+      <div class="card-title">
+        <span>Security Guard Mode</span>
+        <span id="guardStatusBadge" class="chip">STANDBY</span>
+      </div>
+      <div id="guardStatusMsg" class="muted mono" style="margin-bottom:10px;">Guard standby</div>
+      <div class="row" style="margin-bottom:10px;">
+        <button id="guardLensBackBtn" class="small active" type="button">Back Cam</button>
+        <button id="guardLensFrontBtn" class="small" type="button">Front Cam</button>
+        <button id="toggleGuardBtn" class="primary" style="flex:1;" type="button">Arm Guard</button>
+      </div>
+      <div class="chips" style="margin-bottom:10px;">
+        <button id="guardSensLowBtn" class="small" type="button">Sens: Low</button>
+        <button id="guardSensMedBtn" class="small active" type="button">Sens: Med</button>
+        <button id="guardSensHighBtn" class="small" type="button">Sens: High</button>
+        <button id="guardSirenBtn" class="small" type="button">Silent Alert</button>
+      </div>
+      <div id="motionAlertBox" class="photo-box">
+        <span id="motionAlertBadge" class="live-overlay">MOTION</span>
+        <img id="motionAlertImg" alt="Motion alert snapshot from Target device" />
+      </div>
+    </section>
+
+    <!-- Mirrored Notifications & OTP -->
+    <section class="card">
+      <div class="card-title">
+        <span>Mirrored Notifications</span>
+        <button id="clearNotifsBtn" class="small hidden" type="button">Clear</button>
+      </div>
+      <div id="notifList" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="muted">Enable Notification Access on Target phone to mirror incoming alerts &amp; OTP codes.</div>
+      </div>
     </section>
 
     <!-- Hardware Controls -->
@@ -314,9 +360,13 @@
         <button id="modeVibrateBtn" type="button">Vibrate</button>
         <button id="modeSilentBtn" type="button">Silent</button>
       </div>
-      <div class="row">
+      <div class="row" style="margin-bottom:10px;">
         <input id="vibratePattern" value="350,150,500" placeholder="Pattern ms (e.g. 300,150,500)" />
         <button id="vibrateBtn" class="small" style="white-space:nowrap;" type="button">Vibrate Pulse</button>
+      </div>
+      <div class="grid-2">
+        <button id="wakeScreenBtn" class="small" type="button">Wake / Unlock</button>
+        <button id="lockScreenBtn" class="small" type="button">Lock Screen</button>
       </div>
     </section>
 
@@ -373,10 +423,18 @@
         <button id="startStreamBtn" class="primary" type="button">Start Live Stream</button>
         <button id="stopStreamBtn" class="danger" type="button" disabled>Stop Live Stream</button>
       </div>
-      <div class="grid-3" style="margin-bottom:10px;">
+      <div class="grid-3" style="margin-bottom:8px;">
         <button id="toggleLensBtn" class="small" type="button">Cam: Back</button>
         <button id="toggleAudioMuteBtn" class="small" type="button">Audio On</button>
         <button id="toggleQualityBtn" class="small" type="button">Low Data</button>
+      </div>
+      <div class="grid-2" style="margin-bottom:8px;">
+        <button id="streamTorchBtn" class="small" type="button">Torch OFF</button>
+        <button id="streamTimerBtn" class="small" type="button">Timer: 5m</button>
+      </div>
+      <div class="grid-2" style="margin-bottom:10px;">
+        <button id="streamZoomBtn" class="small" type="button">Zoom: 1.0x</button>
+        <button id="intercomBtn" class="small" type="button">Talk (Intercom)</button>
       </div>
       <div id="streamStatusMsg" class="muted mono" style="margin-bottom:10px;">Ready for live stream or snapshot</div>
       <div id="photoBox" class="photo-box">
@@ -424,6 +482,14 @@
       <button id="closeDevicesBtn" class="small" type="button">Close</button>
     </div>
     <div id="savedDevicesList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;"></div>
+    <div style="border-top:1px solid var(--border);padding-top:12px;margin-bottom:12px;">
+      <div class="muted" style="margin-bottom:6px;">Private MQTT WSS Broker (Optional)</div>
+      <input id="customBrokerInput" placeholder="wss://broker.hivemq.com:8884/mqtt" style="margin-bottom:8px;" />
+      <div class="grid-2">
+        <button id="saveBrokerBtn" class="small active" type="button">Save Broker</button>
+        <button id="resetBrokerBtn" class="small" type="button">Reset Default</button>
+      </div>
+    </div>
     <div style="display:flex;flex-direction:column;gap:8px;">
       <button id="addSecondDeviceBtn" class="primary" type="button">+ Pair Another Phone</button>
       <button id="resetAllDevicesBtn" class="danger" type="button">Unpair &amp; Clear All Storage</button>
@@ -441,6 +507,27 @@
     <video id="qrVideo" class="qr-video" playsinline muted></video>
     <canvas id="qrCanvas" class="hidden"></canvas>
     <p id="qrStatus" class="muted" style="margin-bottom:0;">Point camera at the QR code on Target phone...</p>
+  </div>
+</div>
+
+<!-- Custom Macro Builder Modal -->
+<div id="macroModal" class="modal-backdrop hidden">
+  <div class="modal-panel">
+    <div class="card-title">
+      <span>Create Custom Macro</span>
+      <button id="closeMacroModalBtn" class="small" type="button">Close</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:10px;">
+      <input id="customMacroName" maxlength="32" placeholder="Macro name (e.g. Work Mode)" />
+      <div class="muted">Tap actions to add (up to 6 steps):</div>
+      <div id="macroPresetButtons" class="chips"></div>
+      <div class="row">
+        <input id="macroTtsInput" maxlength="180" placeholder="Optional TTS speech line..." />
+        <button id="addMacroTtsBtn" class="small" type="button">Add TTS</button>
+      </div>
+      <div id="macroDraftSteps" style="display:flex;flex-direction:column;gap:6px;"></div>
+      <button id="saveCustomMacroBtn" class="primary" type="button">Save Custom Macro</button>
+    </div>
   </div>
 </div>
 
@@ -470,17 +557,45 @@
     document.head.appendChild(link);
   } catch (_) {}
 
-  const BROKER_URL = "wss://broker.hivemq.com:8884/mqtt";
+  const DEFAULT_BROKER_URL = "wss://broker.hivemq.com:8884/mqtt";
   const STORAGE_KEY = "pulselink_devices_v1";
   const ACTIVE_KEY = "pulselink_active_target_v1";
   const CLIENT_KEY = "pulselink_ctrl_client_v1";
+  const MACROS_KEY = "pulselink_macros_v1";
+  const BROKER_KEY = "pulselink_broker_url_v1";
+  const ALLOWED_ACTIONS = new Set([
+    "MEDIA_PLAY_PAUSE", "MEDIA_NEXT", "MEDIA_PREV", "VOLUME_UP", "VOLUME_DOWN", "VOLUME_SET",
+    "TORCH_ON", "TORCH_OFF", "FIND_RING_START", "FIND_RING_STOP", "RINGER_MODE", "VIBRATE_PATTERN",
+    "TTS_SPEAK", "CLIPBOARD_PUSH", "CLIPBOARD_PULL", "OPEN_URL", "CALL_DIAL", "SMS_COMPOSE",
+    "CAMERA_SNAP", "STREAM_START", "STREAM_STOP", "STREAM_ZOOM", "GUARD_MODE", "NOTIF_DISMISS",
+    "SHELL_EXEC", "LOCATE_PING", "NAV_BACK", "NAV_HOME", "NAV_RECENTS", "NAV_NOTIFICATIONS",
+    "NAV_LOCK", "WAKE_SCREEN", "PING"
+  ]);
+  const AUTO_STOP_OPTS = [
+    { minutes: 5, label: "Timer: 5m" },
+    { minutes: 10, label: "Timer: 10m" },
+    { minutes: 3, label: "Timer: 3m" },
+    { minutes: 0, label: "Timer: Off" }
+  ];
 
   const state = {
     devices: [],
     activeId: "",
     clientId: "",
+    brokerUrl: DEFAULT_BROKER_URL,
+    connectedBrokerUrl: "",
     mqttClient: null,
-    telemetry: { torchOn: false, ringing: false, volumePct: 50, ringerMode: "NORMAL" },
+    telemetry: {
+      torchOn: false,
+      ringing: false,
+      volumePct: 50,
+      ringerMode: "NORMAL",
+      storageFreeMb: 0,
+      ramFreePct: 0,
+      batteryTempTenthsC: 0
+    },
+    lastRttMs: null,
+    pendingRttMap: new Map(),
     presenceOnline: false,
     presenceSource: "LWT",
     lastHeartbeatMs: 0,
@@ -489,6 +604,8 @@
     subscribedDeviceId: "",
     streamLens: "BACK",
     streamQuality: "LOW",
+    streamAutoStopIdx: 0,
+    streamZoom: 1.0,
     streamMuted: false,
     streamVideoState: "IDLE",
     streamAudioState: "IDLE",
@@ -498,6 +615,20 @@
     audioCtx: null,
     gainNode: null,
     nextAudioPlayTime: 0,
+    intercomActive: false,
+    intercomStream: null,
+    intercomCtx: null,
+    intercomProc: null,
+    intercomSilentGain: null,
+    intercomSeq: 0,
+    guardArmed: false,
+    guardLens: "BACK",
+    guardSensitivity: "MEDIUM",
+    guardSiren: false,
+    guardMessage: "Guard standby",
+    notifications: [],
+    customMacros: [],
+    macroDraft: [],
     lastTelemetryTs: 0,
     seenMsgIds: new Set(),
     seenMsgOrder: []
@@ -613,8 +744,23 @@
     return true;
   }
 
+  function normalizeWssBrokerUrl(raw) {
+    const cleaned = String(raw || "").trim();
+    if (!cleaned || /[\s\u0000-\u001F]/.test(cleaned)) return null;
+    try {
+      const u = new URL(cleaned);
+      if (u.protocol !== "wss:" || !u.hostname || u.username || u.password) return null;
+      const path = (!u.pathname || u.pathname === "/") ? "/mqtt" : u.pathname;
+      return `wss://${u.host}${path}`;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function loadStorage() {
     state.clientId = getOrCreateClientId();
+    const savedBroker = normalizeWssBrokerUrl(localStorage.getItem(BROKER_KEY) || "");
+    state.brokerUrl = savedBroker || DEFAULT_BROKER_URL;
     try {
       const rawList = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
       state.devices = Array.isArray(rawList)
@@ -630,6 +776,30 @@
       state.devices = [];
     }
     state.activeId = sanitizeDeviceId(localStorage.getItem(ACTIVE_KEY) || "") || (state.devices[0]?.deviceId || "");
+    try {
+      const rawMacros = JSON.parse(localStorage.getItem(MACROS_KEY) || "[]");
+      state.customMacros = Array.isArray(rawMacros)
+        ? rawMacros
+            .slice(0, 20)
+            .map((m) => {
+              const name = String(m?.name || "").trim().slice(0, 32);
+              const id = String(m?.id || randomId("m_")).slice(0, 32);
+              const steps = Array.isArray(m?.steps)
+                ? m.steps
+                    .slice(0, 6)
+                    .map((s) => ({
+                      action: String(s?.action || "").trim().toUpperCase(),
+                      payload: String(s?.payload || "").trim().slice(0, 240)
+                    }))
+                    .filter((s) => ALLOWED_ACTIONS.has(s.action))
+                : [];
+              return { id, name, steps };
+            })
+            .filter((m) => m.name.length >= 2 && m.steps.length > 0)
+        : [];
+    } catch (_) {
+      state.customMacros = [];
+    }
   }
 
   function persistStorage() {
@@ -701,21 +871,34 @@
   }
 
   function disconnectMqtt() {
+    stopIntercom();
     resetStreamPlayback();
     state.streamVideoState = "IDLE";
     state.streamAudioState = "IDLE";
     state.lastTelemetryTs = 0;
+    state.lastRttMs = null;
+    state.pendingRttMap.clear();
     state.seenMsgIds.clear();
     state.seenMsgOrder = [];
-    state.telemetry = { torchOn: false, ringing: false, volumePct: 50, ringerMode: "NORMAL" };
+    state.telemetry = {
+      torchOn: false,
+      ringing: false,
+      volumePct: 50,
+      ringerMode: "NORMAL",
+      storageFreeMb: 0,
+      ramFreePct: 0,
+      batteryTempTenthsC: 0
+    };
     if (state.mqttClient) {
       try { state.mqttClient.end(true); } catch (_) {}
       state.mqttClient = null;
       state.subscribedDeviceId = "";
+      state.connectedBrokerUrl = "";
     }
   }
 
   function resetDashboardForTargetSwitch() {
+    stopIntercom();
     el("pulledClipBox").textContent = "";
     el("shellOutput").textContent = "$ Ready for signed command output...";
     el("photoBox").style.display = "none";
@@ -724,19 +907,28 @@
     el("savePhotoBtn").classList.add("hidden");
     el("photoMeta").textContent = "Idle";
     el("streamStatusMsg").textContent = "Ready for live stream or snapshot";
+    state.guardArmed = false;
+    state.guardMessage = "Guard standby";
+    state.notifications = [];
+    el("motionAlertBox").style.display = "none";
+    el("motionAlertImg").removeAttribute("src");
+    renderNotifications();
+    refreshGuardUi();
+    renderMacros();
   }
 
   function ensureMqttConnected(target) {
-    if (state.mqttClient && state.subscribedDeviceId === target.deviceId) return;
+    if (state.mqttClient && state.subscribedDeviceId === target.deviceId && state.connectedBrokerUrl === state.brokerUrl) return;
     disconnectMqtt();
     resetDashboardForTargetSwitch();
 
     const prefix = `pulselink/v1/${target.deviceId}`;
     state.subscribedDeviceId = target.deviceId;
+    state.connectedBrokerUrl = state.brokerUrl;
     state.presenceOnline = false;
     state.lastHeartbeatMs = 0;
 
-    const client = mqtt.connect(BROKER_URL, {
+    const client = mqtt.connect(state.brokerUrl, {
       clientId: state.clientId,
       clean: false,
       keepalive: 30,
@@ -753,14 +945,14 @@
         `${prefix}/media`
       ], { qos: 1 });
       el("brokerDetail").textContent = connack.sessionPresent
-        ? "Connected (Persistent Session Resumed)"
-        : "Connected to wss://broker.hivemq.com:8884/mqtt";
-      appendLog("MQTT connected (clean_session=false)");
+        ? `Connected (Session Resumed) • ${state.brokerUrl}`
+        : `Connected to ${state.brokerUrl}`;
+      appendLog(`MQTT connected to ${state.brokerUrl} (clean_session=false)`);
       refreshStatusBadges();
     });
 
     client.on("reconnect", () => {
-      el("brokerDetail").textContent = "Reconnecting every 3s to broker.hivemq.com:8884...";
+      el("brokerDetail").textContent = `Reconnecting every 3s to ${state.brokerUrl}...`;
       refreshStatusBadges();
     });
 
@@ -777,8 +969,19 @@
       try { data = JSON.parse(payloadBuf.toString()); } catch (_) { return; }
 
       if (topic.endsWith("/presence")) {
-        state.presenceOnline = String(data.status || "").toUpperCase() === "ONLINE";
-        state.presenceSource = data.source || "LWT";
+        const presId = String(data.deviceId || "").trim();
+        const presStatus = String(data.status || "OFFLINE").trim().toUpperCase();
+        const presSource = String(data.source || "LWT").trim();
+        const presTs = Number(data.ts || 0);
+        const presSig = String(data.sig || "");
+        if (presId !== current.deviceId || !presStatus || !presSource || !Number.isFinite(presTs) || presTs <= 0) return;
+        if (presSource.toUpperCase() !== "LWT" && Math.abs(Date.now() - presTs) > 300000) return;
+        const expectedPresSig = await hmacSha256Hex(current.secretPin, `${presId}|${presStatus}|${presSource}|${presTs}`);
+        if (!constantTimeEquals(expectedPresSig, presSig)) return;
+        if (!recordInboundNonce(`presence:${presSource}:${presTs}:${presStatus}`)) return;
+
+        state.presenceOnline = presStatus === "ONLINE";
+        state.presenceSource = presSource;
         if (state.presenceOnline) {
           state.lastHeartbeatMs = Date.now();
         } else if (state.streamVideoState === "STREAMING" || state.streamVideoState === "STARTING") {
@@ -789,7 +992,7 @@
           el("streamStatusMsg").textContent = "Target went offline; live stream ended";
           refreshStreamBadges();
         }
-        appendLog(`Presence -> ${data.status} (${state.presenceSource})`);
+        appendLog(`Presence -> ${presStatus} (${state.presenceSource})`);
         refreshStatusBadges();
       } else if (topic.endsWith("/telemetry")) {
         if (data.deviceId !== current.deviceId) return;
@@ -797,7 +1000,10 @@
         if (!Number.isFinite(telTs) || telTs < state.lastTelemetryTs) return;
         const displayName = String(data.displayName || "");
         const ringerMode = String(data.ringerMode || "NORMAL");
-        const canonical = `${data.deviceId}|${displayName}|${data.batteryPct}|${data.charging}|${data.network}|${data.torchOn}|${data.volumePct}|${data.ringing}|${ringerMode}|${data.accessibilityEnabled}|${data.ts}`;
+        const storageFreeMb = Math.max(0, Number(data.storageFreeMb ?? 0) || 0);
+        const ramFreePct = Math.max(0, Math.min(100, Number(data.ramFreePct ?? 0) || 0));
+        const batteryTempTenthsC = Math.max(0, Math.min(1200, Number(data.batteryTempTenthsC ?? 0) || 0));
+        const canonical = `${data.deviceId}|${displayName}|${data.batteryPct}|${data.charging}|${data.network}|${data.torchOn}|${data.volumePct}|${data.ringing}|${ringerMode}|${data.accessibilityEnabled}|${storageFreeMb}|${ramFreePct}|${batteryTempTenthsC}|${data.ts}`;
         const expectedSig = await hmacSha256Hex(current.secretPin, canonical);
         if (!constantTimeEquals(expectedSig, data.sig)) return;
         state.lastTelemetryTs = telTs;
@@ -808,7 +1014,10 @@
           torchOn: Boolean(data.torchOn),
           volumePct: Number(data.volumePct ?? 50),
           ringing: Boolean(data.ringing),
-          ringerMode: ringerMode
+          ringerMode: ringerMode,
+          storageFreeMb,
+          ramFreePct,
+          batteryTempTenthsC
         };
         state.presenceOnline = true;
         state.lastHeartbeatMs = Date.now();
@@ -823,7 +1032,14 @@
         const expectedSig = await hmacSha256Hex(current.secretPin, canonical);
         if (!constantTimeEquals(expectedSig, data.sig)) return;
         if (!recordInboundNonce("ack:" + ackId)) return;
-        appendLog(`${data.action} [${data.status}]: ${data.message}`);
+        const sentAt = state.pendingRttMap.get(ackId);
+        if (typeof sentAt === "number") {
+          state.pendingRttMap.delete(ackId);
+          state.lastRttMs = Math.max(1, Date.now() - sentAt);
+        }
+        const rttNote = typeof sentAt === "number" ? ` (${state.lastRttMs}ms)` : "";
+        appendLog(`${data.action} [${data.status}]: ${data.message}${rttNote}`);
+        refreshStatusBadges();
         if (data.action === "CLIPBOARD_PULL" && data.status === "ACKED") {
           el("pulledClipBox").textContent = "Target Clipboard: " + (data.extra || data.message);
         }
@@ -878,6 +1094,9 @@
         } else if (data.kind === "STREAM_STATUS") {
           state.streamVideoState = String(data.videoState || "IDLE").toUpperCase();
           state.streamAudioState = String(data.audioState || "IDLE").toUpperCase();
+          if (Number.isFinite(Number(data.zoom))) {
+            state.streamZoom = Math.max(1.0, Math.min(3.0, Number(data.zoom)));
+          }
           if (state.streamVideoState === "STOPPED" || state.streamVideoState === "ERROR") {
             resetStreamPlayback();
             el("liveOverlayBadge").classList.add("hidden");
@@ -886,6 +1105,32 @@
             el("streamStatusMsg").textContent = String(data.message).slice(0, 200);
           }
           refreshStreamBadges();
+        } else if (data.kind === "NOTIFICATION_EVENT") {
+          const title = String(data.title || "").slice(0, 120);
+          const text = String(data.text || "").slice(0, 260);
+          const app = String(data.app || data.pkg || "App").slice(0, 48);
+          const key = String(data.key || mediaId).slice(0, 180);
+          const otp = extractOtpCode(`${title} ${text}`);
+          const item = { id: mediaId, key, app, title, text, otp, postedAt: Number(data.postedAt || tsNum) };
+          state.notifications = [item, ...state.notifications.filter((n) => n.key !== key)].slice(0, 15);
+          renderNotifications();
+        } else if (data.kind === "MOTION_ALERT") {
+          state.guardArmed = true;
+          const score = Math.max(0, Math.min(100, Number(data.score || 0)));
+          const lens = String(data.lens || "BACK").toUpperCase();
+          state.guardMessage = `Motion alert: ${score}% (${lens})`;
+          if (typeof data.base64 === "string" && data.base64.length <= 600000 && /^[A-Za-z0-9+/=]+$/.test(data.base64)) {
+            el("motionAlertImg").src = "data:image/jpeg;base64," + data.base64;
+            el("motionAlertBox").style.display = "block";
+            el("motionAlertBadge").textContent = `MOTION ${score}% • ${lens}`;
+          }
+          appendLog(`Motion Guard Alert: ${score}% on ${lens}`);
+          refreshGuardUi();
+        } else if (data.kind === "GUARD_STATUS") {
+          state.guardArmed = Boolean(data.armed);
+          state.guardLens = String(data.lens || "BACK").toUpperCase() === "FRONT" ? "FRONT" : "BACK";
+          state.guardMessage = String(data.message || (state.guardArmed ? "Guard armed" : "Guard standby")).slice(0, 200);
+          refreshGuardUi();
         } else if (data.kind === "SHELL" && typeof data.output === "string") {
           el("shellOutput").textContent = data.output;
         }
@@ -901,6 +1146,12 @@
     el("toggleAudioMuteBtn").textContent = state.streamMuted ? "Audio Muted" : "Audio On";
     el("toggleAudioMuteBtn").className = state.streamMuted ? "small warn" : "small active";
     el("toggleQualityBtn").textContent = state.streamQuality === "MEDIUM" ? "Medium Data" : "Low Data";
+    el("streamTorchBtn").textContent = state.telemetry.torchOn ? "Torch ON" : "Torch OFF";
+    el("streamTorchBtn").className = state.telemetry.torchOn ? "small warn" : "small";
+    el("streamTimerBtn").textContent = AUTO_STOP_OPTS[state.streamAutoStopIdx].label;
+    el("streamZoomBtn").textContent = `Zoom: ${Number(state.streamZoom || 1.0).toFixed(1)}x`;
+    el("intercomBtn").textContent = state.intercomActive ? "Stop Intercom" : "Talk (Intercom)";
+    el("intercomBtn").className = state.intercomActive ? "small danger" : "small active";
 
     const vBadge = el("videoStreamBadge");
     if (state.streamVideoState === "STREAMING") {
@@ -940,6 +1191,7 @@
     const clientConnected = Boolean(state.mqttClient && state.mqttClient.connected);
     const heartbeatFresh = state.lastHeartbeatMs > 0 && (Date.now() - state.lastHeartbeatMs) < 16000;
     const isTargetOnline = clientConnected && (state.presenceOnline || heartbeatFresh);
+    const hostLabel = state.brokerUrl.replace(/^wss:\/\//i, "").split("/")[0];
 
     const dot = el("headerDot");
     dot.classList.remove("online", "offline");
@@ -949,12 +1201,12 @@
       el("presenceBadge").className = "chip amber";
     } else if (isTargetOnline) {
       dot.classList.add("online");
-      el("headerSubtitle").textContent = "HiveMQ WSS • Target Online";
+      el("headerSubtitle").textContent = `${hostLabel} • Target Online`;
       el("presenceBadge").textContent = "ONLINE • 5s Heartbeat";
       el("presenceBadge").className = "chip green";
     } else {
       dot.classList.add("offline");
-      el("headerSubtitle").textContent = "HiveMQ WSS • Target Offline";
+      el("headerSubtitle").textContent = `${hostLabel} • Target Offline`;
       el("presenceBadge").textContent = `OFFLINE (${state.presenceSource})`;
       el("presenceBadge").className = "chip red";
     }
@@ -963,6 +1215,22 @@
     el("batteryBadge").textContent = `Battery: ${t.batteryPct ?? "--"}%${t.charging ? " ⚡" : ""}`;
     el("networkBadge").textContent = `Net: ${t.network || "--"}`;
     el("ringerBadge").textContent = `Ringer: ${t.ringerMode || "NORMAL"}`;
+    if (typeof state.lastRttMs === "number") {
+      el("rttBadge").textContent = `RTT ${state.lastRttMs}ms`;
+      el("rttBadge").className = state.lastRttMs <= 600 ? "chip green" : "chip amber";
+    } else {
+      el("rttBadge").className = "chip cyan hidden";
+    }
+    if (t.storageFreeMb > 0 || t.ramFreePct > 0 || t.batteryTempTenthsC > 0) {
+      const parts = [];
+      if (t.storageFreeMb > 0) parts.push(`${(t.storageFreeMb / 1024).toFixed(1)}GB free`);
+      if (t.ramFreePct > 0) parts.push(`RAM ${t.ramFreePct}%`);
+      if (t.batteryTempTenthsC > 0) parts.push(`${(t.batteryTempTenthsC / 10).toFixed(1)}°C`);
+      el("vitalsBadge").textContent = parts.join(" • ");
+      el("vitalsBadge").className = "chip cyan";
+    } else {
+      el("vitalsBadge").className = "chip hidden";
+    }
     el("volumeSlider").value = String(t.volumePct ?? 50);
     el("volumeLabel").textContent = `Vol ${t.volumePct ?? 50}%`;
 
@@ -985,6 +1253,11 @@
     if (!state.mqttClient) return showToast("Connecting to MQTT...");
     const id = randomId("web-");
     const ts = Date.now();
+    if (state.pendingRttMap.size >= 100) {
+      const firstKey = state.pendingRttMap.keys().next().value;
+      if (firstKey) state.pendingRttMap.delete(firstKey);
+    }
+    state.pendingRttMap.set(id, ts);
     const safePayload = String(payload ?? "");
     const sig = await hmacSha256Hex(active.secretPin, `${id}|${action}|${safePayload}|${ts}`);
     const body = JSON.stringify({ id, action, payload: safePayload, ts, sig });
@@ -1121,7 +1394,35 @@
 
   el("devicesMenuBtn").onclick = () => {
     renderSavedDevicesModal();
+    el("customBrokerInput").value = state.brokerUrl === DEFAULT_BROKER_URL ? "" : state.brokerUrl;
     el("devicesModal").classList.remove("hidden");
+  };
+  el("saveBrokerBtn").onclick = () => {
+    const raw = el("customBrokerInput").value.trim();
+    if (!raw) {
+      localStorage.removeItem(BROKER_KEY);
+      state.brokerUrl = DEFAULT_BROKER_URL;
+      el("devicesModal").classList.add("hidden");
+      showToast("Broker reset to HiveMQ default");
+      renderView();
+      return;
+    }
+    const normalized = normalizeWssBrokerUrl(raw);
+    if (!normalized) {
+      return showToast("Enter a valid wss://host[:port][/path] URL");
+    }
+    localStorage.setItem(BROKER_KEY, normalized);
+    state.brokerUrl = normalized;
+    el("devicesModal").classList.add("hidden");
+    showToast("Saved private WSS broker");
+    renderView();
+  };
+  el("resetBrokerBtn").onclick = () => {
+    localStorage.removeItem(BROKER_KEY);
+    el("customBrokerInput").value = "";
+    state.brokerUrl = DEFAULT_BROKER_URL;
+    showToast("Broker reset to HiveMQ default");
+    renderView();
   };
   el("closeDevicesBtn").onclick = () => el("devicesModal").classList.add("hidden");
   el("addSecondDeviceBtn").onclick = () => {
@@ -1149,6 +1450,8 @@
   el("modeVibrateBtn").onclick = () => sendCommand("RINGER_MODE", "VIBRATE");
   el("modeSilentBtn").onclick = () => sendCommand("RINGER_MODE", "SILENT");
   el("vibrateBtn").onclick = () => sendCommand("VIBRATE_PATTERN", el("vibratePattern").value.trim() || "500");
+  el("wakeScreenBtn").onclick = () => sendCommand("WAKE_SCREEN");
+  el("lockScreenBtn").onclick = () => sendCommand("NAV_LOCK");
 
   el("mediaPrevBtn").onclick = () => sendCommand("MEDIA_PREV");
   el("mediaPlayBtn").onclick = () => sendCommand("MEDIA_PLAY_PAUSE");
@@ -1184,6 +1487,294 @@
     if (!to || !body) return showToast("Enter phone number & SMS message");
     sendCommand("SMS_COMPOSE", JSON.stringify({ to, body }));
   };
+  function extractOtpCode(txt) {
+    const lower = String(txt || "").toLowerCase();
+    if (!/(code|otp|pin|verify|verification|passcode|token)/.test(lower)) return null;
+    const m = String(txt || "").match(/\b(\d{4,8})\b/);
+    return m ? m[1] : null;
+  }
+
+  function encodePcm16SampleToUlaw(sampleInt16) {
+    let sample = sampleInt16 < 0 ? -sampleInt16 : sampleInt16;
+    const sign = sampleInt16 < 0 ? 0x80 : 0x00;
+    if (sample > 32635) sample = 32635;
+    sample += 0x84;
+    let exponent = 7;
+    for (let expMask = 0x4000; (sample & expMask) === 0 && exponent > 0; exponent--, expMask >>= 1) {}
+    const mantissa = (sample >> (exponent + 3)) & 0x0f;
+    return (~(sign | (exponent << 4) | mantissa)) & 0xff;
+  }
+
+  function stopIntercom() {
+    state.intercomActive = false;
+    if (state.intercomProc) {
+      try { state.intercomProc.disconnect(); } catch (_) {}
+      state.intercomProc = null;
+    }
+    if (state.intercomSilentGain) {
+      try { state.intercomSilentGain.disconnect(); } catch (_) {}
+      state.intercomSilentGain = null;
+    }
+    if (state.intercomCtx) {
+      try { state.intercomCtx.close(); } catch (_) {}
+      state.intercomCtx = null;
+    }
+    if (state.intercomStream) {
+      try { state.intercomStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      state.intercomStream = null;
+    }
+    refreshStreamBadges();
+  }
+
+  async function toggleIntercom() {
+    if (state.intercomActive) {
+      stopIntercom();
+      showToast("Intercom stopped");
+      return;
+    }
+    const active = getActiveDevice();
+    if (!active) return showToast("Pair a Target phone first");
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return showToast("Browser mic unavailable");
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new Ctx();
+      if (ctx.state === "suspended") await ctx.resume();
+      const source = ctx.createMediaStreamSource(stream);
+      const proc = ctx.createScriptProcessor(2048, 1, 1);
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+      const ratio = Math.max(1, ctx.sampleRate / 8000);
+      let acc = [];
+
+      proc.onaudioprocess = async (e) => {
+        if (!state.intercomActive || !state.mqttClient) return;
+        const input = e.inputBuffer.getChannelData(0);
+        for (let i = 0; i < input.length; i += ratio) {
+          const s = Math.max(-1, Math.min(1, input[Math.floor(i)]));
+          const int16 = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+          acc.push(encodePcm16SampleToUlaw(int16));
+        }
+        if (acc.length >= 1600) {
+          const chunk = acc.splice(0, 1600);
+          let bin = "";
+          for (let j = 0; j < chunk.length; j++) bin += String.fromCharCode(chunk[j]);
+          const b64 = btoa(bin);
+          const chunkId = randomId("wic_");
+          const ts = Date.now();
+          const seq = ++state.intercomSeq;
+          const sig = await hmacSha256Hex(active.secretPin, `${chunkId}|INTERCOM_CHUNK|${ts}`);
+          const pkt = JSON.stringify({
+            id: chunkId,
+            kind: "INTERCOM_CHUNK",
+            seq,
+            codec: "ULAW8",
+            sampleRate: 8000,
+            channels: 1,
+            base64: b64,
+            ts,
+            sig
+          });
+          state.mqttClient.publish(`pulselink/v1/${active.deviceId}/intercom`, pkt, { qos: 0, retain: false });
+        }
+      };
+      source.connect(proc);
+      proc.connect(silentGain);
+      silentGain.connect(ctx.destination);
+      state.intercomStream = stream;
+      state.intercomCtx = ctx;
+      state.intercomProc = proc;
+      state.intercomSilentGain = silentGain;
+      state.intercomSeq = 0;
+      state.intercomActive = true;
+      refreshStreamBadges();
+      showToast("Intercom live • Speaking to Target");
+    } catch (_) {
+      stopIntercom();
+      showToast("Microphone permission denied");
+    }
+  }
+
+  function refreshGuardUi() {
+    const badge = el("guardStatusBadge");
+    badge.textContent = state.guardArmed ? "ARMED" : "STANDBY";
+    badge.className = state.guardArmed ? "chip amber" : "chip";
+    el("guardStatusMsg").textContent = state.guardMessage;
+    el("toggleGuardBtn").textContent = state.guardArmed ? "Disarm Guard" : "Arm Guard";
+    el("toggleGuardBtn").className = state.guardArmed ? "danger" : "primary";
+    el("guardLensBackBtn").className = state.guardLens === "BACK" ? "small active" : "small";
+    el("guardLensFrontBtn").className = state.guardLens === "FRONT" ? "small active" : "small";
+    el("guardSensLowBtn").className = state.guardSensitivity === "LOW" ? "small warn" : "small";
+    el("guardSensMedBtn").className = state.guardSensitivity === "MEDIUM" ? "small active" : "small";
+    el("guardSensHighBtn").className = state.guardSensitivity === "HIGH" ? "small warn" : "small";
+    el("guardSirenBtn").textContent = state.guardSiren ? "Siren + Strobe ON" : "Silent Alert";
+    el("guardSirenBtn").className = state.guardSiren ? "small danger" : "small";
+  }
+
+  function renderNotifications() {
+    const box = el("notifList");
+    const clr = el("clearNotifsBtn");
+    while (box.firstChild) box.removeChild(box.firstChild);
+    if (state.notifications.length === 0) {
+      clr.classList.add("hidden");
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "Enable Notification Access on Target phone to mirror incoming alerts & OTP codes.";
+      box.appendChild(empty);
+      return;
+    }
+    clr.classList.remove("hidden");
+    state.notifications.slice(0, 8).forEach((n) => {
+      const card = document.createElement("div");
+      card.style.cssText = "padding:10px;border:1px solid var(--border);border-radius:14px;background:var(--surface-2);display:flex;flex-direction:column;gap:6px;";
+      const top = document.createElement("div");
+      top.className = "row";
+      top.style.justifyContent = "space-between";
+      const meta = document.createElement("div");
+      meta.className = "chip cyan";
+      meta.textContent = `${n.app} • ${new Date(n.postedAt).toLocaleTimeString()}`;
+      const dis = document.createElement("button");
+      dis.className = "small";
+      dis.type = "button";
+      dis.textContent = "Dismiss";
+      dis.onclick = () => {
+        state.notifications = state.notifications.filter((x) => x.id !== n.id);
+        renderNotifications();
+        sendCommand("NOTIF_DISMISS", n.key);
+      };
+      top.appendChild(meta);
+      top.appendChild(dis);
+      card.appendChild(top);
+      if (n.title) {
+        const t = document.createElement("div");
+        t.style.fontWeight = "700";
+        t.textContent = n.title;
+        card.appendChild(t);
+      }
+      if (n.text) {
+        const b = document.createElement("div");
+        b.className = "muted";
+        b.textContent = n.text;
+        card.appendChild(b);
+      }
+      if (n.otp) {
+        const otpBtn = document.createElement("button");
+        otpBtn.className = "small active";
+        otpBtn.type = "button";
+        otpBtn.textContent = `Copy OTP: ${n.otp}`;
+        otpBtn.onclick = () => {
+          navigator.clipboard?.writeText(n.otp).catch(() => {});
+          showToast(`Copied OTP ${n.otp}`);
+        };
+        card.appendChild(otpBtn);
+      }
+      box.appendChild(card);
+    });
+  }
+
+  const BUILTIN_MACROS = [
+    { name: "Emergency Locate", steps: [{ action: "FIND_RING_START", payload: "" }, { action: "TORCH_ON", payload: "" }, { action: "LOCATE_PING", payload: "" }] },
+    { name: "Bedtime Lock", steps: [{ action: "RINGER_MODE", payload: "SILENT" }, { action: "VOLUME_SET", payload: "10" }, { action: "TORCH_OFF", payload: "" }, { action: "NAV_LOCK", payload: "" }] },
+    { name: "Meeting Silent", steps: [{ action: "RINGER_MODE", payload: "VIBRATE" }, { action: "VOLUME_SET", payload: "0" }] }
+  ];
+
+  const MACRO_PRESETS = [
+    { label: "Flashlight On", action: "TORCH_ON", payload: "" },
+    { label: "Flashlight Off", action: "TORCH_OFF", payload: "" },
+    { label: "Silent", action: "RINGER_MODE", payload: "SILENT" },
+    { label: "Vibrate", action: "RINGER_MODE", payload: "VIBRATE" },
+    { label: "Vol 0%", action: "VOLUME_SET", payload: "0" },
+    { label: "Vol 50%", action: "VOLUME_SET", payload: "50" },
+    { label: "Locate", action: "LOCATE_PING", payload: "" },
+    { label: "Lock Screen", action: "NAV_LOCK", payload: "" },
+    { label: "Wake / Unlock", action: "WAKE_SCREEN", payload: "" },
+    { label: "Arm Guard", action: "GUARD_MODE", payload: "{\"enabled\":true,\"lens\":\"BACK\"}" }
+  ];
+
+  async function executeMacroSteps(name, steps) {
+    for (let i = 0; i < steps.length; i++) {
+      if (i > 0) await new Promise((r) => setTimeout(r, 220));
+      await sendCommand(steps[i].action, steps[i].payload || "");
+    }
+    showToast(`Ran macro: ${name}`);
+  }
+
+  function renderMacros() {
+    const box = el("macroChips");
+    while (box.firstChild) box.removeChild(box.firstChild);
+    BUILTIN_MACROS.forEach((m) => {
+      const b = document.createElement("button");
+      b.className = "small";
+      b.type = "button";
+      b.textContent = m.name;
+      b.onclick = () => executeMacroSteps(m.name, m.steps);
+      box.appendChild(b);
+    });
+    state.customMacros.forEach((m) => {
+      const wrap = document.createElement("div");
+      wrap.className = "row";
+      wrap.style.gap = "4px";
+      const runBtn = document.createElement("button");
+      runBtn.className = "small active";
+      runBtn.type = "button";
+      runBtn.textContent = `${m.name} (${m.steps.length})`;
+      runBtn.onclick = () => executeMacroSteps(m.name, m.steps);
+      const delBtn = document.createElement("button");
+      delBtn.className = "small danger";
+      delBtn.type = "button";
+      delBtn.textContent = "✕";
+      delBtn.onclick = () => {
+        state.customMacros = state.customMacros.filter((x) => x.id !== m.id);
+        localStorage.setItem(MACROS_KEY, JSON.stringify(state.customMacros));
+        renderMacros();
+      };
+      wrap.appendChild(runBtn);
+      wrap.appendChild(delBtn);
+      box.appendChild(wrap);
+    });
+  }
+
+  function renderMacroModal() {
+    const presets = el("macroPresetButtons");
+    while (presets.firstChild) presets.removeChild(presets.firstChild);
+    MACRO_PRESETS.forEach((p) => {
+      const b = document.createElement("button");
+      b.className = "small";
+      b.type = "button";
+      b.textContent = "+ " + p.label;
+      b.disabled = state.macroDraft.length >= 6;
+      b.onclick = () => {
+        if (state.macroDraft.length < 6) {
+          state.macroDraft.push({ label: p.label, action: p.action, payload: p.payload });
+          renderMacroModal();
+        }
+      };
+      presets.appendChild(b);
+    });
+    const draft = el("macroDraftSteps");
+    while (draft.firstChild) draft.removeChild(draft.firstChild);
+    state.macroDraft.forEach((s, idx) => {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.cssText = "justify-content:space-between;padding:8px;border:1px solid var(--border);border-radius:10px;";
+      const lbl = document.createElement("span");
+      lbl.textContent = `${idx + 1}. ${s.label}`;
+      const rm = document.createElement("button");
+      rm.className = "small";
+      rm.type = "button";
+      rm.textContent = "Remove";
+      rm.onclick = () => {
+        state.macroDraft.splice(idx, 1);
+        renderMacroModal();
+      };
+      row.appendChild(lbl);
+      row.appendChild(rm);
+      draft.appendChild(row);
+    });
+  }
+
   function startLiveStreamCmd() {
     if (!state.streamMuted) ensureAudioContext();
     resetStreamPlayback();
@@ -1194,7 +1785,9 @@
     sendCommand("STREAM_START", JSON.stringify({
       lens: state.streamLens,
       quality: state.streamQuality,
-      audio: !state.streamMuted
+      audio: !state.streamMuted,
+      autoStopMin: AUTO_STOP_OPTS[state.streamAutoStopIdx].minutes,
+      zoom: state.streamZoom
     }));
   }
 
@@ -1237,6 +1830,106 @@
       startLiveStreamCmd();
     }
   };
+
+  el("streamTorchBtn").onclick = () => sendCommand(state.telemetry.torchOn ? "TORCH_OFF" : "TORCH_ON");
+  el("streamTimerBtn").onclick = () => {
+    state.streamAutoStopIdx = (state.streamAutoStopIdx + 1) % AUTO_STOP_OPTS.length;
+    refreshStreamBadges();
+    showToast(`Stream ${AUTO_STOP_OPTS[state.streamAutoStopIdx].label}`);
+    if (state.streamVideoState === "STREAMING" || state.streamVideoState === "STARTING") {
+      startLiveStreamCmd();
+    }
+  };
+  el("streamZoomBtn").onclick = () => {
+    const cur = Number(state.streamZoom || 1.0);
+    const next = cur < 1.4 ? 1.5 : (cur < 1.9 ? 2.0 : (cur < 2.8 ? 3.0 : 1.0));
+    state.streamZoom = next;
+    refreshStreamBadges();
+    const isLive = state.streamVideoState === "STREAMING" || state.streamVideoState === "STARTING";
+    if (isLive) {
+      sendCommand("STREAM_ZOOM", JSON.stringify({ zoom: next }));
+    } else {
+      showToast(`Zoom preset: ${next.toFixed(1)}x`);
+    }
+  };
+  el("intercomBtn").onclick = toggleIntercom;
+
+  function buildGuardPayload(enabled) {
+    return JSON.stringify({
+      enabled,
+      lens: state.guardLens,
+      sensitivity: state.guardSensitivity,
+      siren: state.guardSiren
+    });
+  }
+
+  el("toggleGuardBtn").onclick = () => {
+    sendCommand("GUARD_MODE", buildGuardPayload(!state.guardArmed));
+  };
+  el("guardLensBackBtn").onclick = () => {
+    state.guardLens = "BACK";
+    refreshGuardUi();
+    if (state.guardArmed) sendCommand("GUARD_MODE", buildGuardPayload(true));
+  };
+  el("guardLensFrontBtn").onclick = () => {
+    state.guardLens = "FRONT";
+    refreshGuardUi();
+    if (state.guardArmed) sendCommand("GUARD_MODE", buildGuardPayload(true));
+  };
+  function setGuardSensitivity(sens) {
+    state.guardSensitivity = sens;
+    refreshGuardUi();
+    if (state.guardArmed) sendCommand("GUARD_MODE", buildGuardPayload(true));
+    else showToast(`Guard sensitivity: ${sens}`);
+  }
+  el("guardSensLowBtn").onclick = () => setGuardSensitivity("LOW");
+  el("guardSensMedBtn").onclick = () => setGuardSensitivity("MEDIUM");
+  el("guardSensHighBtn").onclick = () => setGuardSensitivity("HIGH");
+  el("guardSirenBtn").onclick = () => {
+    state.guardSiren = !state.guardSiren;
+    refreshGuardUi();
+    if (state.guardArmed) sendCommand("GUARD_MODE", buildGuardPayload(true));
+    else showToast(state.guardSiren ? "Motion deterrent siren + strobe armed" : "Motion deterrent siren disabled");
+  };
+  el("clearNotifsBtn").onclick = () => {
+    state.notifications = [];
+    renderNotifications();
+  };
+
+  el("openMacroModalBtn").onclick = () => {
+    el("customMacroName").value = "";
+    el("macroTtsInput").value = "";
+    state.macroDraft = [];
+    renderMacroModal();
+    el("macroModal").classList.remove("hidden");
+  };
+  el("closeMacroModalBtn").onclick = () => el("macroModal").classList.add("hidden");
+  el("addMacroTtsBtn").onclick = () => {
+    const txt = el("macroTtsInput").value.trim();
+    if (!txt || state.macroDraft.length >= 6) return;
+    state.macroDraft.push({ label: `Speak: ${txt.slice(0, 14)}`, action: "TTS_SPEAK", payload: txt });
+    el("macroTtsInput").value = "";
+    renderMacroModal();
+  };
+  el("saveCustomMacroBtn").onclick = () => {
+    const name = el("customMacroName").value.trim().slice(0, 32);
+    if (name.length < 2 || state.macroDraft.length === 0) {
+      return showToast("Enter a macro name and at least 1 step");
+    }
+    state.customMacros.unshift({
+      id: randomId("m_"),
+      name,
+      steps: state.macroDraft.map((s) => ({ action: s.action, payload: s.payload }))
+    });
+    state.customMacros = state.customMacros.slice(0, 20);
+    localStorage.setItem(MACROS_KEY, JSON.stringify(state.customMacros));
+    el("macroModal").classList.add("hidden");
+    renderMacros();
+    showToast(`Saved macro: ${name}`);
+  };
+  el("macroModal").addEventListener("click", (e) => {
+    if (e.target === el("macroModal")) el("macroModal").classList.add("hidden");
+  });
 
   el("savePhotoBtn").onclick = () => {
     const src = el("capturedPhoto").src || "";
@@ -1287,6 +1980,7 @@
     if (e.key === "Escape") {
       if (!el("qrModal").classList.contains("hidden")) stopQrScanner();
       if (!el("devicesModal").classList.contains("hidden")) el("devicesModal").classList.add("hidden");
+      if (!el("macroModal").classList.contains("hidden")) el("macroModal").classList.add("hidden");
     }
   });
   el("clearShellBtn").onclick = () => { el("shellOutput").textContent = "$ Ready..."; };
@@ -1309,6 +2003,9 @@
   setInterval(refreshStatusBadges, 4000);
 
   loadStorage();
+  renderMacros();
+  renderNotifications();
+  refreshGuardUi();
   renderView();
 })();
 </script>

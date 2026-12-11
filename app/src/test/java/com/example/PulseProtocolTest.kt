@@ -2,8 +2,11 @@ package com.example
 
 import com.example.data.PairingStore
 import com.example.model.CameraLensOption
+import com.example.model.ConnectionEventType
+import com.example.model.GuardSensitivity
 import com.example.model.RemoteAction
 import com.example.model.StreamAudioState
+import com.example.model.StreamAutoStopOption
 import com.example.model.StreamQuality
 import com.example.model.StreamVideoState
 import com.example.mqtt.CryptoAuth
@@ -14,6 +17,7 @@ import com.example.mqtt.MqttWillConfig
 import com.example.mqtt.PulseTopics
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -220,7 +224,7 @@ class PulseProtocolTest {
         val deviceId = "PL-AUDIT123"
         val pin = "A9K2M7P4R8T3"
         val ts = System.currentTimeMillis()
-        val canonical = "$deviceId|TestPhone|88|false|WIFI|false|60|false|NORMAL|false|$ts"
+        val canonical = "$deviceId|TestPhone|88|false|WIFI|false|60|false|NORMAL|false|12400|42|345|$ts"
         val sig = CryptoAuth.signBody(pin, canonical)
         assertTrue(
             PulseTopics.verifyTelemetryFields(
@@ -236,6 +240,9 @@ class PulseProtocolTest {
                 ringing = false,
                 ringerModeRaw = "NORMAL",
                 accessibilityEnabled = false,
+                storageFreeMb = 12400,
+                ramFreePct = 42,
+                batteryTempTenthsC = 345,
                 ts = ts,
                 sig = sig
             )
@@ -254,9 +261,181 @@ class PulseProtocolTest {
                 ringing = false,
                 ringerModeRaw = "NORMAL",
                 accessibilityEnabled = false,
+                storageFreeMb = 12400,
+                ramFreePct = 42,
+                batteryTempTenthsC = 345,
                 ts = ts,
                 sig = sig
             )
         )
+    }
+
+    @Test
+    fun pack2And3Models_autoStopCyclingActionsAndIntercomTopicWork() {
+        val id = "PL-PACK23"
+        assertEquals("pulselink/v1/$id/intercom", PulseTopics.intercom(id))
+
+        assertEquals(StreamAutoStopOption.TEN_MIN, StreamAutoStopOption.FIVE_MIN.next())
+        assertEquals(StreamAutoStopOption.THREE_MIN, StreamAutoStopOption.TEN_MIN.next())
+        assertEquals(StreamAutoStopOption.OFF, StreamAutoStopOption.THREE_MIN.next())
+        assertEquals(StreamAutoStopOption.FIVE_MIN, StreamAutoStopOption.OFF.next())
+        assertEquals(StreamAutoStopOption.OFF, StreamAutoStopOption.fromMinutes(0))
+        assertEquals(StreamAutoStopOption.FIVE_MIN, StreamAutoStopOption.fromMinutes(99))
+
+        assertEquals(RemoteAction.GUARD_MODE, RemoteAction.fromRaw("GUARD_MODE"))
+        assertEquals(RemoteAction.NOTIF_DISMISS, RemoteAction.fromRaw("notif_dismiss"))
+        assertEquals(RemoteAction.WAKE_SCREEN, RemoteAction.fromRaw("WAKE_SCREEN"))
+        assertEquals(RemoteAction.WAKE_SCREEN, RemoteAction.fromRaw("wake_screen"))
+        val wakeSig = CryptoAuth.signCommand("A9K2M7P4R8T3", "cmd-wake-1", RemoteAction.WAKE_SCREEN.name, "", 1700000000L)
+        assertTrue(CryptoAuth.verifyCommandSignature("A9K2M7P4R8T3", "cmd-wake-1", RemoteAction.WAKE_SCREEN.name, "", 1700000000L, wakeSig))
+        assertEquals(ConnectionEventType.MOTION_DETECTED, ConnectionEventType.fromRaw("MOTION_DETECTED"))
+    }
+
+    @Test
+    fun extractOtpCode_requiresKeywordAndExtracts4To8DigitCode() {
+        assertEquals("482910", PulseTopics.extractOtpCode("Your verification code is 482910. Do not share."))
+        assertEquals("9104", PulseTopics.extractOtpCode("OTP: 9104 valid for 5 minutes"))
+        assertEquals("12345678", PulseTopics.extractOtpCode("Security token 12345678 requested"))
+        assertNull(PulseTopics.extractOtpCode("Meeting at 2026 room 1042 tomorrow"))
+        assertNull(PulseTopics.extractOtpCode("Code expires soon without digits"))
+    }
+
+    @Test
+    fun pack2And3MediaHmacBodies_verifyAndRejectWrongPins() {
+        val pin = "A9K2M7P4R8T3"
+        val ts = System.currentTimeMillis()
+        val icSig = CryptoAuth.signBody(pin, "ic_1|INTERCOM_CHUNK|$ts")
+        val notifSig = CryptoAuth.signBody(pin, "nf_1|NOTIFICATION_EVENT|$ts")
+        val motionSig = CryptoAuth.signBody(pin, "mg_1|MOTION_ALERT|$ts")
+        val guardSig = CryptoAuth.signBody(pin, "gs_1|GUARD_STATUS|$ts")
+
+        assertTrue(CryptoAuth.verifyBody(pin, "ic_1|INTERCOM_CHUNK|$ts", icSig))
+        assertTrue(CryptoAuth.verifyBody(pin, "nf_1|NOTIFICATION_EVENT|$ts", notifSig))
+        assertTrue(CryptoAuth.verifyBody(pin, "mg_1|MOTION_ALERT|$ts", motionSig))
+        assertTrue(CryptoAuth.verifyBody(pin, "gs_1|GUARD_STATUS|$ts", guardSig))
+
+        assertFalse(CryptoAuth.verifyBody("WRONGPIN1234", "ic_1|INTERCOM_CHUNK|$ts", icSig))
+        assertFalse(CryptoAuth.verifyBody(pin, "mg_1|MOTION_ALERT|${ts + 1}", motionSig))
+    }
+
+    @Test
+    fun signedPresence_verifiesHmacAndEnforcesLiveFreshness() {
+        val deviceId = "PL-PRES123"
+        val pin = "A9K2M7P4R8T3"
+        val now = 1_700_000_000_000L
+        val onlineSig = CryptoAuth.signBody(pin, "$deviceId|ONLINE|TARGET|$now")
+        assertTrue(
+            PulseTopics.verifyPresenceFields(
+                secretPin = pin,
+                expectedDeviceId = deviceId,
+                deviceId = deviceId,
+                status = "ONLINE",
+                source = "TARGET",
+                ts = now,
+                sig = onlineSig,
+                nowMs = now
+            )
+        )
+        assertFalse(
+            PulseTopics.verifyPresenceFields(
+                secretPin = "WRONGPIN1234",
+                expectedDeviceId = deviceId,
+                deviceId = deviceId,
+                status = "ONLINE",
+                source = "TARGET",
+                ts = now,
+                sig = onlineSig,
+                nowMs = now
+            )
+        )
+        assertFalse(
+            PulseTopics.verifyPresenceFields(
+                secretPin = pin,
+                expectedDeviceId = "PL-OTHER",
+                deviceId = deviceId,
+                status = "ONLINE",
+                source = "TARGET",
+                ts = now,
+                sig = onlineSig,
+                nowMs = now
+            )
+        )
+        assertFalse(
+            PulseTopics.verifyPresenceFields(
+                secretPin = pin,
+                expectedDeviceId = deviceId,
+                deviceId = deviceId,
+                status = "ONLINE",
+                source = "TARGET",
+                ts = now,
+                sig = onlineSig,
+                nowMs = now + 400_000L
+            )
+        )
+
+        val lwtTs = now - 3_600_000L
+        val lwtSig = CryptoAuth.signBody(pin, "$deviceId|OFFLINE|LWT|$lwtTs")
+        assertTrue(
+            PulseTopics.verifyPresenceFields(
+                secretPin = pin,
+                expectedDeviceId = deviceId,
+                deviceId = deviceId,
+                status = "OFFLINE",
+                source = "LWT",
+                ts = lwtTs,
+                sig = lwtSig,
+                nowMs = now
+            )
+        )
+        assertFalse(
+            PulseTopics.verifyPresenceFields(
+                secretPin = pin,
+                expectedDeviceId = deviceId,
+                deviceId = deviceId,
+                status = "ONLINE",
+                source = "LWT",
+                ts = lwtTs,
+                sig = lwtSig,
+                nowMs = now
+            )
+        )
+    }
+
+    @Test
+    fun customWssBrokerValidator_blocksCleartextAndInvalidUris() {
+        assertEquals(
+            "wss://mqtt.example.com:8884/ws",
+            PairingStore.normalizeWssBrokerUrl("  wss://mqtt.example.com:8884/ws ")
+        )
+        assertEquals(
+            "wss://broker.example.org/mqtt",
+            PairingStore.normalizeWssBrokerUrl("wss://broker.example.org")
+        )
+        assertNull(PairingStore.normalizeWssBrokerUrl("ws://broker.example.org:8083/mqtt"))
+        assertNull(PairingStore.normalizeWssBrokerUrl("https://broker.example.org/mqtt"))
+        assertNull(PairingStore.normalizeWssBrokerUrl("wss://user:pass@broker.example.org/mqtt"))
+        assertNull(PairingStore.normalizeWssBrokerUrl("wss://bad host.org/mqtt"))
+        assertNull(PairingStore.normalizeWssBrokerUrl(""))
+    }
+
+    @Test
+    fun proGuardAndZoomActions_parseAndSignCleanly() {
+        assertEquals(RemoteAction.STREAM_ZOOM, RemoteAction.fromRaw("STREAM_ZOOM"))
+        assertEquals(RemoteAction.STREAM_ZOOM, RemoteAction.fromRaw("stream_zoom"))
+        assertEquals(GuardSensitivity.HIGH, GuardSensitivity.fromRaw("high"))
+        assertEquals(GuardSensitivity.LOW, GuardSensitivity.fromRaw("LOW"))
+        assertEquals(GuardSensitivity.MEDIUM, GuardSensitivity.fromRaw("unknown"))
+        assertTrue(GuardSensitivity.HIGH.pixelDeltaThreshold < GuardSensitivity.MEDIUM.pixelDeltaThreshold)
+        assertTrue(GuardSensitivity.MEDIUM.pixelDeltaThreshold < GuardSensitivity.LOW.pixelDeltaThreshold)
+
+        val pin = "A9K2M7P4R8T3"
+        val ts = 1_700_000_000_000L
+        val zoomPayload = "{\"zoom\":2.0}"
+        val zoomSig = CryptoAuth.signCommand(pin, "cmd-z-1", RemoteAction.STREAM_ZOOM.name, zoomPayload, ts)
+        assertTrue(CryptoAuth.verifyCommandSignature(pin, "cmd-z-1", RemoteAction.STREAM_ZOOM.name, zoomPayload, ts, zoomSig))
+
+        val guardPayload = "{\"enabled\":true,\"lens\":\"BACK\",\"sensitivity\":\"HIGH\",\"siren\":true}"
+        val guardSig = CryptoAuth.signCommand(pin, "cmd-g-1", RemoteAction.GUARD_MODE.name, guardPayload, ts)
+        assertTrue(CryptoAuth.verifyCommandSignature(pin, "cmd-g-1", RemoteAction.GUARD_MODE.name, guardPayload, ts, guardSig))
     }
 }

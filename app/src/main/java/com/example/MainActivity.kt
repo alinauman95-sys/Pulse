@@ -275,13 +275,26 @@ fun PulseLinkApp() {
                                         liveState = controllerLive,
                                         localNetwork = localNetwork,
                                         commands = controllerCommands,
+                                        customMacros = snapshot.customMacros,
                                         onSendCommand = viewModel::sendRemoteCommand,
                                         onStartLiveStream = viewModel::startLiveStream,
                                         onStopLiveStream = viewModel::stopLiveStream,
                                         onToggleStreamLens = viewModel::toggleStreamLens,
                                         onToggleStreamMute = viewModel::toggleStreamMute,
                                         onToggleStreamQuality = viewModel::toggleStreamQuality,
+                                        onToggleIntercom = viewModel::toggleIntercom,
+                                        onCycleAutoStop = viewModel::cycleAutoStopOption,
+                                        onCycleStreamZoom = viewModel::cycleStreamZoom,
+                                        onToggleGuard = viewModel::toggleGuardMode,
+                                        onSelectGuardLens = viewModel::selectGuardLens,
+                                        onSelectGuardSensitivity = viewModel::selectGuardSensitivity,
+                                        onToggleGuardSiren = viewModel::toggleGuardSiren,
+                                        onDismissNotification = viewModel::dismissMirroredNotification,
+                                        onClearNotifications = viewModel::clearMirroredNotifications,
                                         onRunMacro = viewModel::runMacro,
+                                        onSaveCustomMacro = viewModel::saveCustomMacro,
+                                        onDeleteCustomMacro = viewModel::deleteCustomMacro,
+                                        onRunCustomMacro = viewModel::runCustomMacro,
                                         onForceReconnect = viewModel::forceReconnect
                                     )
                                 } else {
@@ -291,6 +304,7 @@ fun PulseLinkApp() {
                                         onForceReconnect = viewModel::forceReconnect,
                                         onUpdateTargetIdentity = viewModel::updateTargetIdentity,
                                         onRegenerateIdentity = viewModel::regenerateTargetIdentity,
+                                        onToggleNotifOtpOnly = viewModel::setTargetNotifOtpOnly,
                                         onOpenTermuxGuide = { showTermuxDialog = true }
                                     )
                                 }
@@ -302,6 +316,7 @@ fun PulseLinkApp() {
                                     events = activeEvents,
                                     onToggleAutoReconnect = viewModel::setAutoReconnect,
                                     onForceReconnect = viewModel::forceReconnect,
+                                    onUpdateCustomBrokerUrl = viewModel::updateCustomBrokerUrl,
                                     onOpenTermuxGuide = { showTermuxDialog = true },
                                     onResetOrUnpair = viewModel::resetAllPairings
                                 )
@@ -332,6 +347,7 @@ fun PulseLinkApp() {
             deviceId = snapshot.targetIdentity.deviceId,
             secretPin = snapshot.targetIdentity.secretPin,
             displayName = snapshot.targetIdentity.displayName,
+            brokerUrl = snapshot.effectiveBrokerUrl,
             onCopied = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
             },

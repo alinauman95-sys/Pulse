@@ -2,6 +2,8 @@
     <string name="app_name">PulseLink</string>
     <string name="accessibility_service_label">PulseLink Remote Navigation</string>
     <string name="accessibility_service_description">Allows your paired Controller device to trigger Back, Home, Recents, Notifications, and Screen Lock remotely after one-time pairing.</string>
+    <string name="notification_listener_label">PulseLink Notification Mirror</string>
+    <string name="notification_listener_description">Mirrors incoming notifications and verification codes to your paired Controller device when armed.</string>
     <string name="notification_channel_name">PulseLink Background Listener</string>
     <string name="notification_channel_description">Silent persistent connection keeping your paired Target phone reachable over MQTT across network drops and reboots.</string>
     <string name="nav_remote">Control</string>

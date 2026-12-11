@@ -7,8 +7,11 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.example.model.CustomMacro
+import com.example.model.CustomMacroStep
 import com.example.model.DeviceRole
 import com.example.model.PersistentStoreSnapshot
+import com.example.model.RemoteAction
 import com.example.model.SavedTargetDevice
 import com.example.model.TargetLocalIdentity
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -223,16 +226,76 @@ class PairingStore(context: Context) {
         _snapshot.value = readSnapshotLocked()
     }
 
+    fun setTargetNotifOtpOnly(enabled: Boolean): PersistentStoreSnapshot = synchronized(this) {
+        prefs.edit().putBoolean(KEY_TARGET_NOTIF_OTP_ONLY, enabled).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun setCustomBrokerUrl(rawUrl: String): Result<String> = synchronized(this) {
+        val trimmed = rawUrl.trim()
+        val normalized = if (trimmed.isEmpty()) {
+            ""
+        } else {
+            normalizeWssBrokerUrl(trimmed)
+                ?: return Result.failure(IllegalArgumentException("Broker URL must be a valid wss://host[:port][/path] endpoint."))
+        }
+        prefs.edit().putString(KEY_CUSTOM_BROKER_URL, normalized).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        Result.success(snap.effectiveBrokerUrl)
+    }
+
+    fun saveCustomMacro(name: String, steps: List<CustomMacroStep>): Result<CustomMacro> = synchronized(this) {
+        val cleanName = name.trim().take(32)
+        if (cleanName.length < 2) {
+            return Result.failure(IllegalArgumentException("Macro name must be at least 2 characters."))
+        }
+        val cleanSteps = steps.take(6).map {
+            CustomMacroStep(action = it.action, payload = it.payload.trim().take(240))
+        }
+        if (cleanSteps.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Add at least 1 action step."))
+        }
+        val macro = CustomMacro(
+            id = "macro_${UUID.randomUUID().toString().replace("-", "").take(10)}",
+            name = cleanName,
+            steps = cleanSteps
+        )
+        val updated = (listOf(macro) + readCustomMacrosLocked()).take(20)
+        prefs.edit()
+            .putString(KEY_CUSTOM_MACROS_JSON, encryptValue(encodeCustomMacros(updated)))
+            .commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        Result.success(macro)
+    }
+
+    fun deleteCustomMacro(macroId: String): PersistentStoreSnapshot = synchronized(this) {
+        val updated = readCustomMacrosLocked().filterNot { it.id == macroId }
+        prefs.edit()
+            .putString(KEY_CUSTOM_MACROS_JSON, encryptValue(encodeCustomMacros(updated)))
+            .commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
     private fun readSnapshotLocked(): PersistentStoreSnapshot {
         val savedTargets = readSavedTargetsLocked()
+        val customMacros = readCustomMacrosLocked()
         val role = DeviceRole.fromRaw(prefs.getString(KEY_ROLE, DeviceRole.UNSET.name))
         val activeTargetId = prefs.getString(KEY_ACTIVE_TARGET_ID, "").orEmpty()
         val targetIdentity = TargetLocalIdentity(
             deviceId = prefs.getString(KEY_TARGET_DEVICE_ID, "").orEmpty(),
             secretPin = decryptValue(prefs.getString(KEY_TARGET_SECRET_PIN, "").orEmpty()),
             displayName = prefs.getString(KEY_TARGET_DISPLAY_NAME, defaultDeviceName()).orEmpty(),
-            armed = prefs.getBoolean(KEY_TARGET_ARMED, false)
+            armed = prefs.getBoolean(KEY_TARGET_ARMED, false),
+            notifOtpOnly = prefs.getBoolean(KEY_TARGET_NOTIF_OTP_ONLY, false)
         )
+        val rawBroker = prefs.getString(KEY_CUSTOM_BROKER_URL, "").orEmpty()
+        val safeBroker = normalizeWssBrokerUrl(rawBroker).orEmpty()
         return PersistentStoreSnapshot(
             role = role,
             activeTargetId = activeTargetId,
@@ -240,7 +303,9 @@ class PairingStore(context: Context) {
             savedTargets = savedTargets,
             targetIdentity = targetIdentity,
             autoReconnectEnabled = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
-            bootRecoveryPending = prefs.getBoolean(KEY_BOOT_RECOVERY_PENDING, false)
+            bootRecoveryPending = prefs.getBoolean(KEY_BOOT_RECOVERY_PENDING, false),
+            customMacros = customMacros,
+            customBrokerUrl = safeBroker
         )
     }
 
@@ -279,6 +344,57 @@ class PairingStore(context: Context) {
                     put("secretPin", item.secretPin)
                     put("displayName", item.displayName)
                     put("addedAtMs", item.addedAtMs)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun readCustomMacrosLocked(): List<CustomMacro> {
+        val rawStored = prefs.getString(KEY_CUSTOM_MACROS_JSON, null).orEmpty()
+        val raw = decryptValue(rawStored)
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").trim()
+                    val name = obj.optString("name").trim().take(32)
+                    val stepsArr = obj.optJSONArray("steps") ?: continue
+                    val steps = buildList {
+                        for (j in 0 until minOf(stepsArr.length(), 6)) {
+                            val stepObj = stepsArr.optJSONObject(j) ?: continue
+                            val actionRaw = stepObj.optString("action").trim()
+                            val action = RemoteAction.entries.firstOrNull { it.name == actionRaw } ?: continue
+                            add(CustomMacroStep(action = action, payload = stepObj.optString("payload", "").take(240)))
+                        }
+                    }
+                    if (id.isNotBlank() && name.isNotBlank() && steps.isNotEmpty()) {
+                        add(CustomMacro(id = id, name = name, steps = steps))
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeCustomMacros(list: List<CustomMacro>): String {
+        val arr = JSONArray()
+        list.take(20).forEach { macro ->
+            val stepsArr = JSONArray()
+            macro.steps.take(6).forEach { step ->
+                stepsArr.put(
+                    JSONObject().apply {
+                        put("action", step.action.name)
+                        put("payload", step.payload)
+                    }
+                )
+            }
+            arr.put(
+                JSONObject().apply {
+                    put("id", macro.id)
+                    put("name", macro.name)
+                    put("steps", stepsArr)
                 }
             )
         }
@@ -363,11 +479,27 @@ class PairingStore(context: Context) {
         private const val KEY_TARGET_ARMED = "target_armed"
         private const val KEY_AUTO_RECONNECT = "auto_reconnect_enabled"
         private const val KEY_BOOT_RECOVERY_PENDING = "boot_recovery_pending"
+        private const val KEY_CUSTOM_MACROS_JSON = "custom_macros_json"
+        private const val KEY_TARGET_NOTIF_OTP_ONLY = "target_notif_otp_only"
+        private const val KEY_CUSTOM_BROKER_URL = "custom_broker_url"
 
         fun sanitizeDeviceId(raw: String): String {
             return raw.trim()
                 .replace(Regex("[^A-Za-z0-9_\\-]"), "")
                 .take(48)
+        }
+
+        fun normalizeWssBrokerUrl(raw: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.length > 256) return null
+            if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+            val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
+            if (!uri.scheme.equals("wss", ignoreCase = true)) return null
+            val host = uri.host?.trim().orEmpty()
+            if (host.isEmpty() || !uri.userInfo.isNullOrEmpty()) return null
+            val portPart = if (uri.port > 0) ":${uri.port}" else ""
+            val pathPart = uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/mqtt"
+            return "wss://$host$portPart$pathPart"
         }
 
         fun generateDeviceId(): String {

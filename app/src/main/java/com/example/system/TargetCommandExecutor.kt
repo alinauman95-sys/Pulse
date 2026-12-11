@@ -2,6 +2,7 @@ package com.example.system
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -30,6 +31,7 @@ import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.PowerManager
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -39,6 +41,7 @@ import android.util.Base64
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.example.model.CameraLensOption
+import com.example.model.GuardSensitivity
 import com.example.model.RemoteAction
 import com.example.model.RemoteLocationFix
 import com.example.model.RemoteStreamStatus
@@ -60,9 +63,25 @@ interface LiveStreamController {
     fun startStream(
         lens: CameraLensOption,
         quality: StreamQuality,
-        includeAudio: Boolean
+        includeAudio: Boolean,
+        autoStopMin: Int = 5,
+        initialTorch: Boolean = false,
+        initialZoom: Float = 1.0f
     ): RemoteStreamStatus
     fun stopStream(reason: String): RemoteStreamStatus
+    fun setStreamTorch(enabled: Boolean): Boolean
+    fun setStreamZoom(zoomRatio: Float): Pair<Boolean, String>
+}
+
+interface MotionGuardController {
+    fun isArmed(): Boolean
+    fun startGuard(
+        lens: CameraLensOption,
+        sensitivity: GuardSensitivity = GuardSensitivity.MEDIUM,
+        sirenEnabled: Boolean = false
+    ): Pair<Boolean, String>
+    fun stopGuard(reason: String): Pair<Boolean, String>
+    fun setGuardTorch(enabled: Boolean): Boolean
 }
 
 data class CommandExecutionResult(
@@ -81,7 +100,8 @@ data class CommandExecutionResult(
 class TargetCommandExecutor(
     private val context: Context,
     private val inspector: TargetDeviceInspector,
-    private val liveStreamController: LiveStreamController? = null
+    private val liveStreamController: LiveStreamController? = null,
+    private val motionGuardController: MotionGuardController? = null
 ) {
     @Volatile
     var torchOn: Boolean = false
@@ -118,6 +138,10 @@ class TargetCommandExecutor(
             RemoteAction.CAMERA_SNAP -> {
                 if (liveStreamController?.isStreaming() == true) {
                     liveStreamController.stopStream("Live stream stopped for snapshot")
+                    torchOn = false
+                    delay(180L)
+                } else if (motionGuardController?.isArmed() == true) {
+                    motionGuardController.stopGuard("Motion Guard paused for snapshot")
                     delay(180L)
                 }
                 val lens = if (payload?.trim().equals("FRONT", ignoreCase = true)) "FRONT" else "BACK"
@@ -133,6 +157,10 @@ class TargetCommandExecutor(
                 if (controller == null) {
                     false to "Live streaming controller unavailable"
                 } else {
+                    if (motionGuardController?.isArmed() == true) {
+                        motionGuardController.stopGuard("Motion Guard stopped for live stream")
+                        delay(180L)
+                    }
                     val raw = payload?.trim().orEmpty()
                     val obj = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
                     val lens = if (obj != null) {
@@ -146,13 +174,73 @@ class TargetCommandExecutor(
                         StreamQuality.LOW
                     }
                     val includeAudio = obj?.optBoolean("audio", true) ?: true
-                    val status = controller.startStream(lens, quality, includeAudio)
+                    val autoStopMin = obj?.optInt("autoStopMin", 5)?.coerceIn(0, 60) ?: 5
+                    val initialZoom = obj?.optDouble("zoom", 1.0)?.toFloat()?.coerceIn(1.0f, 3.0f) ?: 1.0f
+                    val status = controller.startStream(
+                        lens = lens,
+                        quality = quality,
+                        includeAudio = includeAudio,
+                        autoStopMin = autoStopMin,
+                        initialTorch = torchOn && lens == CameraLensOption.BACK,
+                        initialZoom = initialZoom
+                    )
+                    if (status.videoState == StreamVideoState.ERROR) {
+                        torchOn = false
+                    }
                     (status.videoState != StreamVideoState.ERROR) to status.message
                 }
             }
             RemoteAction.STREAM_STOP -> {
                 val status = liveStreamController?.stopStream("Live stream stopped by controller")
+                torchOn = false
                 true to (status?.message ?: "Live stream stopped")
+            }
+            RemoteAction.STREAM_ZOOM -> {
+                val controller = liveStreamController
+                if (controller == null || !controller.isStreaming()) {
+                    false to "Start live stream before adjusting zoom"
+                } else {
+                    val raw = payload?.trim().orEmpty()
+                    val obj = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
+                    val zoom = (obj?.optDouble("zoom", 1.0)?.toFloat() ?: raw.toFloatOrNull() ?: 1.0f)
+                        .coerceIn(1.0f, 3.0f)
+                    controller.setStreamZoom(zoom)
+                }
+            }
+            RemoteAction.GUARD_MODE -> {
+                val guard = motionGuardController
+                if (guard == null) {
+                    false to "Motion Guard unavailable"
+                } else {
+                    val raw = payload?.trim().orEmpty()
+                    val obj = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
+                    val enabled = obj?.optBoolean("enabled", !guard.isArmed())
+                        ?: when {
+                            raw.equals("ON", ignoreCase = true) || raw.equals("TRUE", ignoreCase = true) -> true
+                            raw.equals("OFF", ignoreCase = true) || raw.equals("FALSE", ignoreCase = true) -> false
+                            else -> !guard.isArmed()
+                        }
+                    val lens = if (obj != null) {
+                        CameraLensOption.fromRaw(obj.optString("lens", "BACK"))
+                    } else {
+                        CameraLensOption.BACK
+                    }
+                    val sensitivity = GuardSensitivity.fromRaw(obj?.optString("sensitivity"))
+                    val siren = obj?.optBoolean("siren", false) ?: false
+                    if (enabled) {
+                        if (liveStreamController?.isStreaming() == true) {
+                            liveStreamController.stopStream("Live stream stopped for Motion Guard")
+                            torchOn = false
+                            delay(180L)
+                        }
+                        guard.startGuard(lens, sensitivity, siren)
+                    } else {
+                        guard.stopGuard("Motion Guard disarmed by controller")
+                    }
+                }
+            }
+            RemoteAction.NOTIF_DISMISS -> {
+                PulseNotificationListenerService.dismissByKey(payload.orEmpty())
             }
             RemoteAction.SHELL_EXEC -> {
                 val (ok, summary, fullOut) = executeSafeDiagnostic(payload)
@@ -194,10 +282,14 @@ class TargetCommandExecutor(
                     RemoteAction.NAV_RECENTS,
                     RemoteAction.NAV_NOTIFICATIONS,
                     RemoteAction.NAV_LOCK -> executeAccessibilityNav(action)
+                    RemoteAction.WAKE_SCREEN -> wakeScreenAndTryUnlock()
                     RemoteAction.PING -> true to "Pong • ${inspector.readNetworkTransport().name} link active"
                     RemoteAction.CAMERA_SNAP,
                     RemoteAction.STREAM_START,
                     RemoteAction.STREAM_STOP,
+                    RemoteAction.STREAM_ZOOM,
+                    RemoteAction.GUARD_MODE,
+                    RemoteAction.NOTIF_DISMISS,
                     RemoteAction.SHELL_EXEC,
                     RemoteAction.LOCATE_PING -> false to "Handled out-of-band"
                 }
@@ -221,6 +313,8 @@ class TargetCommandExecutor(
     fun release() {
         runCatching {
             liveStreamController?.stopStream("Target service released")
+            motionGuardController?.stopGuard("Target service released")
+            torchOn = false
             activeRingtone?.stop()
             activeRingtone = null
             ringing = false
@@ -328,6 +422,24 @@ class TargetCommandExecutor(
     }
 
     private fun setTorch(enable: Boolean): Pair<Boolean, String> {
+        if (liveStreamController?.isStreaming() == true) {
+            val updated = liveStreamController.setStreamTorch(enable)
+            return if (updated) {
+                torchOn = enable
+                true to if (enable) "Live stream flashlight turned ON" else "Live stream flashlight turned OFF"
+            } else {
+                false to "Unable to toggle flashlight during active live stream"
+            }
+        }
+        if (motionGuardController?.isArmed() == true) {
+            val updated = motionGuardController.setGuardTorch(enable)
+            return if (updated) {
+                torchOn = enable
+                true to if (enable) "Motion Guard flashlight turned ON" else "Motion Guard flashlight turned OFF"
+            } else {
+                false to "Unable to toggle flashlight while Motion Guard is armed"
+            }
+        }
         return try {
             val camManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
                 ?: return false to "CameraManager unavailable"
@@ -494,6 +606,57 @@ class TargetCommandExecutor(
         val ok = service.executeNavigationAction(action)
         return if (ok) true to "Executed ${action.title}"
         else false to "Action ${action.title} unsupported on this Android version"
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun wakeScreenAndTryUnlock(): Pair<Boolean, String> {
+        val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            ?: return false to "PowerManager unavailable"
+        val woken = runCatching {
+            @Suppress("DEPRECATION")
+            val flags = PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                PowerManager.ON_AFTER_RELEASE
+            val wl = powerManager.newWakeLock(flags, "PulseLink:WakeScreen")
+            wl.acquire(4_000L)
+            true
+        }.getOrDefault(false)
+
+        if (!woken) {
+            return false to "Unable to acquire wake lock"
+        }
+
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            ?: return true to "Screen woken"
+        if (!km.isKeyguardLocked) {
+            return true to "Screen woken (already unlocked)"
+        }
+        if (km.isKeyguardSecure) {
+            return true to "Screen woken • Device PIN/biometric lock requires manual unlock"
+        }
+
+        val unlockIntent = Intent(context, WakeUnlockActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+            )
+        }
+        val launched = runCatching {
+            val accService = PulseAccessibilityService.instance
+            if (accService != null) {
+                accService.startActivity(unlockIntent)
+            } else {
+                context.startActivity(unlockIntent)
+            }
+            true
+        }.getOrDefault(false)
+
+        return if (launched) {
+            true to "Screen woken & swipe lock dismiss triggered"
+        } else {
+            true to "Screen woken (enable Accessibility to dismiss swipe lock from background)"
+        }
     }
 
     @SuppressLint("MissingPermission")

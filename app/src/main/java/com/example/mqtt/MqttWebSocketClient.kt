@@ -55,8 +55,11 @@ data class MqttIncomingMessage(
  * auto-reconnection starting at 3 seconds.
  */
 class MqttWebSocketClient(
-    private val brokerUrl: String = DEFAULT_BROKER_URL
+    initialBrokerUrl: String = DEFAULT_BROKER_URL
 ) {
+    @Volatile
+    private var currentBrokerUrl: String = initialBrokerUrl.ifBlank { DEFAULT_BROKER_URL }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -103,6 +106,16 @@ class MqttWebSocketClient(
     private val readBuffer = ByteArrayOutputStream()
     private val pendingOutboundQueue = ArrayDeque<QueuedPublish>()
     private val outboundLock = Any()
+
+    fun setBrokerUrl(url: String) {
+        val next = url.trim().ifBlank { DEFAULT_BROKER_URL }
+        if (next != currentBrokerUrl) {
+            currentBrokerUrl = next
+            if (running.get()) {
+                triggerImmediateReconnect()
+            }
+        }
+    }
 
     private data class QueuedPublish(
         val topic: String,
@@ -206,6 +219,7 @@ class MqttWebSocketClient(
 
             while (isActive && running.get()) {
                 attempt += 1
+                val hostLabel = currentBrokerUrl.removePrefix("wss://").substringBefore("/")
                 _linkStatus.value = _linkStatus.value.copy(
                     phase = if (attempt == 1 && !hasConnectedOnce) {
                         MqttConnectionPhase.CONNECTING
@@ -213,7 +227,7 @@ class MqttWebSocketClient(
                         MqttConnectionPhase.RECONNECTING
                     },
                     reconnectAttempt = attempt,
-                    statusDetail = "Connecting to broker.hivemq.com:8884..."
+                    statusDetail = "Connecting to $hostLabel..."
                 )
 
                 val connectedCleanly = openSocketAndWaitUntilClosed(
@@ -232,7 +246,7 @@ class MqttWebSocketClient(
                             statusDetail = if (sessionPresent) {
                                 "Connected (Persistent Session Resumed)"
                             } else {
-                                "Connected to HiveMQ WSS"
+                                "Connected to $hostLabel"
                             }
                         )
                     }
@@ -268,7 +282,7 @@ class MqttWebSocketClient(
         awaitingPingResp = false
 
         val request = Request.Builder()
-            .url(brokerUrl)
+            .url(currentBrokerUrl)
             .header("Sec-WebSocket-Protocol", "mqtt")
             .build()
 

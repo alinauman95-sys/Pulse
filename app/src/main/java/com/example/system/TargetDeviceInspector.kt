@@ -1,5 +1,6 @@
 package com.example.system
 
+import android.app.ActivityManager
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -8,6 +9,8 @@ import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
+import android.os.Environment
+import android.os.StatFs
 import com.example.model.NetworkTransport
 import com.example.model.RingerModeOption
 import com.example.model.TargetTelemetrySnapshot
@@ -20,12 +23,14 @@ class TargetDeviceInspector(private val context: Context) {
         ringing: Boolean,
         includeClipboard: Boolean = false
     ): TargetTelemetrySnapshot {
-        val (batteryPct, charging) = readBattery()
+        val (batteryPct, charging, tempTenthsC) = readBattery()
         val transport = readNetworkTransport()
         val volumePct = readMediaVolumePct()
         val ringerMode = readRingerMode()
         val accessibilityEnabled = PulseAccessibilityService.isServiceEnabled(context)
         val clip = if (includeClipboard) readClipboardText() else ""
+        val storageFreeMb = readStorageFreeMb()
+        val ramFreePct = readRamFreePct()
 
         return TargetTelemetrySnapshot(
             batteryPct = batteryPct,
@@ -36,7 +41,10 @@ class TargetDeviceInspector(private val context: Context) {
             ringing = ringing,
             accessibilityEnabled = accessibilityEnabled,
             ringerMode = ringerMode,
-            clipboardText = clip
+            clipboardText = clip,
+            storageFreeMb = storageFreeMb,
+            ramFreePct = ramFreePct,
+            batteryTempTenthsC = tempTenthsC
         )
     }
 
@@ -81,15 +89,33 @@ class TargetDeviceInspector(private val context: Context) {
         }.getOrDefault("")
     }
 
-    private fun readBattery(): Pair<Int, Boolean> {
+    private fun readStorageFreeMb(): Int {
+        return runCatching {
+            val stat = StatFs(Environment.getDataDirectory().path)
+            (stat.availableBytes / (1024L * 1024L)).toInt().coerceAtLeast(0)
+        }.getOrDefault(0)
+    }
+
+    private fun readRamFreePct(): Int {
+        return runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return 0
+            val mi = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            val total = mi.totalMem.coerceAtLeast(1L)
+            ((mi.availMem.toDouble() / total.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
+        }.getOrDefault(0)
+    }
+
+    private fun readBattery(): Triple<Int, Boolean, Int> {
         val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        if (intent == null) return 100 to false
+            ?: return Triple(100, false, 0)
         val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, 100)
         val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
         val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val temp = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0).coerceIn(0, 1200)
         val pct = ((level.toFloat() / scale.toFloat()) * 100f).roundToInt().coerceIn(0, 100)
         val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL
-        return pct to isCharging
+        return Triple(pct, isCharging, temp)
     }
 }
