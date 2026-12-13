@@ -1,0 +1,186 @@
+package com.example.system
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.widget.RemoteViews
+import com.example.MainActivity
+import com.example.R
+import com.example.data.PairingStore
+import com.example.model.RemoteAction
+import com.example.mqtt.MqttWebSocketClient
+import com.example.mqtt.PulseTopics
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
+
+class PulseControlWidgetProvider : AppWidgetProvider() {
+
+    override fun onUpdate(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetIds: IntArray
+    ) {
+        for (appWidgetId in appWidgetIds) {
+            updateWidgetView(context, appWidgetManager, appWidgetId, statusOverride = null)
+        }
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        val actionName = intent.action ?: return
+        val remoteAction = when (actionName) {
+            ACTION_WIDGET_RING -> RemoteAction.FIND_RING_START
+            ACTION_WIDGET_TORCH -> {
+                val prefs = context.applicationContext.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
+                val nextOn = !prefs.getBoolean(KEY_TORCH_ON, false)
+                prefs.edit().putBoolean(KEY_TORCH_ON, nextOn).apply()
+                if (nextOn) RemoteAction.TORCH_ON else RemoteAction.TORCH_OFF
+            }
+            ACTION_WIDGET_LOCATE -> RemoteAction.LOCATE_PING
+            ACTION_WIDGET_LOCK -> RemoteAction.NAV_LOCK
+            else -> null
+        } ?: return
+
+        val appContext = context.applicationContext
+        val store = PairingStore(appContext)
+        val snap = store.currentSnapshot()
+        val target = snap.activeTarget
+        if (target == null) {
+            refreshAllWidgets(appContext, statusOverride = "Pair Target first")
+            return
+        }
+
+        refreshAllWidgets(appContext, statusOverride = "Sending ${remoteAction.title}...")
+        val pending = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            val client = MqttWebSocketClient(snap.effectiveBrokerUrl)
+            try {
+                val connected = CompletableDeferred<Boolean>()
+                client.startPersistentSession(
+                    clientId = "${snap.controllerClientId}_w${UUID.randomUUID().toString().take(4)}",
+                    subscriptions = emptyList(),
+                    will = null,
+                    onConnected = {
+                        val cmdId = "wid-${UUID.randomUUID().toString().take(8)}"
+                        val signedJson = PulseTopics.buildSignedCommandJson(
+                            commandId = cmdId,
+                            action = remoteAction,
+                            payload = null,
+                            secretPin = target.secretPin
+                        )
+                        val published = client.publish(
+                            topic = PulseTopics.command(target.deviceId),
+                            payload = signedJson,
+                            qos = 1,
+                            retain = false
+                        )
+                        connected.complete(published)
+                    }
+                )
+                val ok = withTimeoutOrNull(6500L) { connected.await() } == true
+                if (ok) {
+                    delay(450L)
+                    refreshAllWidgets(appContext, statusOverride = "Sent ${remoteAction.title}")
+                } else {
+                    refreshAllWidgets(appContext, statusOverride = "Offline / Timeout")
+                }
+            } catch (_: Throwable) {
+                refreshAllWidgets(appContext, statusOverride = "Send Failed")
+            } finally {
+                runCatching { client.shutdown() }
+                runCatching { pending.finish() }
+            }
+        }
+    }
+
+    companion object {
+        const val ACTION_WIDGET_RING = "com.example.action.WIDGET_RING"
+        const val ACTION_WIDGET_TORCH = "com.example.action.WIDGET_TORCH"
+        const val ACTION_WIDGET_LOCATE = "com.example.action.WIDGET_LOCATE"
+        const val ACTION_WIDGET_LOCK = "com.example.action.WIDGET_LOCK"
+        private const val WIDGET_PREFS = "pulselink_widget_prefs"
+        private const val KEY_TORCH_ON = "torch_on"
+
+        fun refreshAllWidgets(context: Context, statusOverride: String? = null) {
+            val appContext = context.applicationContext
+            val manager = AppWidgetManager.getInstance(appContext)
+            val ids = manager.getAppWidgetIds(
+                ComponentName(appContext, PulseControlWidgetProvider::class.java)
+            )
+            for (id in ids) {
+                updateWidgetView(appContext, manager, id, statusOverride)
+            }
+        }
+
+        private fun updateWidgetView(
+            context: Context,
+            manager: AppWidgetManager,
+            appWidgetId: Int,
+            statusOverride: String?
+        ) {
+            val snap = PairingStore(context.applicationContext).currentSnapshot()
+            val target = snap.activeTarget
+            val views = RemoteViews(context.packageName, R.layout.widget_pulse_control)
+            views.setTextViewText(
+                R.id.widget_target_name,
+                target?.displayName ?: "PulseLink"
+            )
+            views.setTextViewText(
+                R.id.widget_sub_label,
+                if (target != null) "Target ID: ${target.deviceId}" else "Open app to pair a Target"
+            )
+            views.setTextViewText(
+                R.id.widget_status_text,
+                statusOverride ?: if (target != null) "Ready" else "Unpaired"
+            )
+
+            views.setOnClickPendingIntent(
+                R.id.widget_btn_ring,
+                buildActionIntent(context, ACTION_WIDGET_RING, 101)
+            )
+            views.setOnClickPendingIntent(
+                R.id.widget_btn_torch,
+                buildActionIntent(context, ACTION_WIDGET_TORCH, 102)
+            )
+            views.setOnClickPendingIntent(
+                R.id.widget_btn_locate,
+                buildActionIntent(context, ACTION_WIDGET_LOCATE, 103)
+            )
+            views.setOnClickPendingIntent(
+                R.id.widget_btn_lock,
+                buildActionIntent(context, ACTION_WIDGET_LOCK, 105)
+            )
+            val openIntent = PendingIntent.getActivity(
+                context,
+                104,
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            views.setOnClickPendingIntent(R.id.widget_btn_open, openIntent)
+            manager.updateAppWidget(appWidgetId, views)
+        }
+
+        private fun buildActionIntent(context: Context, action: String, reqCode: Int): PendingIntent {
+            val intent = Intent(context, PulseControlWidgetProvider::class.java).apply {
+                this.action = action
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                reqCode,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+        }
+    }
+}

@@ -246,6 +246,57 @@
         "detail",
         "createdAt"
       ]
+    },
+    "VaultSnapshot": {
+      "title": "VaultSnapshot",
+      "description": "Zero-knowledge AES-256-GCM encrypted backup of paired devices, custom macros, broker URL, and automation rules scoped to the authenticated user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this encrypted vault."
+        },
+        "encryptedEnvelope": {
+          "type": "string",
+          "description": "AES-256-GCM PBKDF2-SHA256 encrypted PLBACKUP1 envelope."
+        },
+        "deviceCount": {
+          "type": "integer",
+          "description": "Number of paired target devices in the encrypted bundle (0-25)."
+        },
+        "macroCount": {
+          "type": "integer",
+          "description": "Number of custom macros in the encrypted bundle (0-30)."
+        },
+        "ruleCount": {
+          "type": "integer",
+          "description": "Number of smart automation rules in the encrypted bundle (0-20)."
+        },
+        "updatedLabel": {
+          "type": "string",
+          "description": "Human-readable client summary label."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "encryptedEnvelope",
+        "deviceCount",
+        "macroCount",
+        "ruleCount",
+        "updatedLabel",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -260,6 +311,10 @@
     "/pairings/{pairingId}/events/{eventId}": {
       "schema": { "$ref": "#/entities/ConnectionEvent" },
       "description": "Persistent connection, drop, and auto-reconnection event log."
+    },
+    "/users/{userId}/vault/{vaultId}": {
+      "schema": { "$ref": "#/entities/VaultSnapshot" },
+      "description": "User-owned AES-256-GCM encrypted vault snapshots for multi-device macro & pairing sync."
     }
   }
 }

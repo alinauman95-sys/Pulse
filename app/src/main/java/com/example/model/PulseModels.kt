@@ -73,7 +73,14 @@ enum class ConnectionEventType(val label: String) {
     SERVICE_STARTED("Foreground Listener Armed"),
     COMMAND_EXECUTED("Command Executed"),
     COMMAND_FAILED("Command Failed"),
-    MOTION_DETECTED("Motion Guard Alert");
+    MOTION_DETECTED("Motion Guard Alert"),
+    LOW_BATTERY_PANIC("Low-Battery Panic Fix"),
+    GEOFENCE_ALERT("Geofence Breach Alert"),
+    INTRUDER_ALERT("Intruder / Anti-Theft Alert"),
+    PIN_ROTATED("Secret PIN Rotated"),
+    FILE_DROP("Encrypted File Drop"),
+    SCREEN_CAST("Remote Display Session"),
+    AUTOMATION_TRIGGERED("Automation Rule Fired");
 
     companion object {
         fun fromRaw(raw: String?): ConnectionEventType =
@@ -114,6 +121,18 @@ enum class RemoteAction(val title: String) {
     NAV_NOTIFICATIONS("Notifications"),
     NAV_LOCK("Lock Screen"),
     WAKE_SCREEN("Wake / Unlock"),
+    INTRUDER_WATCH("Anti-Theft Watch"),
+    APP_LIST("Fetch Installed Apps"),
+    APP_LAUNCH("Launch Remote App"),
+    FILE_DROP("Encrypted File / Note Drop"),
+    PIN_ROTATE("Rotate Secret PIN"),
+    SCREEN_START("Start Display Mirror"),
+    SCREEN_STOP("Stop Display Mirror"),
+    SCREEN_TOUCH("Remote Screen Tap"),
+    SCREEN_SWIPE("Remote Screen Swipe"),
+    SCREEN_TYPE("Type Text on Screen"),
+    SCREEN_KEY("Remote Keyboard Key"),
+    RULES_SYNC("Sync Smart Rules"),
     PING("Latency Ping");
 
     companion object {
@@ -275,6 +294,157 @@ data class TargetLocalIdentity(
     val notifOtpOnly: Boolean = false
 )
 
+data class TargetAutomationRules(
+    val lowBatteryPanicEnabled: Boolean = true,
+    val lowBatteryThresholdPct: Int = 15,
+    val nightScheduleEnabled: Boolean = false,
+    val nightStartHour: Int = 23,
+    val nightStartMinute: Int = 0,
+    val nightEndHour: Int = 7,
+    val nightEndMinute: Int = 0,
+    val nightArmGuard: Boolean = true,
+    val nightSilenceRinger: Boolean = true
+)
+
+data class GeofenceConfig(
+    val enabled: Boolean = false,
+    val centerLat: Double = 0.0,
+    val centerLon: Double = 0.0,
+    val radiusMeters: Int = 500,
+    val autoPollMinutes: Int = 0
+)
+
+data class BackupImportSummary(
+    val importedTargets: Int,
+    val importedMacros: Int,
+    val updatedBroker: Boolean,
+    val importedRules: Int = 0
+)
+
+data class IntruderWatchConfig(
+    val armed: Boolean = false,
+    val watchCharger: Boolean = true,
+    val watchPickup: Boolean = true,
+    val captureFrontSnap: Boolean = true,
+    val soundAlarm: Boolean = false
+)
+
+data class IntruderAlertEvent(
+    val id: String,
+    val reason: String,
+    val message: String,
+    val jpegBytes: ByteArray?,
+    val capturedAtMs: Long = System.currentTimeMillis()
+)
+
+data class RemoteAppInfo(
+    val label: String,
+    val packageName: String
+)
+
+data class EncryptedDropEntry(
+    val id: String,
+    val name: String,
+    val mimeType: String,
+    val isNote: Boolean,
+    val textContent: String?,
+    val sizeBytes: Int,
+    val direction: String,
+    val timestampMs: Long = System.currentTimeMillis(),
+    val savedLocalPath: String? = null
+)
+
+data class ControllerSecurityConfig(
+    val appLockEnabled: Boolean = false,
+    val confirmSensitiveCommands: Boolean = true,
+    val passcodeHash: String = "",
+    val passcodeSalt: String = ""
+) {
+    val hasCustomPasscode: Boolean
+        get() = passcodeHash.isNotBlank() && passcodeSalt.isNotBlank()
+}
+
+enum class AutomationTrigger(val label: String, val unitHint: String) {
+    BATTERY_BELOW("Battery Below", "%"),
+    CHARGER_UNPLUGGED("Charger Unplugged", ""),
+    CHARGER_PLUGGED("Charger Plugged In", ""),
+    TEMP_ABOVE("Temp Above", "°C"),
+    SCHEDULE_WINDOW("Time Window", "HH:MM-HH:MM");
+
+    companion object {
+        fun fromRaw(raw: String?): AutomationTrigger =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: BATTERY_BELOW
+    }
+}
+
+enum class AutomationThenAction(val label: String) {
+    LOCATE_PING("Locate Ping"),
+    ARM_GUARD("Arm Motion Guard"),
+    ARM_ANTI_THEFT("Arm Anti-Theft Watch"),
+    SILENCE_RINGER("Vibrate / Silence Ringer"),
+    SOUND_ALARM("Sound Alarm"),
+    STOP_ALARM("Stop Alarm");
+
+    companion object {
+        fun fromRaw(raw: String?): AutomationThenAction =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: LOCATE_PING
+    }
+}
+
+enum class RemoteKeyboardKey(val label: String, val code: String) {
+    ENTER("Enter", "ENTER"),
+    BACKSPACE("Backspace", "BACKSPACE"),
+    SELECT_ALL("Select All", "SELECT_ALL"),
+    CLEAR("Clear", "CLEAR"),
+    PASTE("Paste", "PASTE");
+
+    companion object {
+        fun fromRaw(raw: String?): RemoteKeyboardKey =
+            entries.firstOrNull {
+                it.code.equals(raw?.trim(), ignoreCase = true) || it.name.equals(raw?.trim(), ignoreCase = true)
+            } ?: ENTER
+    }
+}
+
+data class SmartAutomationRule(
+    val id: String,
+    val name: String,
+    val enabled: Boolean = true,
+    val trigger: AutomationTrigger = AutomationTrigger.BATTERY_BELOW,
+    val thresholdValue: Int = 15,
+    val scheduleWindow: String = "23:00-07:00",
+    val thenAction: AutomationThenAction = AutomationThenAction.LOCATE_PING,
+    val cooldownMinutes: Int = 5
+)
+
+data class TelemetrySample(
+    val timestampMs: Long,
+    val batteryPct: Int,
+    val tempC: Float,
+    val ramFreePct: Int
+)
+
+data class TelemetryAlertConfig(
+    val enabled: Boolean = true,
+    val thermalThresholdC: Float = 42.0f,
+    val lowBatteryThresholdPct: Int = 15
+)
+
+data class MultiTargetStatus(
+    val deviceId: String,
+    val displayName: String,
+    val online: Boolean = false,
+    val presenceSource: String = "UNKNOWN",
+    val batteryPct: Int? = null,
+    val charging: Boolean = false,
+    val tempC: Float = 0f,
+    val ramFreePct: Int = 0,
+    val networkTransport: NetworkTransport = NetworkTransport.OFFLINE,
+    val torchOn: Boolean = false,
+    val ringing: Boolean = false,
+    val lastSeenMs: Long = 0L
+)
+
 data class PersistentStoreSnapshot(
     val role: DeviceRole = DeviceRole.UNSET,
     val activeTargetId: String = "",
@@ -284,7 +454,13 @@ data class PersistentStoreSnapshot(
     val autoReconnectEnabled: Boolean = true,
     val bootRecoveryPending: Boolean = false,
     val customMacros: List<CustomMacro> = emptyList(),
-    val customBrokerUrl: String = ""
+    val customBrokerUrl: String = "",
+    val targetAutomationRules: TargetAutomationRules = TargetAutomationRules(),
+    val geofence: GeofenceConfig = GeofenceConfig(),
+    val intruderWatch: IntruderWatchConfig = IntruderWatchConfig(),
+    val controllerSecurity: ControllerSecurityConfig = ControllerSecurityConfig(),
+    val smartRules: List<SmartAutomationRule> = emptyList(),
+    val telemetryAlertConfig: TelemetryAlertConfig = TelemetryAlertConfig()
 ) {
     val activeTarget: SavedTargetDevice?
         get() = savedTargets.firstOrNull { it.deviceId == activeTargetId } ?: savedTargets.firstOrNull()
@@ -348,6 +524,23 @@ data class RemoteStreamStatus(
     val updatedAtMs: Long = System.currentTimeMillis(),
     val autoStopMin: Int = 5,
     val zoomRatio: Float = 1.0f
+)
+
+data class RemoteScreenFrame(
+    val seq: Long,
+    val quality: StreamQuality,
+    val width: Int,
+    val height: Int,
+    val jpegBytes: ByteArray,
+    val capturedAtMs: Long = System.currentTimeMillis()
+)
+
+data class RemoteScreenStatus(
+    val videoState: StreamVideoState = StreamVideoState.IDLE,
+    val quality: StreamQuality = StreamQuality.LOW,
+    val needsConsent: Boolean = false,
+    val message: String = "Display mirror idle",
+    val updatedAtMs: Long = System.currentTimeMillis()
 )
 
 data class CommandRecord(

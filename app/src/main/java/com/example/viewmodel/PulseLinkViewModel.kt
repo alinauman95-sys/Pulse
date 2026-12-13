@@ -11,7 +11,9 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -19,52 +21,82 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.MainActivity
 import com.example.R
+import com.example.data.BackupCrypto
+import com.example.data.CloudAuthManager
+import com.example.data.CloudUserProfile
+import com.example.data.CloudVaultRepository
 import com.example.data.PairingStore
+import com.example.data.VaultSnapshotDocument
+import com.example.model.AutomationThenAction
+import com.example.model.AutomationTrigger
+import com.example.model.BackupImportSummary
 import com.example.model.CameraLensOption
 import com.example.model.CommandRecord
 import com.example.model.CommandStatus
 import com.example.model.ConnectionEventRecord
 import com.example.model.ConnectionEventType
+import com.example.model.ControllerSecurityConfig
 import com.example.model.CustomMacro
 import com.example.model.CustomMacroStep
 import com.example.model.DeviceRole
+import com.example.model.EncryptedDropEntry
+import com.example.model.GeofenceConfig
 import com.example.model.GuardSensitivity
+import com.example.model.IntruderAlertEvent
+import com.example.model.IntruderWatchConfig
 import com.example.model.MirroredNotification
 import com.example.model.MotionAlertEvent
 import com.example.model.MqttConnectionPhase
 import com.example.model.MqttLinkStatus
+import com.example.model.MultiTargetStatus
 import com.example.model.NetworkTransport
 import com.example.model.PersistentStoreSnapshot
 import com.example.model.RemoteAction
+import com.example.model.RemoteAppInfo
 import com.example.model.RemoteCapturedPhoto
+import com.example.model.RemoteKeyboardKey
 import com.example.model.RemoteLocationFix
+import com.example.model.RemoteScreenFrame
+import com.example.model.RemoteScreenStatus
 import com.example.model.RemoteStreamStatus
 import com.example.model.RemoteVideoFrame
 import com.example.model.RingerModeOption
+import com.example.model.SmartAutomationRule
 import com.example.model.StreamAudioState
 import com.example.model.StreamAutoStopOption
 import com.example.model.StreamQuality
 import com.example.model.StreamVideoState
+import com.example.model.TargetAutomationRules
 import com.example.model.TargetTelemetrySnapshot
+import com.example.model.TelemetryAlertConfig
+import com.example.model.TelemetrySample
 import com.example.mqtt.CryptoAuth
 import com.example.mqtt.MqttTopicSubscription
 import com.example.mqtt.MqttWebSocketClient
 import com.example.mqtt.PulseTopics
 import com.example.system.ControllerAudioPlayer
 import com.example.system.ControllerIntercomStreamer
+import com.example.system.PulseControlWidgetProvider
 import com.example.system.RemoteTargetService
 import com.example.system.TargetDeviceInspector
 import com.example.system.TargetServiceRuntimeState
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.File
+import java.nio.charset.StandardCharsets
 import java.util.UUID
+import kotlin.math.roundToInt
 
 enum class RemoteMacro(val label: String) {
     EMERGENCY_LOCATE("Emergency Locate"),
@@ -95,9 +127,24 @@ data class ControllerLiveState(
     val guardLens: CameraLensOption = CameraLensOption.BACK,
     val guardSensitivity: GuardSensitivity = GuardSensitivity.MEDIUM,
     val guardSirenOnMotion: Boolean = false,
+    val guardNightFlash: Boolean = false,
     val guardStatusMessage: String = "Guard standby",
     val latestMotionAlert: MotionAlertEvent? = null,
-    val mirroredNotifications: List<MirroredNotification> = emptyList()
+    val mirroredNotifications: List<MirroredNotification> = emptyList(),
+    val geofenceDistanceMeters: Double? = null,
+    val geofenceAlertActive: Boolean = false,
+    val intruderWatch: IntruderWatchConfig = IntruderWatchConfig(),
+    val intruderStatusMessage: String = "Anti-Theft Watch standby",
+    val latestIntruderAlert: IntruderAlertEvent? = null,
+    val remoteApps: List<RemoteAppInfo> = emptyList(),
+    val dropEntries: List<EncryptedDropEntry> = emptyList(),
+    val screenStatus: RemoteScreenStatus = RemoteScreenStatus(),
+    val latestScreenFrame: RemoteScreenFrame? = null,
+    val screenFps: Int = 0,
+    val selectedScreenQuality: StreamQuality = StreamQuality.LOW,
+    val telemetryHistory: List<TelemetrySample> = emptyList(),
+    val activeTelemetryAlert: String? = null,
+    val multiTargetStatuses: Map<String, MultiTargetStatus> = emptyMap()
 )
 
 class PulseLinkViewModel(
@@ -144,7 +191,21 @@ class PulseLinkViewModel(
     private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 10)
     val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
 
+    private val cloudVaultRepo = CloudVaultRepository(appContext)
+    private var cloudVaultJob: Job? = null
+
+    private val _cloudUser = MutableStateFlow<CloudUserProfile?>(null)
+    val cloudUser: StateFlow<CloudUserProfile?> = _cloudUser.asStateFlow()
+
+    private val _cloudVaultMeta = MutableStateFlow<VaultSnapshotDocument?>(null)
+    val cloudVaultMeta: StateFlow<VaultSnapshotDocument?> = _cloudVaultMeta.asStateFlow()
+
+    private val _cloudBusy = MutableStateFlow(false)
+    val cloudBusy: StateFlow<Boolean> = _cloudBusy.asStateFlow()
+
     private var activeMqttSessionKey: String = ""
+    private var lastActiveTargetId: String = ""
+    private var lastActiveTelemetryAlert: String? = null
     private var hadNetworkDrop: Boolean = false
     private var lastKnownTransport: NetworkTransport = inspector.readNetworkTransport()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -152,12 +213,17 @@ class PulseLinkViewModel(
     private var wasOnlineBeforeDrop: Boolean = false
     private var fpsWindowStartMs: Long = 0L
     private var fpsFrameCounter: Int = 0
+    private var screenFpsWindowStartMs: Long = 0L
+    private var screenFpsCounter: Int = 0
     private var lastTelemetryTs: Long = 0L
     private val seenInboundIds = LinkedHashSet<String>()
     private val seenInboundOrder = ArrayDeque<String>()
     private val inboundDedupLock = Any()
     private val pendingCommandSentAtMs = LinkedHashMap<String, Long>()
+    private val pendingPinRotations = LinkedHashMap<String, Pair<String, String>>()
     private val pendingRttLock = Any()
+    private var geofencePollJob: Job? = null
+    private var geofenceBreachAlerted: Boolean = false
 
     init {
         viewModelScope.launch {
@@ -178,6 +244,26 @@ class PulseLinkViewModel(
                         ConnectionEventType.RECONNECTED,
                         "Controller auto-reconnected to $hostLabel (attempt #${status.totalReconnects})"
                     )
+                }
+            }
+        }
+        viewModelScope.launch {
+            CloudAuthManager.authStateFlow().collectLatest { user ->
+                _cloudUser.value = user
+                cloudVaultJob?.cancel()
+                cloudVaultJob = null
+                if (user == null) {
+                    _cloudVaultMeta.value = null
+                } else {
+                    cloudVaultJob = viewModelScope.launch {
+                        cloudVaultRepo.observeDefaultVault(user.uid)
+                            .catch { err ->
+                                Log.w(TAG, "Cloud Vault listener paused: ${err.message}")
+                            }
+                            .collectLatest { meta ->
+                                _cloudVaultMeta.value = meta
+                            }
+                    }
                 }
             }
         }
@@ -211,35 +297,60 @@ class PulseLinkViewModel(
                 }
                 val brokerUrl = snap.effectiveBrokerUrl
                 controllerMqtt.setBrokerUrl(brokerUrl)
-                val newKey = "${snap.controllerClientId}:${target.deviceId}:${target.secretPin}:$brokerUrl"
+                val targetCredKey = snap.savedTargets.joinToString("|") { "${it.deviceId}:${it.secretPin}" }
+                val newKey = "${snap.controllerClientId}:${target.deviceId}:${target.secretPin}:$brokerUrl|$targetCredKey"
+                val seededGrid = snap.savedTargets.associate { saved ->
+                    val existing = _controllerLive.value.multiTargetStatuses[saved.deviceId]
+                    saved.deviceId to (existing?.copy(displayName = existing.displayName.ifBlank { saved.displayName })
+                        ?: MultiTargetStatus(deviceId = saved.deviceId, displayName = saved.displayName))
+                }
                 if (activeMqttSessionKey != newKey) {
-                    intercomStreamer.stop()
-                    audioPlayer.stopPlayback()
+                    val activeChanged = lastActiveTargetId != target.deviceId
                     activeMqttSessionKey = newKey
-                    fpsWindowStartMs = 0L
-                    fpsFrameCounter = 0
-                    lastTelemetryTs = 0L
-                    synchronized(inboundDedupLock) {
-                        seenInboundIds.clear()
-                        seenInboundOrder.clear()
+                    lastActiveTargetId = target.deviceId
+                    if (activeChanged) {
+                        intercomStreamer.stop()
+                        audioPlayer.stopPlayback()
+                        fpsWindowStartMs = 0L
+                        fpsFrameCounter = 0
+                        screenFpsWindowStartMs = 0L
+                        screenFpsCounter = 0
+                        lastTelemetryTs = 0L
+                        lowBatteryAlertedForTarget = false
+                        lastActiveTelemetryAlert = null
+                        wasOnlineBeforeDrop = false
+                        synchronized(inboundDedupLock) {
+                            seenInboundIds.clear()
+                            seenInboundOrder.clear()
+                        }
+                        synchronized(pendingRttLock) {
+                            pendingCommandSentAtMs.clear()
+                        }
+                        _controllerLive.value = ControllerLiveState(multiTargetStatuses = seededGrid)
+                        _controllerCommands.value = emptyList()
+                    } else {
+                        _controllerLive.value = _controllerLive.value.copy(multiTargetStatuses = seededGrid)
                     }
-                    synchronized(pendingRttLock) {
-                        pendingCommandSentAtMs.clear()
-                    }
-                    _controllerLive.value = ControllerLiveState()
-                    _controllerCommands.value = emptyList()
                     appendControllerEvent(
                         ConnectionEventType.RECONNECTED,
-                        "Opening persistent MQTT session for ${target.displayName} (${target.deviceId})"
+                        "Opening persistent MQTT session for ${target.displayName} (+${(snap.savedTargets.size - 1).coerceAtLeast(0)} fleet)"
                     )
+                    val subs = buildList {
+                        add(MqttTopicSubscription(PulseTopics.presence(target.deviceId), qos = 1))
+                        add(MqttTopicSubscription(PulseTopics.telemetry(target.deviceId), qos = 1))
+                        add(MqttTopicSubscription(PulseTopics.ack(target.deviceId), qos = 1))
+                        add(MqttTopicSubscription(PulseTopics.media(target.deviceId), qos = 1))
+                        snap.savedTargets.forEach { other ->
+                            if (other.deviceId != target.deviceId) {
+                                add(MqttTopicSubscription(PulseTopics.presence(other.deviceId), qos = 1))
+                                add(MqttTopicSubscription(PulseTopics.telemetry(other.deviceId), qos = 1))
+                            }
+                        }
+                    }.distinctBy { it.topic }
+
                     controllerMqtt.startPersistentSession(
                         clientId = snap.controllerClientId,
-                        subscriptions = listOf(
-                            MqttTopicSubscription(PulseTopics.presence(target.deviceId), qos = 1),
-                            MqttTopicSubscription(PulseTopics.telemetry(target.deviceId), qos = 1),
-                            MqttTopicSubscription(PulseTopics.ack(target.deviceId), qos = 1),
-                            MqttTopicSubscription(PulseTopics.media(target.deviceId), qos = 1)
-                        ),
+                        subscriptions = subs,
                         will = null,
                         onConnected = { sessionPresent ->
                             if (sessionPresent) {
@@ -250,6 +361,8 @@ class PulseLinkViewModel(
                             }
                         }
                     )
+                } else if (_controllerLive.value.multiTargetStatuses.keys != seededGrid.keys) {
+                    _controllerLive.value = _controllerLive.value.copy(multiTargetStatuses = seededGrid)
                 }
             }
             DeviceRole.UNSET -> {
@@ -262,22 +375,58 @@ class PulseLinkViewModel(
                 }
             }
         }
+        syncGeofencePolling(snap)
+        PulseControlWidgetProvider.refreshAllWidgets(appContext)
+    }
+
+    private fun syncGeofencePolling(snap: PersistentStoreSnapshot) {
+        geofencePollJob?.cancel()
+        geofencePollJob = null
+        val geofence = snap.geofence
+        if (snap.role != DeviceRole.CONTROLLER ||
+            !snap.autoReconnectEnabled ||
+            snap.activeTarget == null ||
+            !geofence.enabled ||
+            geofence.autoPollMinutes <= 0
+        ) {
+            return
+        }
+        geofencePollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(geofence.autoPollMinutes.toLong() * 60_000L)
+                if (_controllerLive.value.targetOnline) {
+                    sendRemoteCommand(RemoteAction.LOCATE_PING, null)
+                }
+            }
+        }
     }
 
     private fun handleControllerIncoming(topic: String, payload: String) {
-        val target = storeSnapshot.value.activeTarget ?: return
-        when (topic) {
-            PulseTopics.presence(target.deviceId) -> {
-                val parsed = PulseTopics.parseSignedPresence(
-                    jsonRaw = payload,
-                    secretPin = target.secretPin,
-                    expectedDeviceId = target.deviceId
-                ) ?: return
-                if (!recordInboundNonce("presence:${parsed.source}:${parsed.timestampMs}:${parsed.status}")) return
-                val status = parsed.status
-                val source = parsed.source
-                val online = status.equals("ONLINE", ignoreCase = true)
-                val curLive = _controllerLive.value
+        val snap = storeSnapshot.value
+        val target = snap.activeTarget ?: return
+
+        val presenceTarget = snap.savedTargets.firstOrNull { PulseTopics.presence(it.deviceId) == topic }
+        if (presenceTarget != null) {
+            val parsed = PulseTopics.parseSignedPresence(
+                jsonRaw = payload,
+                secretPin = presenceTarget.secretPin,
+                expectedDeviceId = presenceTarget.deviceId
+            ) ?: return
+            if (!recordInboundNonce("presence:${presenceTarget.deviceId}:${parsed.source}:${parsed.timestampMs}:${parsed.status}")) return
+            val status = parsed.status
+            val source = parsed.source
+            val online = status.equals("ONLINE", ignoreCase = true)
+            val curLive = _controllerLive.value
+            val updatedGrid = curLive.multiTargetStatuses.toMutableMap()
+            val prevEntry = updatedGrid[presenceTarget.deviceId]
+                ?: MultiTargetStatus(deviceId = presenceTarget.deviceId, displayName = presenceTarget.displayName)
+            updatedGrid[presenceTarget.deviceId] = prevEntry.copy(
+                online = online,
+                presenceSource = source,
+                lastSeenMs = System.currentTimeMillis()
+            )
+
+            if (presenceTarget.deviceId == target.deviceId) {
                 val streamWasActive = curLive.streamStatus.videoState == StreamVideoState.STREAMING ||
                     curLive.streamStatus.videoState == StreamVideoState.STARTING
                 if (!online && streamWasActive) {
@@ -285,9 +434,16 @@ class PulseLinkViewModel(
                     fpsFrameCounter = 0
                     fpsWindowStartMs = 0L
                 }
+                val screenWasActive = curLive.screenStatus.videoState == StreamVideoState.STREAMING ||
+                    curLive.screenStatus.videoState == StreamVideoState.STARTING
+                if (!online && screenWasActive) {
+                    screenFpsCounter = 0
+                    screenFpsWindowStartMs = 0L
+                }
                 _controllerLive.value = curLive.copy(
                     targetOnline = online,
                     presenceSource = source,
+                    multiTargetStatuses = updatedGrid,
                     streamFps = if (!online && streamWasActive) 0 else curLive.streamFps,
                     streamStatus = if (!online && streamWasActive) {
                         curLive.streamStatus.copy(
@@ -295,7 +451,15 @@ class PulseLinkViewModel(
                             audioState = StreamAudioState.STOPPED,
                             message = "Target went offline; live stream ended"
                         )
-                    } else curLive.streamStatus
+                    } else curLive.streamStatus,
+                    screenFps = if (!online && screenWasActive) 0 else curLive.screenFps,
+                    screenStatus = if (!online && screenWasActive) {
+                        curLive.screenStatus.copy(
+                            videoState = StreamVideoState.STOPPED,
+                            needsConsent = false,
+                            message = "Target went offline; display share ended"
+                        )
+                    } else curLive.screenStatus
                 )
                 if (online) {
                     wasOnlineBeforeDrop = true
@@ -311,15 +475,44 @@ class PulseLinkViewModel(
                     if (online) "${target.displayName} is ONLINE ($source)"
                     else "${target.displayName} went OFFLINE (detected via $source)"
                 )
+            } else {
+                _controllerLive.value = curLive.copy(multiTargetStatuses = updatedGrid)
             }
-            PulseTopics.telemetry(target.deviceId) -> {
-                val parsed = PulseTopics.parseTelemetry(
-                    jsonRaw = payload,
-                    secretPin = target.secretPin,
-                    expectedDeviceId = target.deviceId
-                ) ?: return
-                val telemetry = parsed.second
-                if (telemetry.updatedAtMs < lastTelemetryTs) return
+            return
+        }
+
+        val telemetryTarget = snap.savedTargets.firstOrNull { PulseTopics.telemetry(it.deviceId) == topic }
+        if (telemetryTarget != null) {
+            val parsed = PulseTopics.parseTelemetry(
+                jsonRaw = payload,
+                secretPin = telemetryTarget.secretPin,
+                expectedDeviceId = telemetryTarget.deviceId
+            ) ?: return
+            val telemetry = parsed.second
+            val tempC = telemetry.batteryTempTenthsC / 10f
+            val curLive = _controllerLive.value
+            val updatedGrid = curLive.multiTargetStatuses.toMutableMap()
+            val prevEntry = updatedGrid[telemetryTarget.deviceId]
+                ?: MultiTargetStatus(deviceId = telemetryTarget.deviceId, displayName = telemetryTarget.displayName)
+            updatedGrid[telemetryTarget.deviceId] = prevEntry.copy(
+                displayName = parsed.first?.ifBlank { null } ?: prevEntry.displayName,
+                online = true,
+                presenceSource = "TELEMETRY",
+                batteryPct = telemetry.batteryPct,
+                charging = telemetry.charging,
+                tempC = tempC,
+                ramFreePct = telemetry.ramFreePct,
+                networkTransport = telemetry.networkTransport,
+                torchOn = telemetry.torchOn,
+                ringing = telemetry.ringing,
+                lastSeenMs = telemetry.updatedAtMs
+            )
+
+            if (telemetryTarget.deviceId == target.deviceId) {
+                if (telemetry.updatedAtMs < lastTelemetryTs) {
+                    _controllerLive.value = curLive.copy(multiTargetStatuses = updatedGrid)
+                    return
+                }
                 lastTelemetryTs = telemetry.updatedAtMs
                 wasOnlineBeforeDrop = true
                 if (!telemetry.charging && telemetry.batteryPct <= 15 && !lowBatteryAlertedForTarget) {
@@ -331,13 +524,37 @@ class PulseLinkViewModel(
                 } else if (telemetry.batteryPct >= 25 || telemetry.charging) {
                     lowBatteryAlertedForTarget = false
                 }
-                _controllerLive.value = _controllerLive.value.copy(
+                val sample = TelemetrySample(
+                    timestampMs = telemetry.updatedAtMs,
+                    batteryPct = telemetry.batteryPct,
+                    tempC = tempC,
+                    ramFreePct = telemetry.ramFreePct
+                )
+                val nextHistory = (curLive.telemetryHistory + sample).takeLast(MAX_TELEMETRY_HISTORY)
+                val alertMsg = PulseTopics.validateTelemetryAlert(sample, snap.telemetryAlertConfig)
+                if (alertMsg != null && alertMsg != lastActiveTelemetryAlert) {
+                    postControllerAlert(
+                        title = "${target.displayName} Vitals Alert",
+                        body = alertMsg
+                    )
+                }
+                lastActiveTelemetryAlert = alertMsg
+                _controllerLive.value = curLive.copy(
                     telemetry = telemetry,
                     targetDisplayNameOverride = parsed.first,
                     targetOnline = true,
-                    pulledClipboard = telemetry.clipboardText.ifBlank { _controllerLive.value.pulledClipboard }
+                    pulledClipboard = telemetry.clipboardText.ifBlank { curLive.pulledClipboard },
+                    telemetryHistory = nextHistory,
+                    activeTelemetryAlert = alertMsg,
+                    multiTargetStatuses = updatedGrid
                 )
+            } else {
+                _controllerLive.value = curLive.copy(multiTargetStatuses = updatedGrid)
             }
+            return
+        }
+
+        when (topic) {
             PulseTopics.ack(target.deviceId) -> {
                 val obj = runCatching { JSONObject(payload) }.getOrNull() ?: return
                 val cmdId = obj.optString("id").trim()
@@ -358,6 +575,20 @@ class PulseLinkViewModel(
                 val rttMs = synchronized(pendingRttLock) {
                     pendingCommandSentAtMs.remove(cmdId)
                 }?.let { sentAt -> (System.currentTimeMillis() - sentAt).coerceAtLeast(1L) }
+                val rotatedPair = synchronized(pendingRttLock) {
+                    pendingPinRotations.remove(cmdId)
+                }
+                if (parsedAction == RemoteAction.PIN_ROTATE &&
+                    parsedStatus == CommandStatus.ACKED &&
+                    rotatedPair != null
+                ) {
+                    store.updateSavedTargetSecretPin(rotatedPair.first, rotatedPair.second)
+                    appendControllerEvent(
+                        ConnectionEventType.PIN_ROTATED,
+                        "Rotated Secret PIN for ${target.displayName}"
+                    )
+                    _uiMessages.tryEmit("Secret PIN rotated for ${target.displayName}")
+                }
 
                 _controllerLive.value = _controllerLive.value.copy(
                     lastRttMs = rttMs ?: _controllerLive.value.lastRttMs,
@@ -405,10 +636,12 @@ class PulseLinkViewModel(
                         _controllerLive.value = _controllerLive.value.copy(shellOutput = parsedMedia.output)
                     }
                     is PulseTopics.ParsedMedia.Location -> {
-                        _controllerLive.value = _controllerLive.value.copy(lastLocation = parsedMedia.fix)
+                        val fix = parsedMedia.fix
+                        _controllerLive.value = _controllerLive.value.copy(lastLocation = fix)
+                        evaluateGeofenceAgainstFix(fix, target.displayName)
                         appendControllerEvent(
                             ConnectionEventType.COMMAND_EXECUTED,
-                            "Location fix: ${"%.4f".format(parsedMedia.fix.latitude)}, ${"%.4f".format(parsedMedia.fix.longitude)}"
+                            "Location fix: ${"%.4f".format(fix.latitude)}, ${"%.4f".format(fix.longitude)}"
                         )
                     }
                     is PulseTopics.ParsedMedia.VideoFrame -> {
@@ -462,6 +695,46 @@ class PulseLinkViewModel(
                             ) 0 else _controllerLive.value.streamFps
                         )
                     }
+                    is PulseTopics.ParsedMedia.ScreenFrame -> {
+                        val now = System.currentTimeMillis()
+                        if (screenFpsWindowStartMs == 0L) screenFpsWindowStartMs = now
+                        screenFpsCounter++
+                        var nextFps = _controllerLive.value.screenFps
+                        if (now - screenFpsWindowStartMs >= 1000L) {
+                            nextFps = screenFpsCounter
+                            screenFpsCounter = 0
+                            screenFpsWindowStartMs = now
+                        }
+                        val cur = _controllerLive.value
+                        val promoted = if (cur.screenStatus.videoState != StreamVideoState.STREAMING || cur.screenStatus.needsConsent) {
+                            cur.screenStatus.copy(
+                                videoState = StreamVideoState.STREAMING,
+                                needsConsent = false,
+                                message = "Live display sharing (${parsedMedia.frame.width}x${parsedMedia.frame.height})"
+                            )
+                        } else {
+                            cur.screenStatus
+                        }
+                        _controllerLive.value = cur.copy(
+                            latestScreenFrame = parsedMedia.frame,
+                            screenFps = nextFps,
+                            screenStatus = promoted
+                        )
+                    }
+                    is PulseTopics.ParsedMedia.ScreenStatus -> {
+                        if (parsedMedia.status.videoState == StreamVideoState.STOPPED ||
+                            parsedMedia.status.videoState == StreamVideoState.ERROR
+                        ) {
+                            screenFpsCounter = 0
+                            screenFpsWindowStartMs = 0L
+                        }
+                        _controllerLive.value = _controllerLive.value.copy(
+                            screenStatus = parsedMedia.status,
+                            screenFps = if (parsedMedia.status.videoState == StreamVideoState.STOPPED ||
+                                parsedMedia.status.videoState == StreamVideoState.ERROR
+                            ) 0 else _controllerLive.value.screenFps
+                        )
+                    }
                     is PulseTopics.ParsedMedia.Notification -> {
                         val incoming = parsedMedia.notification
                         val existing = _controllerLive.value.mirroredNotifications
@@ -491,6 +764,67 @@ class PulseLinkViewModel(
                             guardLens = parsedMedia.lens,
                             guardStatusMessage = parsedMedia.message
                         )
+                    }
+                    is PulseTopics.ParsedMedia.IntruderAlert -> {
+                        val alert = parsedMedia.alert
+                        _controllerLive.value = _controllerLive.value.copy(
+                            latestIntruderAlert = alert,
+                            intruderStatusMessage = alert.message
+                        )
+                        appendControllerEvent(
+                            ConnectionEventType.INTRUDER_ALERT,
+                            "${target.displayName}: ${alert.message}"
+                        )
+                        postControllerAlert(
+                            title = "Anti-Theft Alert: ${target.displayName}",
+                            body = alert.message
+                        )
+                    }
+                    is PulseTopics.ParsedMedia.IntruderStatus -> {
+                        _controllerLive.value = _controllerLive.value.copy(
+                            intruderWatch = parsedMedia.config,
+                            intruderStatusMessage = parsedMedia.message
+                        )
+                    }
+                    is PulseTopics.ParsedMedia.AppList -> {
+                        _controllerLive.value = _controllerLive.value.copy(remoteApps = parsedMedia.apps)
+                    }
+                    is PulseTopics.ParsedMedia.FileDrop -> {
+                        val decrypted = BackupCrypto.decryptPinGcm(parsedMedia.encryptedEnvelope, target.secretPin).getOrNull()
+                        if (decrypted != null && decrypted.size <= MAX_DROP_BYTES) {
+                            val dropsDir = File(appContext.filesDir, "drops").apply { mkdirs() }
+                            val safeName = PulseTopics.sanitizeDropFileName(parsedMedia.name)
+                            val outFile = File(dropsDir, "${System.currentTimeMillis()}_$safeName")
+                            val savedPath = if (outFile.canonicalPath.startsWith(dropsDir.canonicalPath + File.separator)) {
+                                runCatching {
+                                    outFile.writeBytes(decrypted)
+                                    outFile.absolutePath
+                                }.getOrNull()
+                            } else null
+                            val noteText = if (parsedMedia.isNote) String(decrypted, StandardCharsets.UTF_8).take(8000) else null
+                            val entry = EncryptedDropEntry(
+                                id = parsedMedia.dropId,
+                                name = safeName,
+                                mimeType = parsedMedia.mimeType,
+                                isNote = parsedMedia.isNote,
+                                textContent = noteText,
+                                sizeBytes = decrypted.size,
+                                direction = "INBOUND",
+                                timestampMs = parsedMedia.timestampMs,
+                                savedLocalPath = savedPath
+                            )
+                            _controllerLive.value = _controllerLive.value.copy(
+                                dropEntries = (listOf(entry) + _controllerLive.value.dropEntries).take(15)
+                            )
+                            appendControllerEvent(
+                                ConnectionEventType.FILE_DROP,
+                                "Received ${if (entry.isNote) "note" else entry.name} from ${target.displayName}"
+                            )
+                            postControllerAlert(
+                                title = "Encrypted Drop from ${target.displayName}",
+                                body = if (entry.isNote) noteText?.take(80).orEmpty() else "${entry.name} (${entry.sizeBytes} B)"
+                            )
+                        }
                     }
                 }
             }
@@ -690,6 +1024,321 @@ class PulseLinkViewModel(
         sendRemoteCommand(RemoteAction.STREAM_STOP, null)
     }
 
+    fun startScreenMirror() {
+        val cur = _controllerLive.value
+        val payload = JSONObject().apply {
+            put("quality", cur.selectedScreenQuality.name)
+        }.toString()
+        screenFpsCounter = 0
+        screenFpsWindowStartMs = 0L
+        _controllerLive.value = cur.copy(
+            screenStatus = RemoteScreenStatus(
+                videoState = StreamVideoState.STARTING,
+                quality = cur.selectedScreenQuality,
+                needsConsent = false,
+                message = "Requesting Target display share..."
+            ),
+            screenFps = 0
+        )
+        sendRemoteCommand(RemoteAction.SCREEN_START, payload)
+    }
+
+    fun stopScreenMirror() {
+        screenFpsCounter = 0
+        screenFpsWindowStartMs = 0L
+        val cur = _controllerLive.value
+        _controllerLive.value = cur.copy(
+            screenStatus = cur.screenStatus.copy(
+                videoState = StreamVideoState.STOPPED,
+                needsConsent = false,
+                message = "Display mirror stopped"
+            ),
+            screenFps = 0
+        )
+        sendRemoteCommand(RemoteAction.SCREEN_STOP, null)
+    }
+
+    fun toggleScreenQuality() {
+        val cur = _controllerLive.value
+        val nextQuality = if (cur.selectedScreenQuality == StreamQuality.LOW) {
+            StreamQuality.MEDIUM
+        } else {
+            StreamQuality.LOW
+        }
+        _controllerLive.value = cur.copy(selectedScreenQuality = nextQuality)
+        val isActive = cur.screenStatus.videoState == StreamVideoState.STREAMING ||
+            cur.screenStatus.videoState == StreamVideoState.STARTING
+        if (isActive) {
+            startScreenMirror()
+        } else {
+            _uiMessages.tryEmit("Display quality: ${nextQuality.label}")
+        }
+    }
+
+    fun sendRemoteTouch(nx: Float, ny: Float, longPress: Boolean = false) {
+        val payload = JSONObject().apply {
+            put("x", nx.coerceIn(0.01f, 0.99f).toDouble())
+            put("y", ny.coerceIn(0.01f, 0.99f).toDouble())
+            put("longPress", longPress)
+        }.toString()
+        sendRemoteCommand(RemoteAction.SCREEN_TOUCH, payload)
+    }
+
+    fun sendRemoteSwipe(
+        nx1: Float,
+        ny1: Float,
+        nx2: Float,
+        ny2: Float,
+        durationMs: Long = 280L
+    ) {
+        val payload = JSONObject().apply {
+            put("x1", nx1.coerceIn(0.01f, 0.99f).toDouble())
+            put("y1", ny1.coerceIn(0.01f, 0.99f).toDouble())
+            put("x2", nx2.coerceIn(0.01f, 0.99f).toDouble())
+            put("y2", ny2.coerceIn(0.01f, 0.99f).toDouble())
+            put("durationMs", durationMs.coerceIn(100L, 1200L))
+        }.toString()
+        sendRemoteCommand(RemoteAction.SCREEN_SWIPE, payload)
+    }
+
+    fun sendRemoteTypeText(text: String, append: Boolean = false) {
+        val clean = text.take(500)
+        if (clean.isEmpty()) {
+            _uiMessages.tryEmit("Enter text to type onto Target display")
+            return
+        }
+        val payload = JSONObject().apply {
+            put("text", clean)
+            put("append", append)
+        }.toString()
+        sendRemoteCommand(RemoteAction.SCREEN_TYPE, payload)
+    }
+
+    fun sendRemoteKey(key: RemoteKeyboardKey) {
+        val payload = JSONObject().apply {
+            put("key", key.code)
+        }.toString()
+        sendRemoteCommand(RemoteAction.SCREEN_KEY, payload)
+    }
+
+    fun sendBatchCommand(action: RemoteAction, payload: String? = null) {
+        val targets = storeSnapshot.value.savedTargets
+        if (targets.isEmpty()) {
+            _uiMessages.tryEmit("Pair at least one Target phone first")
+            return
+        }
+        var sentCount = 0
+        val now = System.currentTimeMillis()
+        val records = mutableListOf<CommandRecord>()
+        targets.forEach { target ->
+            val cmdId = "batch-${UUID.randomUUID().toString().take(8)}"
+            val signed = PulseTopics.buildSignedCommandJson(
+                commandId = cmdId,
+                action = action,
+                payload = payload,
+                secretPin = target.secretPin
+            )
+            synchronized(pendingRttLock) {
+                if (pendingCommandSentAtMs.size >= 100) {
+                    pendingCommandSentAtMs.keys.firstOrNull()?.let { pendingCommandSentAtMs.remove(it) }
+                }
+                pendingCommandSentAtMs[cmdId] = now
+            }
+            val ok = controllerMqtt.publish(
+                topic = PulseTopics.command(target.deviceId),
+                payload = signed,
+                qos = 1,
+                retain = false
+            )
+            if (ok) sentCount++
+            records += CommandRecord(
+                id = cmdId,
+                action = action,
+                payload = target.displayName,
+                status = CommandStatus.PENDING,
+                resultMessage = if (ok) "Batch sent to ${target.displayName}" else "Batch queued for ${target.displayName}"
+            )
+        }
+        _controllerCommands.value = (records + _controllerCommands.value).take(30)
+        _uiMessages.tryEmit("Fleet ${action.title}: sent to $sentCount/${targets.size} device(s)")
+    }
+
+    fun updateTelemetryAlertConfig(config: TelemetryAlertConfig) {
+        val updated = store.updateTelemetryAlertConfig(config)
+        val latest = _controllerLive.value.telemetryHistory.lastOrNull()
+        val nextAlert = if (latest != null) PulseTopics.validateTelemetryAlert(latest, updated.telemetryAlertConfig) else null
+        lastActiveTelemetryAlert = nextAlert
+        _controllerLive.value = _controllerLive.value.copy(activeTelemetryAlert = nextAlert)
+        _uiMessages.tryEmit(
+            if (updated.telemetryAlertConfig.enabled) "Telemetry alerts updated"
+            else "Telemetry alerts paused"
+        )
+    }
+
+    fun dismissTelemetryAlert() {
+        _controllerLive.value = _controllerLive.value.copy(activeTelemetryAlert = null)
+    }
+
+    fun saveSmartRule(
+        name: String,
+        trigger: AutomationTrigger,
+        thresholdValue: Int,
+        scheduleWindow: String,
+        thenAction: AutomationThenAction,
+        cooldownMinutes: Int = 5
+    ) {
+        store.saveSmartRule(name, trigger, thresholdValue, scheduleWindow, thenAction, cooldownMinutes)
+            .onSuccess { rule ->
+                _uiMessages.tryEmit("Saved smart rule: ${rule.name}")
+            }
+            .onFailure { err ->
+                _uiMessages.tryEmit(err.localizedMessage ?: "Unable to save rule")
+            }
+    }
+
+    fun toggleSmartRule(ruleId: String) {
+        store.toggleSmartRule(ruleId)
+    }
+
+    fun deleteSmartRule(ruleId: String) {
+        store.deleteSmartRule(ruleId)
+        _uiMessages.tryEmit("Deleted smart automation rule")
+    }
+
+    fun syncSmartRulesToTarget() {
+        val snap = storeSnapshot.value
+        val payload = PulseTopics.buildRulesSyncPayload(snap.smartRules)
+        if (snap.role == DeviceRole.CONTROLLER) {
+            if (snap.activeTarget == null) {
+                _uiMessages.tryEmit("Pair a Target phone first")
+                return
+            }
+            sendRemoteCommand(RemoteAction.RULES_SYNC, payload)
+        } else if (snap.role == DeviceRole.TARGET) {
+            runCatching {
+                ContextCompat.startForegroundService(
+                    appContext,
+                    RemoteTargetService.createSyncRulesIntent(appContext)
+                )
+            }
+            _uiMessages.tryEmit("Applied ${snap.smartRules.size} smart rule(s) to Target engine")
+        }
+    }
+
+    fun signInCloud(context: Context) {
+        _cloudBusy.value = true
+        CloudAuthManager.onGoogleSignInClicked(
+            context = context,
+            onAuthSuccess = {
+                _cloudBusy.value = false
+                _uiMessages.tryEmit("Signed in to Google Cloud Vault")
+            },
+            onAuthError = { err ->
+                _cloudBusy.value = false
+                _uiMessages.tryEmit(err)
+            },
+            scope = viewModelScope,
+            onAuthCancelled = {
+                _cloudBusy.value = false
+            }
+        )
+    }
+
+    fun signOutCloud(context: Context) {
+        cloudVaultJob?.cancel()
+        cloudVaultJob = null
+        _cloudUser.value = null
+        _cloudVaultMeta.value = null
+        CloudAuthManager.signOut(context, viewModelScope) {
+            _uiMessages.tryEmit("Signed out of Cloud Vault")
+        }
+    }
+
+    fun uploadCloudVault(passphrase: String) {
+        if (_cloudUser.value == null) {
+            _uiMessages.tryEmit("Sign in with Google first")
+            return
+        }
+        val cleanPass = passphrase.trim()
+        val exportRes = store.exportEncryptedBackup(cleanPass)
+        val encryptedEnvelope = exportRes.getOrElse { err ->
+            _uiMessages.tryEmit(err.localizedMessage ?: "Enter a valid backup passphrase")
+            return
+        }
+        val snap = storeSnapshot.value
+        val label = "${snap.savedTargets.size} devices • ${snap.customMacros.size} macros • ${snap.smartRules.size} rules"
+        _cloudBusy.value = true
+        viewModelScope.launch {
+            val res = cloudVaultRepo.saveDefaultVault(
+                encryptedEnvelope = encryptedEnvelope,
+                deviceCount = snap.savedTargets.size,
+                macroCount = snap.customMacros.size,
+                ruleCount = snap.smartRules.size,
+                updatedLabel = label
+            )
+            _cloudBusy.value = false
+            res.onSuccess {
+                _uiMessages.tryEmit("Synced encrypted vault to Google Cloud")
+            }.onFailure { err ->
+                _uiMessages.tryEmit(err.localizedMessage ?: "Cloud Vault upload failed")
+            }
+        }
+    }
+
+    fun restoreCloudVault(passphrase: String) {
+        if (_cloudUser.value == null) {
+            _uiMessages.tryEmit("Sign in with Google first")
+            return
+        }
+        val cleanPass = passphrase.trim()
+        if (cleanPass.length < BackupCrypto.MIN_PASSPHRASE_LENGTH) {
+            _uiMessages.tryEmit("Passphrase must be at least ${BackupCrypto.MIN_PASSPHRASE_LENGTH} characters")
+            return
+        }
+        _cloudBusy.value = true
+        viewModelScope.launch {
+            val fetchRes = cloudVaultRepo.fetchDefaultVault()
+            val doc = fetchRes.getOrElse { err ->
+                _cloudBusy.value = false
+                _uiMessages.tryEmit(err.localizedMessage ?: "Cloud Vault download failed")
+                return@launch
+            }
+            if (doc == null || doc.encryptedEnvelope.isBlank()) {
+                _cloudBusy.value = false
+                _uiMessages.tryEmit("No encrypted vault found in Google Cloud")
+                return@launch
+            }
+            store.importEncryptedBackup(doc.encryptedEnvelope, cleanPass)
+                .onSuccess { summary ->
+                    _uiMessages.tryEmit(
+                        "Restored ${summary.importedTargets} target(s), ${summary.importedMacros} macro(s), ${summary.importedRules} rule(s)"
+                    )
+                }
+                .onFailure { err ->
+                    _uiMessages.tryEmit(err.localizedMessage ?: "Wrong passphrase or corrupted cloud vault")
+                }
+            _cloudBusy.value = false
+        }
+    }
+
+    fun deleteCloudVault() {
+        if (_cloudUser.value == null) {
+            _uiMessages.tryEmit("Sign in with Google first")
+            return
+        }
+        _cloudBusy.value = true
+        viewModelScope.launch {
+            val res = cloudVaultRepo.deleteDefaultVault()
+            _cloudBusy.value = false
+            res.onSuccess {
+                _cloudVaultMeta.value = null
+                _uiMessages.tryEmit("Deleted encrypted Cloud Vault snapshot")
+            }.onFailure { err ->
+                _uiMessages.tryEmit(err.localizedMessage ?: "Failed to delete Cloud Vault")
+            }
+        }
+    }
+
     fun toggleStreamLens() {
         val cur = _controllerLive.value
         val nextLens = if (cur.selectedStreamLens == CameraLensOption.BACK) {
@@ -752,60 +1401,433 @@ class PulseLinkViewModel(
     fun toggleGuardMode() {
         val cur = _controllerLive.value
         val nextArmed = !cur.guardArmed
-        val payload = JSONObject().apply {
-            put("enabled", nextArmed)
-            put("lens", cur.guardLens.name)
-            put("sensitivity", cur.guardSensitivity.name)
-            put("siren", cur.guardSirenOnMotion)
-        }.toString()
-        sendRemoteCommand(RemoteAction.GUARD_MODE, payload)
+        sendRemoteCommand(RemoteAction.GUARD_MODE, buildGuardPayload(enabled = nextArmed, cur = cur))
     }
 
     fun selectGuardLens(lens: CameraLensOption) {
-        val cur = _controllerLive.value
-        _controllerLive.value = cur.copy(guardLens = lens)
+        val cur = _controllerLive.value.copy(guardLens = lens)
+        _controllerLive.value = cur
         if (cur.guardArmed) {
-            val payload = JSONObject().apply {
-                put("enabled", true)
-                put("lens", lens.name)
-                put("sensitivity", cur.guardSensitivity.name)
-                put("siren", cur.guardSirenOnMotion)
-            }.toString()
-            sendRemoteCommand(RemoteAction.GUARD_MODE, payload)
+            sendRemoteCommand(RemoteAction.GUARD_MODE, buildGuardPayload(enabled = true, cur = cur))
         }
     }
 
     fun selectGuardSensitivity(sensitivity: GuardSensitivity) {
-        val cur = _controllerLive.value
-        _controllerLive.value = cur.copy(guardSensitivity = sensitivity)
+        val cur = _controllerLive.value.copy(guardSensitivity = sensitivity)
+        _controllerLive.value = cur
         if (cur.guardArmed) {
-            val payload = JSONObject().apply {
-                put("enabled", true)
-                put("lens", cur.guardLens.name)
-                put("sensitivity", sensitivity.name)
-                put("siren", cur.guardSirenOnMotion)
-            }.toString()
-            sendRemoteCommand(RemoteAction.GUARD_MODE, payload)
+            sendRemoteCommand(RemoteAction.GUARD_MODE, buildGuardPayload(enabled = true, cur = cur))
         } else {
             _uiMessages.tryEmit("Guard sensitivity: ${sensitivity.label}")
         }
     }
 
     fun toggleGuardSiren() {
-        val cur = _controllerLive.value
-        val nextSiren = !cur.guardSirenOnMotion
-        _controllerLive.value = cur.copy(guardSirenOnMotion = nextSiren)
+        val nextSiren = !_controllerLive.value.guardSirenOnMotion
+        val cur = _controllerLive.value.copy(guardSirenOnMotion = nextSiren)
+        _controllerLive.value = cur
         if (cur.guardArmed) {
-            val payload = JSONObject().apply {
-                put("enabled", true)
-                put("lens", cur.guardLens.name)
-                put("sensitivity", cur.guardSensitivity.name)
-                put("siren", nextSiren)
-            }.toString()
-            sendRemoteCommand(RemoteAction.GUARD_MODE, payload)
+            sendRemoteCommand(RemoteAction.GUARD_MODE, buildGuardPayload(enabled = true, cur = cur))
         } else {
             _uiMessages.tryEmit(if (nextSiren) "Motion deterrent siren + strobe armed" else "Motion deterrent siren disabled")
         }
+    }
+
+    fun toggleGuardNightFlash() {
+        val nextFlash = !_controllerLive.value.guardNightFlash
+        val cur = _controllerLive.value.copy(guardNightFlash = nextFlash)
+        _controllerLive.value = cur
+        if (cur.guardArmed) {
+            sendRemoteCommand(RemoteAction.GUARD_MODE, buildGuardPayload(enabled = true, cur = cur))
+        } else {
+            _uiMessages.tryEmit(if (nextFlash) "Night Flash armed for low-light Back cam alerts" else "Night Flash disabled")
+        }
+    }
+
+    private fun buildGuardPayload(enabled: Boolean, cur: ControllerLiveState): String {
+        return JSONObject().apply {
+            put("enabled", enabled)
+            put("lens", cur.guardLens.name)
+            put("sensitivity", cur.guardSensitivity.name)
+            put("siren", cur.guardSirenOnMotion)
+            put("nightFlash", cur.guardNightFlash)
+        }.toString()
+    }
+
+    fun setGeofenceHere() {
+        val fix = _controllerLive.value.lastLocation
+        if (fix == null) {
+            _uiMessages.tryEmit("Tap Locate first to capture Target coordinates")
+            return
+        }
+        val current = storeSnapshot.value.geofence
+        geofenceBreachAlerted = false
+        store.updateGeofenceConfig(
+            current.copy(
+                enabled = true,
+                centerLat = fix.latitude,
+                centerLon = fix.longitude
+            )
+        )
+        _controllerLive.value = _controllerLive.value.copy(
+            geofenceDistanceMeters = 0.0,
+            geofenceAlertActive = false
+        )
+        _uiMessages.tryEmit("Geofence anchored (${current.radiusMeters}m radius)")
+    }
+
+    fun toggleGeofenceEnabled(enabled: Boolean) {
+        val current = storeSnapshot.value.geofence
+        if (enabled && current.centerLat == 0.0 && current.centerLon == 0.0) {
+            setGeofenceHere()
+            return
+        }
+        geofenceBreachAlerted = false
+        store.updateGeofenceConfig(current.copy(enabled = enabled))
+        val fix = _controllerLive.value.lastLocation
+        if (enabled && fix != null) {
+            evaluateGeofenceAgainstFix(fix, storeSnapshot.value.activeTarget?.displayName ?: "Target")
+        } else if (!enabled) {
+            _controllerLive.value = _controllerLive.value.copy(geofenceAlertActive = false)
+        }
+    }
+
+    fun updateGeofenceRadius(radiusMeters: Int) {
+        val current = storeSnapshot.value.geofence
+        store.updateGeofenceConfig(current.copy(radiusMeters = radiusMeters))
+        _controllerLive.value.lastLocation?.let { fix ->
+            evaluateGeofenceAgainstFix(fix, storeSnapshot.value.activeTarget?.displayName ?: "Target")
+        }
+    }
+
+    fun cycleGeofenceAutoPoll() {
+        val current = storeSnapshot.value.geofence
+        val nextMinutes = when (current.autoPollMinutes) {
+            0 -> 5
+            5 -> 15
+            else -> 0
+        }
+        store.updateGeofenceConfig(current.copy(autoPollMinutes = nextMinutes))
+        _uiMessages.tryEmit(
+            if (nextMinutes == 0) "Geofence auto-locate paused"
+            else "Geofence auto-locate every ${nextMinutes}m"
+        )
+    }
+
+    private fun evaluateGeofenceAgainstFix(fix: RemoteLocationFix, targetName: String) {
+        val gf = storeSnapshot.value.geofence
+        if (!gf.enabled || (gf.centerLat == 0.0 && gf.centerLon == 0.0)) {
+            _controllerLive.value = _controllerLive.value.copy(
+                geofenceDistanceMeters = null,
+                geofenceAlertActive = false
+            )
+            return
+        }
+        val distMeters = BackupCrypto.haversineMeters(gf.centerLat, gf.centerLon, fix.latitude, fix.longitude)
+        if (!distMeters.isFinite()) return
+        val breached = distMeters > gf.radiusMeters
+        _controllerLive.value = _controllerLive.value.copy(
+            geofenceDistanceMeters = distMeters,
+            geofenceAlertActive = breached
+        )
+        if (breached && !geofenceBreachAlerted) {
+            geofenceBreachAlerted = true
+            val rounded = distMeters.roundToInt()
+            appendControllerEvent(
+                ConnectionEventType.GEOFENCE_ALERT,
+                "$targetName moved ${rounded}m away (outside ${gf.radiusMeters}m zone)"
+            )
+            postControllerAlert(
+                title = "Geofence Alert: $targetName",
+                body = "Target is ${rounded}m from safe zone (${gf.radiusMeters}m limit)."
+            )
+        } else if (!breached) {
+            geofenceBreachAlerted = false
+        }
+    }
+
+    fun updateTargetAutomationRules(rules: TargetAutomationRules) {
+        store.updateTargetAutomationRules(rules)
+        _uiMessages.tryEmit("Updated Target automation rules")
+    }
+
+    fun exportEncryptedBackup(passphrase: String): Result<String> {
+        return store.exportEncryptedBackup(passphrase)
+    }
+
+    fun importEncryptedBackup(rawPayload: String, passphrase: String): Result<BackupImportSummary> {
+        return store.importEncryptedBackup(rawPayload, passphrase).onSuccess { summary ->
+            _uiMessages.tryEmit(
+                "Imported ${summary.importedTargets} target(s) & ${summary.importedMacros} macro(s)"
+            )
+        }
+    }
+
+    fun toggleIntruderWatch() {
+        val cur = _controllerLive.value.intruderWatch
+        val next = cur.copy(armed = !cur.armed)
+        _controllerLive.value = _controllerLive.value.copy(intruderWatch = next)
+        sendIntruderWatchPayload(next)
+    }
+
+    fun updateIntruderWatchOptions(
+        watchCharger: Boolean? = null,
+        watchPickup: Boolean? = null,
+        captureFrontSnap: Boolean? = null,
+        soundAlarm: Boolean? = null
+    ) {
+        val cur = _controllerLive.value.intruderWatch
+        val next = cur.copy(
+            watchCharger = watchCharger ?: cur.watchCharger,
+            watchPickup = watchPickup ?: cur.watchPickup,
+            captureFrontSnap = captureFrontSnap ?: cur.captureFrontSnap,
+            soundAlarm = soundAlarm ?: cur.soundAlarm
+        )
+        _controllerLive.value = _controllerLive.value.copy(intruderWatch = next)
+        if (next.armed) {
+            sendIntruderWatchPayload(next)
+        }
+    }
+
+    private fun sendIntruderWatchPayload(cfg: IntruderWatchConfig) {
+        val payload = JSONObject().apply {
+            put("armed", cfg.armed)
+            put("charger", cfg.watchCharger)
+            put("pickup", cfg.watchPickup)
+            put("snap", cfg.captureFrontSnap)
+            put("alarm", cfg.soundAlarm)
+        }.toString()
+        sendRemoteCommand(RemoteAction.INTRUDER_WATCH, payload)
+    }
+
+    fun toggleTargetIntruderWatchLocal(config: IntruderWatchConfig) {
+        store.updateIntruderWatchConfig(config)
+        runCatching {
+            ContextCompat.startForegroundService(
+                appContext,
+                RemoteTargetService.createSyncIntruderIntent(appContext)
+            )
+        }
+        _uiMessages.tryEmit(
+            if (config.armed) "Anti-Theft Watch armed on this Target"
+            else "Anti-Theft Watch disarmed"
+        )
+    }
+
+    fun fetchRemoteApps() {
+        sendRemoteCommand(RemoteAction.APP_LIST, null)
+    }
+
+    fun launchRemoteApp(packageName: String) {
+        val payload = JSONObject().apply { put("pkg", packageName.trim()) }.toString()
+        sendRemoteCommand(RemoteAction.APP_LAUNCH, payload)
+    }
+
+    fun sendEncryptedNoteDrop(noteText: String) {
+        val target = storeSnapshot.value.activeTarget ?: run {
+            _uiMessages.tryEmit("Pair a Target phone first")
+            return
+        }
+        val cleanNote = noteText.trim().take(8000)
+        if (cleanNote.isBlank()) {
+            _uiMessages.tryEmit("Enter a note before sending")
+            return
+        }
+        val bytes = cleanNote.toByteArray(StandardCharsets.UTF_8)
+        val env = BackupCrypto.encryptPinGcm(bytes, target.secretPin).getOrElse {
+            _uiMessages.tryEmit(it.localizedMessage ?: "Encryption failed")
+            return
+        }
+        val payload = JSONObject().apply {
+            put("name", "quick_note.txt")
+            put("mime", "text/plain")
+            put("isNote", true)
+            put("size", bytes.size)
+            put("envelope", env)
+        }.toString()
+        sendRemoteCommand(RemoteAction.FILE_DROP, payload)
+        val entry = EncryptedDropEntry(
+            id = "drop_${UUID.randomUUID().toString().take(8)}",
+            name = "quick_note.txt",
+            mimeType = "text/plain",
+            isNote = true,
+            textContent = cleanNote,
+            sizeBytes = bytes.size,
+            direction = "OUTBOUND"
+        )
+        _controllerLive.value = _controllerLive.value.copy(
+            dropEntries = (listOf(entry) + _controllerLive.value.dropEntries).take(15)
+        )
+    }
+
+    fun sendEncryptedFileDrop(uri: Uri) {
+        val target = storeSnapshot.value.activeTarget ?: run {
+            _uiMessages.tryEmit("Pair a Target phone first")
+            return
+        }
+        val (name, mime, bytes) = readUriDropPayload(uri) ?: return
+        val env = BackupCrypto.encryptPinGcm(bytes, target.secretPin).getOrElse {
+            _uiMessages.tryEmit(it.localizedMessage ?: "Encryption failed")
+            return
+        }
+        val payload = JSONObject().apply {
+            put("name", name)
+            put("mime", mime)
+            put("isNote", false)
+            put("size", bytes.size)
+            put("envelope", env)
+        }.toString()
+        sendRemoteCommand(RemoteAction.FILE_DROP, payload)
+        val entry = EncryptedDropEntry(
+            id = "drop_${UUID.randomUUID().toString().take(8)}",
+            name = name,
+            mimeType = mime,
+            isNote = false,
+            textContent = null,
+            sizeBytes = bytes.size,
+            direction = "OUTBOUND"
+        )
+        _controllerLive.value = _controllerLive.value.copy(
+            dropEntries = (listOf(entry) + _controllerLive.value.dropEntries).take(15)
+        )
+    }
+
+    fun sendTargetNoteDrop(noteText: String) {
+        val clean = noteText.trim().take(8000)
+        if (clean.isBlank()) {
+            _uiMessages.tryEmit("Enter a note to send to Controller")
+            return
+        }
+        runCatching {
+            ContextCompat.startForegroundService(
+                appContext,
+                RemoteTargetService.createSendDropIntent(
+                    context = appContext,
+                    name = "target_note.txt",
+                    mimeType = "text/plain",
+                    isNote = true,
+                    noteText = clean
+                )
+            )
+            _uiMessages.tryEmit("Encrypted note sent to Controller")
+        }.onFailure {
+            _uiMessages.tryEmit("Arm Target service first to send drops")
+        }
+    }
+
+    fun sendTargetFileDrop(uri: Uri) {
+        val (name, mime, bytes) = readUriDropPayload(uri) ?: return
+        val dropsDir = File(appContext.filesDir, "drops").apply { mkdirs() }
+        val staged = File(dropsDir, "out_${System.currentTimeMillis()}_$name")
+        if (!staged.canonicalPath.startsWith(dropsDir.canonicalPath + File.separator)) return
+        staged.writeBytes(bytes)
+        runCatching {
+            ContextCompat.startForegroundService(
+                appContext,
+                RemoteTargetService.createSendDropIntent(
+                    context = appContext,
+                    name = name,
+                    mimeType = mime,
+                    isNote = false,
+                    stagedFilePath = staged.absolutePath
+                )
+            )
+            _uiMessages.tryEmit("Sending encrypted $name to Controller...")
+        }.onFailure {
+            runCatching { staged.delete() }
+            _uiMessages.tryEmit("Arm Target service first to send drops")
+        }
+    }
+
+    private fun readUriDropPayload(uri: Uri): Triple<String, String, ByteArray>? {
+        val cr = appContext.contentResolver
+        val mime = cr.getType(uri)?.take(80).orEmpty().ifBlank { "application/octet-stream" }
+        var displayName = "drop_file.bin"
+        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (col >= 0) {
+                    displayName = PulseTopics.sanitizeDropFileName(cursor.getString(col).orEmpty())
+                }
+            }
+        }
+        val bytes = runCatching {
+            cr.openInputStream(uri)?.use { it.readBytes() }
+        }.getOrNull() ?: run {
+            _uiMessages.tryEmit("Unable to read selected file")
+            return null
+        }
+        if (bytes.isEmpty() || bytes.size > MAX_DROP_BYTES) {
+            _uiMessages.tryEmit("Select a non-empty file up to 220 KB")
+            return null
+        }
+        return Triple(displayName, mime, bytes)
+    }
+
+    fun rotateTargetSecretPin(customNewPin: String? = null) {
+        val target = storeSnapshot.value.activeTarget ?: run {
+            _uiMessages.tryEmit("Pair a Target phone first")
+            return
+        }
+        val nextPin = customNewPin?.trim()?.takeIf { it.isNotBlank() } ?: PairingStore.generateSecretPin()
+        if (nextPin.length < PairingStore.MIN_PIN_LENGTH || nextPin.length > 64) {
+            _uiMessages.tryEmit("Secret PIN must be at least ${PairingStore.MIN_PIN_LENGTH} characters")
+            return
+        }
+        val cmdId = "cmd-${UUID.randomUUID().toString().take(8)}"
+        synchronized(pendingRttLock) {
+            pendingPinRotations[cmdId] = target.deviceId to nextPin
+        }
+        val payload = JSONObject().apply { put("newPin", nextPin) }.toString()
+        val json = PulseTopics.buildSignedCommandJson(
+            commandId = cmdId,
+            action = RemoteAction.PIN_ROTATE,
+            payload = payload,
+            secretPin = target.secretPin
+        )
+        synchronized(pendingRttLock) {
+            pendingCommandSentAtMs[cmdId] = System.currentTimeMillis()
+        }
+        val sent = controllerMqtt.publish(
+            topic = PulseTopics.command(target.deviceId),
+            payload = json,
+            qos = 1,
+            retain = false
+        )
+        _controllerCommands.value = (
+            listOf(
+                CommandRecord(
+                    id = cmdId,
+                    action = RemoteAction.PIN_ROTATE,
+                    payload = "••••",
+                    status = CommandStatus.PENDING,
+                    resultMessage = if (sent) "Rotating Target Secret PIN..." else "Queued (offline): PIN Rotate"
+                )
+            ) + _controllerCommands.value
+        ).take(30)
+        _uiMessages.tryEmit(if (sent) "Sent Secret PIN rotation request" else "Queued PIN rotation (Target offline)")
+    }
+
+    fun updateControllerSecurity(config: ControllerSecurityConfig) {
+        store.updateControllerSecurityConfig(config)
+        _uiMessages.tryEmit("Updated Controller security settings")
+    }
+
+    fun setControllerPasscode(passcode: String): Result<ControllerSecurityConfig> {
+        return store.setAppLockPasscode(passcode).onSuccess {
+            _uiMessages.tryEmit("Controller App Lock passcode saved")
+        }.onFailure { err ->
+            _uiMessages.tryEmit(err.localizedMessage ?: "Invalid App Lock passcode")
+        }
+    }
+
+    fun clearControllerPasscode() {
+        store.clearAppLockPasscode()
+        _uiMessages.tryEmit("Cleared custom App Lock passcode")
+    }
+
+    fun verifyControllerPasscode(passcode: String): Boolean {
+        return store.verifyAppLockPasscode(passcode)
     }
 
     fun setTargetNotifOtpOnly(enabled: Boolean) {
@@ -1068,6 +2090,8 @@ class PulseLinkViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        geofencePollJob?.cancel()
+        cloudVaultJob?.cancel()
         intercomStreamer.stop()
         audioPlayer.release()
         controllerMqtt.shutdown()
@@ -1081,5 +2105,7 @@ class PulseLinkViewModel(
         const val TAG = "PulseLinkVM"
         const val ALERT_CHANNEL_ID = "pulselink_smart_alerts"
         const val MAX_INBOUND_NONCE_CACHE = 600
+        const val MAX_DROP_BYTES = 225_000
+        const val MAX_TELEMETRY_HISTORY = 40
     }
 }

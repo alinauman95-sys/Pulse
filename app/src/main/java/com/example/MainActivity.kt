@@ -1,34 +1,58 @@
 package com.example
 
+import android.app.PictureInPictureParams
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.BitmapFactory
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhonelinkSetup
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -41,9 +65,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -52,27 +82,111 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.PairingStore
 import com.example.model.DeviceRole
+import com.example.model.StreamQuality
+import com.example.model.StreamVideoState
+import com.example.system.ControllerAuthGate
 import com.example.system.TargetDeviceInspector
+import com.example.ui.components.EncryptedBackupDialog
 import com.example.ui.components.SavedDevicesManagerDialog
 import com.example.ui.components.TermuxSetupDialog
 import com.example.ui.screens.ControllerDashboardScreen
 import com.example.ui.screens.RolePairingScreen
 import com.example.ui.screens.TargetDashboardScreen
 import com.example.ui.screens.TimelineSettingsScreen
+import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.PulseLinkTheme
+import com.example.viewmodel.ControllerLiveState
 import com.example.viewmodel.PulseLinkViewModel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
+enum class PipFeedKind {
+    SCREEN,
+    CAMERA
+}
+
 class MainActivity : ComponentActivity() {
+    private var pendingScreenCastQuality by mutableStateOf<StreamQuality?>(null)
+    private var isInPipMode by mutableStateOf(false)
+    private var pipPreferredKind by mutableStateOf(PipFeedKind.SCREEN)
+    private var canAutoEnterPip by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        consumeIntentExtras(intent)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            isInPipMode = isInPictureInPictureMode
+        }
         setContent {
             PulseLinkTheme {
-                PulseLinkApp()
+                PulseLinkApp(
+                    pendingScreenCastQuality = pendingScreenCastQuality,
+                    onConsumeScreenCastRequest = { pendingScreenCastQuality = null },
+                    isInPipMode = isInPipMode,
+                    pipPreferredKind = pipPreferredKind,
+                    pipSupported = supportsPip(),
+                    onUpdatePipAvailability = { available, kind ->
+                        canAutoEnterPip = available
+                        if (available) {
+                            pipPreferredKind = kind
+                        }
+                    },
+                    onEnterPip = { kind -> enterPipMode(kind) }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeIntentExtras(intent)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (canAutoEnterPip) {
+            enterPipMode(pipPreferredKind)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode = isInPictureInPictureMode
+    }
+
+    private fun supportsPip(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+
+    private fun enterPipMode(kind: PipFeedKind) {
+        if (!supportsPip() || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        pipPreferredKind = kind
+        val aspect = if (kind == PipFeedKind.SCREEN) Rational(9, 16) else Rational(4, 3)
+        val params = PictureInPictureParams.Builder()
+            .setAspectRatio(aspect)
+            .build()
+        runCatching { enterPictureInPictureMode(params) }
+    }
+
+    private fun consumeIntentExtras(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_REQUEST_SCREEN_CAST, false) == true) {
+            pendingScreenCastQuality = StreamQuality.fromRaw(
+                intent.getStringExtra(EXTRA_SCREEN_CAST_QUALITY)
+            )
+            intent.removeExtra(EXTRA_REQUEST_SCREEN_CAST)
+        }
+    }
+
+    companion object {
+        const val EXTRA_REQUEST_SCREEN_CAST = "extra_request_screen_cast"
+        const val EXTRA_SCREEN_CAST_QUALITY = "extra_screen_cast_quality"
     }
 }
 
@@ -83,7 +197,17 @@ private enum class PulseTab {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PulseLinkApp() {
+fun PulseLinkApp(
+    pendingScreenCastQuality: StreamQuality? = null,
+    onConsumeScreenCastRequest: () -> Unit = {},
+    isInPipMode: Boolean = false,
+    pipPreferredKind: PipFeedKind = PipFeedKind.SCREEN,
+    pipSupported: Boolean = false,
+    onUpdatePipAvailability: (Boolean, PipFeedKind) -> Unit = { _, _ -> },
+    onEnterPip: (PipFeedKind) -> Unit = {}
+) {
+    val context = LocalContext.current
+    val activity = context as? ComponentActivity
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -110,6 +234,9 @@ fun PulseLinkApp() {
     val controllerEvents by viewModel.controllerEvents.collectAsStateWithLifecycle()
     val targetServiceRuntime by viewModel.targetServiceRuntime.collectAsStateWithLifecycle()
     val localNetwork by viewModel.localNetwork.collectAsStateWithLifecycle()
+    val cloudUser by viewModel.cloudUser.collectAsStateWithLifecycle()
+    val cloudVaultMeta by viewModel.cloudVaultMeta.collectAsStateWithLifecycle()
+    val cloudBusy by viewModel.cloudBusy.collectAsStateWithLifecycle()
 
     LaunchedEffect(viewModel) {
         viewModel.uiMessages.collectLatest { message ->
@@ -119,10 +246,38 @@ fun PulseLinkApp() {
 
     var showSavedDevicesDialog by remember { mutableStateOf(false) }
     var showTermuxDialog by remember { mutableStateOf(false) }
+    var showBackupDialog by remember { mutableStateOf(false) }
     var selectedTab by remember { mutableStateOf(PulseTab.PRIMARY) }
+    var isControllerUnlocked by remember {
+        mutableStateOf(!snapshot.controllerSecurity.appLockEnabled)
+    }
+
+    LaunchedEffect(snapshot.controllerSecurity.appLockEnabled) {
+        if (!snapshot.controllerSecurity.appLockEnabled) {
+            isControllerUnlocked = true
+        }
+    }
+
+    val screenLive = controllerLive.screenStatus.videoState == StreamVideoState.STREAMING ||
+        controllerLive.latestScreenFrame != null && controllerLive.screenStatus.videoState == StreamVideoState.STARTING
+    val cameraLive = controllerLive.streamStatus.videoState == StreamVideoState.STREAMING ||
+        controllerLive.latestStreamFrame != null && controllerLive.streamStatus.videoState == StreamVideoState.STARTING
+    LaunchedEffect(snapshot.role, screenLive, cameraLive, isControllerUnlocked) {
+        val eligible = snapshot.role == DeviceRole.CONTROLLER && isControllerUnlocked && (screenLive || cameraLive)
+        val kind = if (screenLive) PipFeedKind.SCREEN else PipFeedKind.CAMERA
+        onUpdatePipAvailability(eligible, kind)
+    }
 
     val isSetupNeeded = snapshot.role == DeviceRole.UNSET ||
         (snapshot.role == DeviceRole.CONTROLLER && snapshot.activeTarget == null)
+
+    if (isInPipMode && snapshot.role == DeviceRole.CONTROLLER && isControllerUnlocked && !isSetupNeeded) {
+        PipLiveFeedOverlay(
+            liveState = controllerLive,
+            preferredKind = pipPreferredKind
+        )
+        return
+    }
 
     if (isSetupNeeded) {
         Scaffold(
@@ -149,6 +304,38 @@ fun PulseLinkApp() {
                 modifier = Modifier.padding(innerPadding)
             )
         }
+    } else if (snapshot.role == DeviceRole.CONTROLLER &&
+        snapshot.controllerSecurity.appLockEnabled &&
+        !isControllerUnlocked
+    ) {
+        ControllerLockOverlay(
+            hasCustomPasscode = snapshot.controllerSecurity.hasCustomPasscode,
+            canUseDeviceLock = ControllerAuthGate.canUseDeviceLock(context),
+            onTriggerBiometric = { onErr ->
+                if (activity != null) {
+                    ControllerAuthGate.promptDeviceUnlock(
+                        activity = activity,
+                        title = "Unlock PulseLink Controller",
+                        subtitle = "Verify biometric or device credential",
+                        onSuccess = { isControllerUnlocked = true },
+                        onError = onErr
+                    )
+                } else {
+                    onErr("Biometric prompt unavailable")
+                }
+            },
+            onVerifyPasscode = { pin ->
+                if (viewModel.verifyControllerPasscode(pin)) {
+                    isControllerUnlocked = true
+                    true
+                } else {
+                    false
+                }
+            },
+            onFallbackSkipIfNoLock = {
+                isControllerUnlocked = true
+            }
+        )
     } else {
         if (selectedTab == PulseTab.TIMELINE) {
             BackHandler {
@@ -199,6 +386,14 @@ fun PulseLinkApp() {
                             )
                         },
                         actions = {
+                            if (snapshot.role == DeviceRole.CONTROLLER && snapshot.controllerSecurity.appLockEnabled) {
+                                IconButton(
+                                    onClick = { isControllerUnlocked = false },
+                                    modifier = Modifier.testTag("btn_lock_controller")
+                                ) {
+                                    Icon(Icons.Rounded.Lock, contentDescription = "Lock Controller Dashboard")
+                                }
+                            }
                             FilledTonalButton(
                                 onClick = { showSavedDevicesDialog = true },
                                 modifier = Modifier
@@ -276,6 +471,9 @@ fun PulseLinkApp() {
                                         localNetwork = localNetwork,
                                         commands = controllerCommands,
                                         customMacros = snapshot.customMacros,
+                                        geofence = snapshot.geofence,
+                                        controllerSecurity = snapshot.controllerSecurity,
+                                        onVerifyPasscode = viewModel::verifyControllerPasscode,
                                         onSendCommand = viewModel::sendRemoteCommand,
                                         onStartLiveStream = viewModel::startLiveStream,
                                         onStopLiveStream = viewModel::stopLiveStream,
@@ -289,23 +487,67 @@ fun PulseLinkApp() {
                                         onSelectGuardLens = viewModel::selectGuardLens,
                                         onSelectGuardSensitivity = viewModel::selectGuardSensitivity,
                                         onToggleGuardSiren = viewModel::toggleGuardSiren,
+                                        onToggleGuardNightFlash = viewModel::toggleGuardNightFlash,
+                                        onSetGeofenceHere = viewModel::setGeofenceHere,
+                                        onToggleGeofence = viewModel::toggleGeofenceEnabled,
+                                        onSelectGeofenceRadius = viewModel::updateGeofenceRadius,
+                                        onCycleGeofenceAutoPoll = viewModel::cycleGeofenceAutoPoll,
+                                        onToggleIntruderWatch = viewModel::toggleIntruderWatch,
+                                        onUpdateIntruderWatchOptions = viewModel::updateIntruderWatchOptions,
+                                        onFetchRemoteApps = viewModel::fetchRemoteApps,
+                                        onLaunchRemoteApp = viewModel::launchRemoteApp,
+                                        onSendNoteDrop = viewModel::sendEncryptedNoteDrop,
+                                        onSendFileDrop = viewModel::sendEncryptedFileDrop,
                                         onDismissNotification = viewModel::dismissMirroredNotification,
                                         onClearNotifications = viewModel::clearMirroredNotifications,
                                         onRunMacro = viewModel::runMacro,
                                         onSaveCustomMacro = viewModel::saveCustomMacro,
                                         onDeleteCustomMacro = viewModel::deleteCustomMacro,
                                         onRunCustomMacro = viewModel::runCustomMacro,
-                                        onForceReconnect = viewModel::forceReconnect
+                                        onStartScreenMirror = viewModel::startScreenMirror,
+                                        onStopScreenMirror = viewModel::stopScreenMirror,
+                                        onToggleScreenQuality = viewModel::toggleScreenQuality,
+                                        onSendRemoteTouch = viewModel::sendRemoteTouch,
+                                        onSendRemoteSwipe = viewModel::sendRemoteSwipe,
+                                        onForceReconnect = viewModel::forceReconnect,
+                                        savedTargets = snapshot.savedTargets,
+                                        smartRules = snapshot.smartRules,
+                                        telemetryAlertConfig = snapshot.telemetryAlertConfig,
+                                        onSelectTarget = viewModel::selectSavedTarget,
+                                        onBatchCommand = viewModel::sendBatchCommand,
+                                        onSaveSmartRule = viewModel::saveSmartRule,
+                                        onToggleSmartRule = viewModel::toggleSmartRule,
+                                        onDeleteSmartRule = viewModel::deleteSmartRule,
+                                        onSyncSmartRules = viewModel::syncSmartRulesToTarget,
+                                        onUpdateTelemetryAlertConfig = viewModel::updateTelemetryAlertConfig,
+                                        onDismissTelemetryAlert = viewModel::dismissTelemetryAlert,
+                                        onSendRemoteTypeText = viewModel::sendRemoteTypeText,
+                                        onSendRemoteKey = viewModel::sendRemoteKey,
+                                        onEnterScreenPip = if (pipSupported) ({ onEnterPip(PipFeedKind.SCREEN) }) else null,
+                                        onEnterCameraPip = if (pipSupported) ({ onEnterPip(PipFeedKind.CAMERA) }) else null
                                     )
                                 } else {
                                     TargetDashboardScreen(
                                         identity = snapshot.targetIdentity,
+                                        automationRules = snapshot.targetAutomationRules,
+                                        intruderWatch = snapshot.intruderWatch,
                                         serviceRuntime = targetServiceRuntime,
                                         onForceReconnect = viewModel::forceReconnect,
                                         onUpdateTargetIdentity = viewModel::updateTargetIdentity,
                                         onRegenerateIdentity = viewModel::regenerateTargetIdentity,
                                         onToggleNotifOtpOnly = viewModel::setTargetNotifOtpOnly,
-                                        onOpenTermuxGuide = { showTermuxDialog = true }
+                                        onUpdateAutomationRules = viewModel::updateTargetAutomationRules,
+                                        onToggleIntruderWatch = viewModel::toggleTargetIntruderWatchLocal,
+                                        onSendTargetNoteDrop = viewModel::sendTargetNoteDrop,
+                                        onSendTargetFileDrop = viewModel::sendTargetFileDrop,
+                                        onOpenTermuxGuide = { showTermuxDialog = true },
+                                        smartRules = snapshot.smartRules,
+                                        onSaveSmartRule = viewModel::saveSmartRule,
+                                        onToggleSmartRule = viewModel::toggleSmartRule,
+                                        onDeleteSmartRule = viewModel::deleteSmartRule,
+                                        onApplySmartRulesLocally = viewModel::syncSmartRulesToTarget,
+                                        pendingScreenCastQuality = pendingScreenCastQuality,
+                                        onConsumeScreenCastRequest = onConsumeScreenCastRequest
                                     )
                                 }
                             }
@@ -317,8 +559,21 @@ fun PulseLinkApp() {
                                     onToggleAutoReconnect = viewModel::setAutoReconnect,
                                     onForceReconnect = viewModel::forceReconnect,
                                     onUpdateCustomBrokerUrl = viewModel::updateCustomBrokerUrl,
+                                    onUpdateControllerSecurity = viewModel::updateControllerSecurity,
+                                    onSetControllerPasscode = viewModel::setControllerPasscode,
+                                    onClearControllerPasscode = viewModel::clearControllerPasscode,
+                                    onRotateTargetPin = viewModel::rotateTargetSecretPin,
+                                    onOpenEncryptedBackup = { showBackupDialog = true },
                                     onOpenTermuxGuide = { showTermuxDialog = true },
-                                    onResetOrUnpair = viewModel::resetAllPairings
+                                    onResetOrUnpair = viewModel::resetAllPairings,
+                                    cloudUser = cloudUser,
+                                    cloudVaultMeta = cloudVaultMeta,
+                                    cloudBusy = cloudBusy,
+                                    onCloudSignIn = { viewModel.signInCloud(context) },
+                                    onCloudSignOut = { viewModel.signOutCloud(context) },
+                                    onUploadCloudVault = viewModel::uploadCloudVault,
+                                    onRestoreCloudVault = viewModel::restoreCloudVault,
+                                    onDeleteCloudVault = viewModel::deleteCloudVault
                                 )
                             }
                         }
@@ -336,9 +591,18 @@ fun PulseLinkApp() {
             onRemoveTarget = viewModel::removeSavedTarget,
             onPairSecondPhone = viewModel::switchToPairNewScreen,
             onSwitchToTargetMode = viewModel::activateTargetMode,
+            onOpenEncryptedBackup = { showBackupDialog = true },
             onOpenTermuxGuide = { showTermuxDialog = true },
             onResetAll = viewModel::resetAllPairings,
             onDismiss = { showSavedDevicesDialog = false }
+        )
+    }
+
+    if (showBackupDialog) {
+        EncryptedBackupDialog(
+            onExportBackup = viewModel::exportEncryptedBackup,
+            onImportBackup = viewModel::importEncryptedBackup,
+            onDismiss = { showBackupDialog = false }
         )
     }
 
@@ -355,3 +619,171 @@ fun PulseLinkApp() {
         )
     }
 }
+
+@Composable
+private fun ControllerLockOverlay(
+    hasCustomPasscode: Boolean,
+    canUseDeviceLock: Boolean,
+    onTriggerBiometric: ((String) -> Unit) -> Unit,
+    onVerifyPasscode: (String) -> Boolean,
+    onFallbackSkipIfNoLock: () -> Unit
+) {
+    var pinDraft by remember { mutableStateOf("") }
+    var authError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(canUseDeviceLock) {
+        if (canUseDeviceLock) {
+            onTriggerBiometric { err -> authError = err }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Card(
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+            modifier = Modifier.widthIn(max = 420.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(42.dp)
+                )
+                Text("Controller Locked", style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    text = "Verify biometric, device lock, or App Lock PIN to access paired targets.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (canUseDeviceLock) {
+                    Button(
+                        onClick = { onTriggerBiometric { err -> authError = err } },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_biometric_unlock")
+                    ) {
+                        Icon(Icons.Rounded.Fingerprint, contentDescription = null)
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text("Unlock with Biometric")
+                    }
+                }
+
+                if (hasCustomPasscode) {
+                    OutlinedTextField(
+                        value = pinDraft,
+                        onValueChange = {
+                            pinDraft = it.take(16)
+                            authError = null
+                        },
+                        label = { Text("App Lock PIN") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_unlock_passcode")
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            if (!onVerifyPasscode(pinDraft)) {
+                                authError = "Incorrect App Lock PIN"
+                            }
+                        },
+                        enabled = pinDraft.length >= 4,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_unlock_passcode")
+                    ) {
+                        Text("Unlock with PIN")
+                    }
+                }
+
+                if (!canUseDeviceLock && !hasCustomPasscode) {
+                    Text(
+                        text = "No device screen lock or App PIN is configured.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = onFallbackSkipIfNoLock,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                    ) {
+                        Text("Continue to Dashboard")
+                    }
+                }
+
+                authError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CrimsonAlert
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PipLiveFeedOverlay(
+    liveState: ControllerLiveState,
+    preferredKind: PipFeedKind
+) {
+    val screenFrame = liveState.latestScreenFrame
+    val camFrame = liveState.latestStreamFrame
+    val useScreen = (preferredKind == PipFeedKind.SCREEN && screenFrame != null) || camFrame == null
+    val bytes = if (useScreen) screenFrame?.jpegBytes else camFrame?.jpegBytes
+    val bitmap = remember(useScreen, screenFrame?.seq, camFrame?.seq) {
+        bytes?.let { runCatching { BitmapFactory.decodeByteArray(it, 0, it.size) }.getOrNull() }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+        contentAlignment = Alignment.Center
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = if (useScreen) "PiP remote display stream" else "PiP live camera stream",
+                contentScale = if (useScreen) ContentScale.Fit else ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Text(
+                text = if (useScreen) "Waiting for Display Mirror..." else "Waiting for Camera Feed...",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White
+            )
+        }
+        Text(
+            text = if (useScreen) "DISPLAY LIVE" else "CAM LIVE",
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(8.dp)
+                .background(CrimsonAlert.copy(alpha = 0.85f), RoundedCornerShape(6.dp))
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+        )
+    }
+}
+

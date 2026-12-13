@@ -7,13 +7,22 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.example.model.AutomationThenAction
+import com.example.model.AutomationTrigger
+import com.example.model.BackupImportSummary
+import com.example.model.ControllerSecurityConfig
 import com.example.model.CustomMacro
 import com.example.model.CustomMacroStep
 import com.example.model.DeviceRole
+import com.example.model.GeofenceConfig
+import com.example.model.IntruderWatchConfig
 import com.example.model.PersistentStoreSnapshot
 import com.example.model.RemoteAction
 import com.example.model.SavedTargetDevice
+import com.example.model.SmartAutomationRule
+import com.example.model.TargetAutomationRules
 import com.example.model.TargetLocalIdentity
+import com.example.model.TelemetryAlertConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -117,6 +126,40 @@ class PairingStore(context: Context) {
         val snap = readSnapshotLocked()
         _snapshot.value = snap
         snap.targetIdentity
+    }
+
+    fun updateTargetSecretPin(newPin: String): Result<TargetLocalIdentity> = synchronized(this) {
+        val cleanPin = newPin.trim()
+        if (cleanPin.length < MIN_PIN_LENGTH || cleanPin.length > 64 || cleanPin.any { it.isISOControl() }) {
+            return Result.failure(IllegalArgumentException("Rotated Secret_PIN must be $MIN_PIN_LENGTH–64 valid characters."))
+        }
+        prefs.edit()
+            .putString(KEY_TARGET_SECRET_PIN, encryptValue(cleanPin))
+            .commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        Result.success(snap.targetIdentity)
+    }
+
+    fun updateSavedTargetSecretPin(deviceId: String, newPin: String): Result<SavedTargetDevice> = synchronized(this) {
+        val cleanId = sanitizeDeviceId(deviceId)
+        val cleanPin = newPin.trim()
+        if (cleanPin.length < MIN_PIN_LENGTH || cleanPin.length > 64) {
+            return Result.failure(IllegalArgumentException("New Secret_PIN must be at least $MIN_PIN_LENGTH characters."))
+        }
+        val list = readSavedTargetsLocked().toMutableList()
+        val idx = list.indexOfFirst { it.deviceId == cleanId }
+        if (idx < 0) {
+            return Result.failure(IllegalArgumentException("Saved target $cleanId not found."))
+        }
+        val updated = list[idx].copy(secretPin = cleanPin)
+        list[idx] = updated
+        prefs.edit()
+            .putString(KEY_SAVED_TARGETS_JSON, encryptValue(encodeSavedTargets(list)))
+            .commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        Result.success(updated)
     }
 
     fun activateTargetMode(armed: Boolean = true): PersistentStoreSnapshot = synchronized(this) {
@@ -282,6 +325,380 @@ class PairingStore(context: Context) {
         snap
     }
 
+    fun updateTargetAutomationRules(rules: TargetAutomationRules): PersistentStoreSnapshot = synchronized(this) {
+        val clean = rules.copy(
+            lowBatteryThresholdPct = rules.lowBatteryThresholdPct.coerceIn(5, 35),
+            nightStartHour = rules.nightStartHour.coerceIn(0, 23),
+            nightStartMinute = rules.nightStartMinute.coerceIn(0, 59),
+            nightEndHour = rules.nightEndHour.coerceIn(0, 23),
+            nightEndMinute = rules.nightEndMinute.coerceIn(0, 59)
+        )
+        val json = JSONObject().apply {
+            put("lowBatteryPanicEnabled", clean.lowBatteryPanicEnabled)
+            put("lowBatteryThresholdPct", clean.lowBatteryThresholdPct)
+            put("nightScheduleEnabled", clean.nightScheduleEnabled)
+            put("nightStartHour", clean.nightStartHour)
+            put("nightStartMinute", clean.nightStartMinute)
+            put("nightEndHour", clean.nightEndHour)
+            put("nightEndMinute", clean.nightEndMinute)
+            put("nightArmGuard", clean.nightArmGuard)
+            put("nightSilenceRinger", clean.nightSilenceRinger)
+        }.toString()
+        prefs.edit().putString(KEY_TARGET_RULES_JSON, json).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun updateGeofenceConfig(config: GeofenceConfig): PersistentStoreSnapshot = synchronized(this) {
+        val validCoords = config.centerLat.isFinite() && config.centerLon.isFinite() &&
+            config.centerLat in -90.0..90.0 && config.centerLon in -180.0..180.0
+        val clean = config.copy(
+            enabled = config.enabled && validCoords && !(config.centerLat == 0.0 && config.centerLon == 0.0),
+            centerLat = if (validCoords) config.centerLat else 0.0,
+            centerLon = if (validCoords) config.centerLon else 0.0,
+            radiusMeters = config.radiusMeters.coerceIn(50, 50_000),
+            autoPollMinutes = if (config.autoPollMinutes in listOf(0, 5, 15)) config.autoPollMinutes else 0
+        )
+        val json = JSONObject().apply {
+            put("enabled", clean.enabled)
+            put("centerLat", clean.centerLat)
+            put("centerLon", clean.centerLon)
+            put("radiusMeters", clean.radiusMeters)
+            put("autoPollMinutes", clean.autoPollMinutes)
+        }.toString()
+        prefs.edit().putString(KEY_GEOFENCE_JSON, json).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun updateIntruderWatchConfig(config: IntruderWatchConfig): PersistentStoreSnapshot = synchronized(this) {
+        val json = JSONObject().apply {
+            put("armed", config.armed)
+            put("watchCharger", config.watchCharger)
+            put("watchPickup", config.watchPickup)
+            put("captureFrontSnap", config.captureFrontSnap)
+            put("soundAlarm", config.soundAlarm)
+        }.toString()
+        prefs.edit().putString(KEY_INTRUDER_WATCH_JSON, json).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun updateControllerSecurityConfig(config: ControllerSecurityConfig): PersistentStoreSnapshot = synchronized(this) {
+        val json = JSONObject().apply {
+            put("appLockEnabled", config.appLockEnabled)
+            put("confirmSensitiveCommands", config.confirmSensitiveCommands)
+            put("passcodeHash", config.passcodeHash)
+            put("passcodeSalt", config.passcodeSalt)
+        }.toString()
+        prefs.edit().putString(KEY_CONTROLLER_SECURITY_JSON, encryptValue(json)).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun saveSmartRule(
+        name: String,
+        trigger: AutomationTrigger,
+        thresholdValue: Int,
+        scheduleWindow: String,
+        thenAction: AutomationThenAction,
+        cooldownMinutes: Int = 5
+    ): Result<SmartAutomationRule> = synchronized(this) {
+        val cleanName = name.trim().take(40)
+        if (cleanName.length < 2) {
+            return Result.failure(IllegalArgumentException("Rule name must be at least 2 characters."))
+        }
+        val cleanWindow = scheduleWindow.trim().take(16).ifBlank { "23:00-07:00" }
+        val rule = SmartAutomationRule(
+            id = "rule_${UUID.randomUUID().toString().replace("-", "").take(10)}",
+            name = cleanName,
+            enabled = true,
+            trigger = trigger,
+            thresholdValue = thresholdValue.coerceIn(5, 85),
+            scheduleWindow = cleanWindow,
+            thenAction = thenAction,
+            cooldownMinutes = cooldownMinutes.coerceIn(1, 180)
+        )
+        val updated = (listOf(rule) + readSmartRulesLocked()).take(20)
+        prefs.edit().putString(KEY_SMART_RULES_JSON, encodeSmartRules(updated)).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        Result.success(rule)
+    }
+
+    fun toggleSmartRule(ruleId: String): PersistentStoreSnapshot = synchronized(this) {
+        val updated = readSmartRulesLocked().map { rule ->
+            if (rule.id == ruleId) rule.copy(enabled = !rule.enabled) else rule
+        }
+        prefs.edit().putString(KEY_SMART_RULES_JSON, encodeSmartRules(updated)).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun deleteSmartRule(ruleId: String): PersistentStoreSnapshot = synchronized(this) {
+        val updated = readSmartRulesLocked().filterNot { it.id == ruleId }
+        prefs.edit().putString(KEY_SMART_RULES_JSON, encodeSmartRules(updated)).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun replaceSmartRulesFromRemote(rules: List<SmartAutomationRule>): PersistentStoreSnapshot = synchronized(this) {
+        val clean = rules.take(20).map { rule ->
+            rule.copy(
+                name = rule.name.trim().take(40).ifBlank { "Rule" },
+                thresholdValue = rule.thresholdValue.coerceIn(5, 85),
+                scheduleWindow = rule.scheduleWindow.trim().take(16).ifBlank { "23:00-07:00" },
+                cooldownMinutes = rule.cooldownMinutes.coerceIn(1, 180)
+            )
+        }
+        prefs.edit().putString(KEY_SMART_RULES_JSON, encodeSmartRules(clean)).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun updateTelemetryAlertConfig(config: TelemetryAlertConfig): PersistentStoreSnapshot = synchronized(this) {
+        val clean = config.copy(
+            thermalThresholdC = config.thermalThresholdC.coerceIn(32.0f, 65.0f),
+            lowBatteryThresholdPct = config.lowBatteryThresholdPct.coerceIn(5, 50)
+        )
+        val json = JSONObject().apply {
+            put("enabled", clean.enabled)
+            put("thermalThresholdC", clean.thermalThresholdC.toDouble())
+            put("lowBatteryThresholdPct", clean.lowBatteryThresholdPct)
+        }.toString()
+        prefs.edit().putString(KEY_TELEMETRY_ALERTS_JSON, json).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun setAppLockPasscode(passcode: String): Result<ControllerSecurityConfig> = synchronized(this) {
+        val clean = passcode.trim()
+        if (clean.length !in 4..16) {
+            return Result.failure(IllegalArgumentException("App Lock PIN must be 4–16 characters."))
+        }
+        val salt = BackupCrypto.generateSaltHex(16)
+        val hash = BackupCrypto.hashPasscode(clean, salt)
+        val current = readControllerSecurityLocked()
+        val updated = current.copy(appLockEnabled = true, passcodeHash = hash, passcodeSalt = salt)
+        updateControllerSecurityConfig(updated)
+        Result.success(updated)
+    }
+
+    fun clearAppLockPasscode(): PersistentStoreSnapshot = synchronized(this) {
+        val current = readControllerSecurityLocked()
+        updateControllerSecurityConfig(current.copy(passcodeHash = "", passcodeSalt = ""))
+    }
+
+    fun verifyAppLockPasscode(passcode: String): Boolean = synchronized(this) {
+        val current = readControllerSecurityLocked()
+        if (!current.hasCustomPasscode) return false
+        BackupCrypto.verifyPasscode(passcode.trim(), current.passcodeSalt, current.passcodeHash)
+    }
+
+    fun exportEncryptedBackup(passphrase: String): Result<String> = synchronized(this) {
+        val snap = readSnapshotLocked()
+        val targetsArr = JSONArray()
+        snap.savedTargets.forEach { t ->
+            targetsArr.put(
+                JSONObject().apply {
+                    put("deviceId", t.deviceId)
+                    put("secretPin", t.secretPin)
+                    put("displayName", t.displayName)
+                    put("addedAtMs", t.addedAtMs)
+                }
+            )
+        }
+        val macrosArr = JSONArray()
+        snap.customMacros.forEach { m ->
+            val stepsArr = JSONArray()
+            m.steps.forEach { s ->
+                stepsArr.put(
+                    JSONObject().apply {
+                        put("action", s.action.name)
+                        put("payload", s.payload)
+                    }
+                )
+            }
+            macrosArr.put(
+                JSONObject().apply {
+                    put("id", m.id)
+                    put("name", m.name)
+                    put("steps", stepsArr)
+                }
+            )
+        }
+        val rulesArr = JSONArray()
+        snap.smartRules.take(20).forEach { r ->
+            rulesArr.put(
+                JSONObject().apply {
+                    put("id", r.id)
+                    put("name", r.name)
+                    put("enabled", r.enabled)
+                    put("trigger", r.trigger.name)
+                    put("thresholdValue", r.thresholdValue)
+                    put("scheduleWindow", r.scheduleWindow)
+                    put("thenAction", r.thenAction.name)
+                    put("cooldownMinutes", r.cooldownMinutes)
+                }
+            )
+        }
+        val payloadJson = JSONObject().apply {
+            put("format", "pulselink-backup-v1")
+            put("exportedAtMs", System.currentTimeMillis())
+            put("activeTargetId", snap.activeTargetId)
+            put("customBrokerUrl", snap.customBrokerUrl)
+            put("targets", targetsArr)
+            put("macros", macrosArr)
+            put("smartRules", rulesArr)
+        }.toString()
+        return@synchronized BackupCrypto.encryptJsonPayload(payloadJson, passphrase)
+    }
+
+    fun importEncryptedBackup(rawEnvelope: String, passphrase: String): Result<BackupImportSummary> = synchronized(this) {
+        val decrypted = BackupCrypto.decryptJsonPayload(rawEnvelope, passphrase)
+            .getOrElse { return@synchronized Result.failure(it) }
+
+        val obj = runCatching { JSONObject(decrypted) }.getOrNull()
+            ?: return@synchronized Result.failure(IllegalArgumentException("Decrypted backup is not valid JSON."))
+
+        val existingTargets = readSavedTargetsLocked().toMutableList()
+        val importedTargetsArr = obj.optJSONArray("targets") ?: JSONArray()
+        var importedTargetCount = 0
+        for (i in 0 until minOf(importedTargetsArr.length(), 25)) {
+            val item = importedTargetsArr.optJSONObject(i) ?: continue
+            val cleanId = sanitizeDeviceId(item.optString("deviceId", item.optString("id")))
+            val cleanPin = item.optString("secretPin", item.optString("pin")).trim()
+            val cleanName = item.optString("displayName", cleanId).trim().take(48).ifBlank { cleanId }
+            if (cleanId.length >= 4 && cleanPin.length >= MIN_PIN_LENGTH) {
+                val entry = SavedTargetDevice(
+                    deviceId = cleanId,
+                    secretPin = cleanPin,
+                    displayName = cleanName,
+                    addedAtMs = item.optLong("addedAtMs", System.currentTimeMillis())
+                )
+                val existingIdx = existingTargets.indexOfFirst { it.deviceId == cleanId }
+                if (existingIdx >= 0) {
+                    existingTargets[existingIdx] = entry
+                } else {
+                    existingTargets.add(0, entry)
+                }
+                importedTargetCount++
+            }
+        }
+
+        val existingMacros = readCustomMacrosLocked().toMutableList()
+        val importedMacrosArr = obj.optJSONArray("macros") ?: JSONArray()
+        var importedMacroCount = 0
+        for (i in 0 until minOf(importedMacrosArr.length(), 20)) {
+            val mObj = importedMacrosArr.optJSONObject(i) ?: continue
+            val name = mObj.optString("name").trim().take(32)
+            if (name.length < 2) continue
+            val stepsArr = mObj.optJSONArray("steps") ?: continue
+            val steps = buildList {
+                for (j in 0 until minOf(stepsArr.length(), 6)) {
+                    val sObj = stepsArr.optJSONObject(j) ?: continue
+                    val action = RemoteAction.entries.firstOrNull {
+                        it.name.equals(sObj.optString("action").trim(), ignoreCase = true)
+                    } ?: continue
+                    add(CustomMacroStep(action = action, payload = sObj.optString("payload", "").trim().take(240)))
+                }
+            }
+            if (steps.isEmpty()) continue
+            val id = sanitizeDeviceId(mObj.optString("id")).ifBlank {
+                "macro_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+            }
+            val macro = CustomMacro(id = id, name = name, steps = steps)
+            val existingIdx = existingMacros.indexOfFirst { it.id == id || it.name.equals(name, ignoreCase = true) }
+            if (existingIdx >= 0) {
+                existingMacros[existingIdx] = macro
+            } else {
+                existingMacros.add(0, macro)
+            }
+            importedMacroCount++
+        }
+
+        val existingRules = readSmartRulesLocked().toMutableList()
+        val importedRulesArr = obj.optJSONArray("smartRules") ?: JSONArray()
+        var importedRuleCount = 0
+        for (i in 0 until minOf(importedRulesArr.length(), 20)) {
+            val rObj = importedRulesArr.optJSONObject(i) ?: continue
+            val name = rObj.optString("name").trim().take(40)
+            if (name.length < 2) continue
+            val id = sanitizeDeviceId(rObj.optString("id")).ifBlank {
+                "rule_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+            }
+            val rule = SmartAutomationRule(
+                id = id,
+                name = name,
+                enabled = rObj.optBoolean("enabled", true),
+                trigger = AutomationTrigger.fromRaw(rObj.optString("trigger")),
+                thresholdValue = rObj.optInt("thresholdValue", 15).coerceIn(5, 85),
+                scheduleWindow = rObj.optString("scheduleWindow", "23:00-07:00").trim().take(16).ifBlank { "23:00-07:00" },
+                thenAction = AutomationThenAction.fromRaw(rObj.optString("thenAction")),
+                cooldownMinutes = rObj.optInt("cooldownMinutes", 5).coerceIn(1, 180)
+            )
+            val existingIdx = existingRules.indexOfFirst { it.id == id || it.name.equals(name, ignoreCase = true) }
+            if (existingIdx >= 0) {
+                existingRules[existingIdx] = rule
+            } else {
+                existingRules.add(0, rule)
+            }
+            importedRuleCount++
+        }
+
+        val rawBroker = obj.optString("customBrokerUrl", "").trim()
+        val safeBroker = if (rawBroker.isNotEmpty()) normalizeWssBrokerUrl(rawBroker) else null
+
+        if (importedTargetCount == 0 && importedMacroCount == 0 && importedRuleCount == 0 && safeBroker == null) {
+            return@synchronized Result.failure(IllegalArgumentException("No valid devices, macros, rules, or broker URL found in backup."))
+        }
+
+        val finalTargets = existingTargets.take(25)
+        val finalMacros = existingMacros.take(20)
+        val finalRules = existingRules.take(20)
+        val requestedActive = sanitizeDeviceId(obj.optString("activeTargetId"))
+        val currentActive = prefs.getString(KEY_ACTIVE_TARGET_ID, "").orEmpty()
+        val nextActive = when {
+            requestedActive.isNotBlank() && finalTargets.any { it.deviceId == requestedActive } -> requestedActive
+            currentActive.isNotBlank() && finalTargets.any { it.deviceId == currentActive } -> currentActive
+            else -> finalTargets.firstOrNull()?.deviceId.orEmpty()
+        }
+
+        val editor = prefs.edit()
+            .putString(KEY_SAVED_TARGETS_JSON, encryptValue(encodeSavedTargets(finalTargets)))
+            .putString(KEY_CUSTOM_MACROS_JSON, encryptValue(encodeCustomMacros(finalMacros)))
+            .putString(KEY_SMART_RULES_JSON, encodeSmartRules(finalRules))
+        if (nextActive.isNotBlank()) {
+            editor.putString(KEY_ACTIVE_TARGET_ID, nextActive)
+            if (prefs.getString(KEY_ROLE, DeviceRole.UNSET.name) == DeviceRole.UNSET.name) {
+                editor.putString(KEY_ROLE, DeviceRole.CONTROLLER.name)
+            }
+        }
+        if (safeBroker != null) {
+            editor.putString(KEY_CUSTOM_BROKER_URL, safeBroker)
+        }
+        editor.commit()
+
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        Result.success(
+            BackupImportSummary(
+                importedTargets = importedTargetCount,
+                importedMacros = importedMacroCount,
+                updatedBroker = safeBroker != null,
+                importedRules = importedRuleCount
+            )
+        )
+    }
+
     private fun readSnapshotLocked(): PersistentStoreSnapshot {
         val savedTargets = readSavedTargetsLocked()
         val customMacros = readCustomMacrosLocked()
@@ -305,8 +722,143 @@ class PairingStore(context: Context) {
             autoReconnectEnabled = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
             bootRecoveryPending = prefs.getBoolean(KEY_BOOT_RECOVERY_PENDING, false),
             customMacros = customMacros,
-            customBrokerUrl = safeBroker
+            customBrokerUrl = safeBroker,
+            targetAutomationRules = readAutomationRulesLocked(),
+            geofence = readGeofenceLocked(),
+            intruderWatch = readIntruderWatchLocked(),
+            controllerSecurity = readControllerSecurityLocked(),
+            smartRules = readSmartRulesLocked(),
+            telemetryAlertConfig = readTelemetryAlertConfigLocked()
         )
+    }
+
+    private fun readSmartRulesLocked(): List<SmartAutomationRule> {
+        val raw = prefs.getString(KEY_SMART_RULES_JSON, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until minOf(arr.length(), 20)) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").trim()
+                    val name = obj.optString("name").trim().take(40)
+                    if (id.isBlank() || name.isBlank()) continue
+                    add(
+                        SmartAutomationRule(
+                            id = id,
+                            name = name,
+                            enabled = obj.optBoolean("enabled", true),
+                            trigger = AutomationTrigger.fromRaw(obj.optString("trigger")),
+                            thresholdValue = obj.optInt("thresholdValue", 15).coerceIn(5, 85),
+                            scheduleWindow = obj.optString("scheduleWindow", "23:00-07:00").trim().take(16).ifBlank { "23:00-07:00" },
+                            thenAction = AutomationThenAction.fromRaw(obj.optString("thenAction")),
+                            cooldownMinutes = obj.optInt("cooldownMinutes", 5).coerceIn(1, 180)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeSmartRules(list: List<SmartAutomationRule>): String {
+        val arr = JSONArray()
+        list.take(20).forEach { r ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", r.id)
+                    put("name", r.name)
+                    put("enabled", r.enabled)
+                    put("trigger", r.trigger.name)
+                    put("thresholdValue", r.thresholdValue)
+                    put("scheduleWindow", r.scheduleWindow)
+                    put("thenAction", r.thenAction.name)
+                    put("cooldownMinutes", r.cooldownMinutes)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun readTelemetryAlertConfigLocked(): TelemetryAlertConfig {
+        val raw = prefs.getString(KEY_TELEMETRY_ALERTS_JSON, null).orEmpty()
+        if (raw.isBlank()) return TelemetryAlertConfig()
+        return runCatching {
+            val obj = JSONObject(raw)
+            TelemetryAlertConfig(
+                enabled = obj.optBoolean("enabled", true),
+                thermalThresholdC = obj.optDouble("thermalThresholdC", 42.0).toFloat().coerceIn(32.0f, 65.0f),
+                lowBatteryThresholdPct = obj.optInt("lowBatteryThresholdPct", 15).coerceIn(5, 50)
+            )
+        }.getOrDefault(TelemetryAlertConfig())
+    }
+
+    private fun readAutomationRulesLocked(): TargetAutomationRules {
+        val raw = prefs.getString(KEY_TARGET_RULES_JSON, null).orEmpty()
+        if (raw.isBlank()) return TargetAutomationRules()
+        return runCatching {
+            val obj = JSONObject(raw)
+            TargetAutomationRules(
+                lowBatteryPanicEnabled = obj.optBoolean("lowBatteryPanicEnabled", true),
+                lowBatteryThresholdPct = obj.optInt("lowBatteryThresholdPct", 15).coerceIn(5, 35),
+                nightScheduleEnabled = obj.optBoolean("nightScheduleEnabled", false),
+                nightStartHour = obj.optInt("nightStartHour", 23).coerceIn(0, 23),
+                nightStartMinute = obj.optInt("nightStartMinute", 0).coerceIn(0, 59),
+                nightEndHour = obj.optInt("nightEndHour", 7).coerceIn(0, 23),
+                nightEndMinute = obj.optInt("nightEndMinute", 0).coerceIn(0, 59),
+                nightArmGuard = obj.optBoolean("nightArmGuard", true),
+                nightSilenceRinger = obj.optBoolean("nightSilenceRinger", true)
+            )
+        }.getOrDefault(TargetAutomationRules())
+    }
+
+    private fun readGeofenceLocked(): GeofenceConfig {
+        val raw = prefs.getString(KEY_GEOFENCE_JSON, null).orEmpty()
+        if (raw.isBlank()) return GeofenceConfig()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val lat = obj.optDouble("centerLat", 0.0)
+            val lon = obj.optDouble("centerLon", 0.0)
+            val valid = lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0 &&
+                !(lat == 0.0 && lon == 0.0)
+            val poll = obj.optInt("autoPollMinutes", 0)
+            GeofenceConfig(
+                enabled = obj.optBoolean("enabled", false) && valid,
+                centerLat = if (valid) lat else 0.0,
+                centerLon = if (valid) lon else 0.0,
+                radiusMeters = obj.optInt("radiusMeters", 500).coerceIn(50, 50_000),
+                autoPollMinutes = if (poll in listOf(0, 5, 15)) poll else 0
+            )
+        }.getOrDefault(GeofenceConfig())
+    }
+
+    private fun readIntruderWatchLocked(): IntruderWatchConfig {
+        val raw = prefs.getString(KEY_INTRUDER_WATCH_JSON, null).orEmpty()
+        if (raw.isBlank()) return IntruderWatchConfig()
+        return runCatching {
+            val obj = JSONObject(raw)
+            IntruderWatchConfig(
+                armed = obj.optBoolean("armed", false),
+                watchCharger = obj.optBoolean("watchCharger", true),
+                watchPickup = obj.optBoolean("watchPickup", true),
+                captureFrontSnap = obj.optBoolean("captureFrontSnap", true),
+                soundAlarm = obj.optBoolean("soundAlarm", false)
+            )
+        }.getOrDefault(IntruderWatchConfig())
+    }
+
+    private fun readControllerSecurityLocked(): ControllerSecurityConfig {
+        val stored = prefs.getString(KEY_CONTROLLER_SECURITY_JSON, null).orEmpty()
+        val raw = decryptValue(stored)
+        if (raw.isBlank()) return ControllerSecurityConfig()
+        return runCatching {
+            val obj = JSONObject(raw)
+            ControllerSecurityConfig(
+                appLockEnabled = obj.optBoolean("appLockEnabled", false),
+                confirmSensitiveCommands = obj.optBoolean("confirmSensitiveCommands", true),
+                passcodeHash = obj.optString("passcodeHash", ""),
+                passcodeSalt = obj.optString("passcodeSalt", "")
+            )
+        }.getOrDefault(ControllerSecurityConfig())
     }
 
     private fun readSavedTargetsLocked(): List<SavedTargetDevice> {
@@ -482,6 +1034,12 @@ class PairingStore(context: Context) {
         private const val KEY_CUSTOM_MACROS_JSON = "custom_macros_json"
         private const val KEY_TARGET_NOTIF_OTP_ONLY = "target_notif_otp_only"
         private const val KEY_CUSTOM_BROKER_URL = "custom_broker_url"
+        private const val KEY_TARGET_RULES_JSON = "target_automation_rules_json"
+        private const val KEY_GEOFENCE_JSON = "geofence_config_json"
+        private const val KEY_INTRUDER_WATCH_JSON = "intruder_watch_config_json"
+        private const val KEY_CONTROLLER_SECURITY_JSON = "controller_security_config_json"
+        private const val KEY_SMART_RULES_JSON = "smart_rules_json"
+        private const val KEY_TELEMETRY_ALERTS_JSON = "telemetry_alerts_json"
 
         fun sanitizeDeviceId(raw: String): String {
             return raw.trim()

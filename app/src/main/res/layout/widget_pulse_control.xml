@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg"
+    android:orientation="vertical"
+    android:padding="12dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/widget_target_name"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="PulseLink"
+            android:textColor="#EEF4FF"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/widget_status_text"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="Ready"
+            android:textColor="#22D3EE"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/widget_sub_label"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:layout_marginBottom="8dp"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:text="One-tap signed MQTT actions"
+        android:textColor="#8EA0BD"
+        android:textSize="11sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/widget_btn_ring"
+            style="?android:attr/buttonBarButtonStyle"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="3dp"
+            android:layout_weight="1"
+            android:backgroundTint="#1E293B"
+            android:paddingHorizontal="4dp"
+            android:text="Ring"
+            android:textAllCaps="false"
+            android:textColor="#FDA4AF"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/widget_btn_torch"
+            style="?android:attr/buttonBarButtonStyle"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="3dp"
+            android:layout_weight="1"
+            android:backgroundTint="#1E293B"
+            android:paddingHorizontal="4dp"
+            android:text="Torch"
+            android:textAllCaps="false"
+            android:textColor="#FCD34D"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/widget_btn_locate"
+            style="?android:attr/buttonBarButtonStyle"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="3dp"
+            android:layout_weight="1"
+            android:backgroundTint="#1E293B"
+            android:paddingHorizontal="4dp"
+            android:text="Locate"
+            android:textAllCaps="false"
+            android:textColor="#67E8F9"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/widget_btn_lock"
+            style="?android:attr/buttonBarButtonStyle"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="3dp"
+            android:layout_weight="1"
+            android:backgroundTint="#1E293B"
+            android:paddingHorizontal="4dp"
+            android:text="Lock"
+            android:textAllCaps="false"
+            android:textColor="#C4B5FD"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/widget_btn_open"
+            style="?android:attr/buttonBarButtonStyle"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_weight="1"
+            android:backgroundTint="#22D3EE"
+            android:paddingHorizontal="4dp"
+            android:text="Open"
+            android:textAllCaps="false"
+            android:textColor="#06131C"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+</LinearLayout>

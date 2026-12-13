@@ -19,6 +19,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
@@ -50,6 +51,7 @@ fun SavedDevicesManagerDialog(
     onRemoveTarget: (String) -> Unit,
     onPairSecondPhone: () -> Unit,
     onSwitchToTargetMode: () -> Unit,
+    onOpenEncryptedBackup: () -> Unit,
     onOpenTermuxGuide: () -> Unit,
     onResetAll: () -> Unit,
     onDismiss: () -> Unit
@@ -204,6 +206,21 @@ fun SavedDevicesManagerDialog(
                         Spacer(modifier = Modifier.size(6.dp))
                         Text("Termux")
                     }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onOpenEncryptedBackup()
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("btn_open_encrypted_backup")
+                ) {
+                    Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Text("Encrypted Backup / Transfer")
                 }
 
                 if (savedTargets.isNotEmpty()) {

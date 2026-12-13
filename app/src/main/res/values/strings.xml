@@ -1,11 +1,13 @@
 <resources>
     <string name="app_name">PulseLink</string>
     <string name="accessibility_service_label">PulseLink Remote Navigation</string>
-    <string name="accessibility_service_description">Allows your paired Controller device to trigger Back, Home, Recents, Notifications, and Screen Lock remotely after one-time pairing.</string>
+    <string name="accessibility_service_description">Allows your paired Controller device to trigger Back, Home, Recents, Notifications, Screen Lock, and remote touch/swipe gestures after one-time pairing.</string>
     <string name="notification_listener_label">PulseLink Notification Mirror</string>
     <string name="notification_listener_description">Mirrors incoming notifications and verification codes to your paired Controller device when armed.</string>
     <string name="notification_channel_name">PulseLink Background Listener</string>
     <string name="notification_channel_description">Silent persistent connection keeping your paired Target phone reachable over MQTT across network drops and reboots.</string>
+    <string name="screen_cast_channel_name">PulseLink Live Display Share</string>
+    <string name="screen_cast_channel_description">Active notification shown while sharing this device screen with your paired Controller.</string>
     <string name="nav_remote">Control</string>
     <string name="nav_target">Target</string>
     <string name="nav_timeline">Timeline</string>
@@ -15,4 +17,6 @@
     <string name="role_target_desc">Generate a permanent Device_ID &amp; Secret_PIN (or set custom ones) and stay armed forever over MQTT WebSockets.</string>
     <string name="unpair_confirm_title">Unpair Saved Device?</string>
     <string name="unpair_confirm_body">This removes the saved Device_ID and Secret_PIN from local storage. You can pair again anytime.</string>
+    <string name="widget_name">PulseLink Quick Control</string>
+    <string name="widget_desc">Trigger Ring, Torch, Locate, or Lock on your active Target phone in one tap.</string>
 </resources>

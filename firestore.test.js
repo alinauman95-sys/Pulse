@@ -275,3 +275,82 @@ test("Commands and Events enforce PAIRED parent, valid actions, terminal ACKED l
     pairingRef.collection("events").where("ownerUid", "==", ALICE_UID).get()
   );
 });
+
+test("Cloud Vault enforces user ownership, schema validation, immutable createdAt, and rejects unauth or cross-user access", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+
+  const created = new Date(Date.now() - 4000);
+  const validVault = {
+    userId: ALICE_UID,
+    encryptedEnvelope: "PLBACKUP1:eyJ2IjoxLCJrZGYiOiJQQktERjItU0hBMjU2In0=",
+    deviceCount: 2,
+    macroCount: 3,
+    ruleCount: 4,
+    updatedLabel: "2 devices • 3 macros • 4 rules",
+    createdAt: created,
+    updatedAt: created,
+  };
+
+  const aliceVaultRef = aliceDb.collection("users").doc(ALICE_UID).collection("vault").doc("default");
+  const bobAsAliceRef = bobDb.collection("users").doc(ALICE_UID).collection("vault").doc("default");
+
+  // Unauthenticated cannot read or write vault
+  await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("vault").doc("default").get());
+  await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("vault").doc("default").set(validVault));
+
+  // Owner create & list succeed
+  await assertSucceeds(aliceVaultRef.set(validVault));
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("vault").get());
+
+  // Cross-user read/list/write denied
+  await assertFails(bobAsAliceRef.get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("vault").get());
+  await assertFails(
+    bobAsAliceRef.set({
+      ...validVault,
+      userId: BOB_UID,
+    })
+  );
+
+  // Partial update preserving createdAt & userId succeeds
+  await assertSucceeds(
+    aliceVaultRef.update({
+      encryptedEnvelope: "PLBACKUP1:eyJ2IjoxLCJ1cGRhdGVkIjp0cnVlfQ==",
+      deviceCount: 3,
+      macroCount: 4,
+      ruleCount: 5,
+      updatedLabel: "3 devices • 4 macros • 5 rules",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Shadow key, immutable createdAt mutation, future timestamp, and out-of-range counts fail
+  await assertFails(
+    aliceVaultRef.update({
+      ghostRole: "admin",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    aliceVaultRef.update({
+      createdAt: new Date(Date.now() - 500),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    aliceVaultRef.update({
+      updatedAt: new Date(Date.now() + 60000),
+    })
+  );
+  await assertFails(
+    aliceVaultRef.update({
+      deviceCount: 99,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Owner delete succeeds
+  await assertSucceeds(aliceVaultRef.delete());
+});

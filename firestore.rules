@@ -217,5 +217,50 @@ service cloud.firestore {
         allow delete: if isSignedIn() && isValidId(pairingId) && isValidId(eventId) && existing().ownerUid == request.auth.uid;
       }
     }
+
+    function isValidVaultSnapshot(data) {
+      return data.userId is string && isValidId(data.userId) &&
+             data.encryptedEnvelope is string && data.encryptedEnvelope.size() >= 16 && data.encryptedEnvelope.size() <= 262144 &&
+             data.deviceCount is int && data.deviceCount >= 0 && data.deviceCount <= 25 &&
+             data.macroCount is int && data.macroCount >= 0 && data.macroCount <= 30 &&
+             data.ruleCount is int && data.ruleCount >= 0 && data.ruleCount <= 20 &&
+             data.updatedLabel is string && data.updatedLabel.size() >= 1 && data.updatedLabel.size() <= 120 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/vault/{vaultId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(vaultId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && request.auth.uid == userId;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidId(vaultId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'userId', 'encryptedEnvelope', 'deviceCount', 'macroCount',
+                         'ruleCount', 'updatedLabel', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'encryptedEnvelope', 'deviceCount', 'macroCount',
+                         'ruleCount', 'updatedLabel', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidVaultSnapshot(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidId(vaultId) &&
+                       request.auth.uid == userId &&
+                       isValidVaultSnapshot(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'encryptedEnvelope', 'deviceCount', 'macroCount',
+                         'ruleCount', 'updatedLabel', 'updatedAt'
+                       ]);
+
+      allow delete: if isSignedIn() && isValidId(userId) && isValidId(vaultId) && request.auth.uid == userId;
+    }
   }
 }

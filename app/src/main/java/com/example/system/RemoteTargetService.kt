@@ -6,10 +6,16 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.net.ConnectivityManager
@@ -23,22 +29,31 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.data.BackupCrypto
 import com.example.data.PairingStore
+import com.example.model.AutomationThenAction
+import com.example.model.AutomationTrigger
 import com.example.model.CameraLensOption
 import com.example.model.CommandRecord
 import com.example.model.CommandStatus
 import com.example.model.ConnectionEventRecord
 import com.example.model.ConnectionEventType
 import com.example.model.DeviceRole
+import com.example.model.EncryptedDropEntry
 import com.example.model.GuardSensitivity
+import com.example.model.IntruderWatchConfig
 import com.example.model.MqttConnectionPhase
 import com.example.model.MqttLinkStatus
 import com.example.model.NetworkTransport
 import com.example.model.RemoteAction
+import com.example.model.RemoteScreenStatus
 import com.example.model.RemoteStreamStatus
+import com.example.model.RingerModeOption
+import com.example.model.SmartAutomationRule
 import com.example.model.StreamAudioState
 import com.example.model.StreamQuality
 import com.example.model.StreamVideoState
+import com.example.model.TargetTelemetrySnapshot
 import com.example.mqtt.CryptoAuth
 import com.example.mqtt.MqttTopicSubscription
 import com.example.mqtt.MqttWebSocketClient
@@ -57,8 +72,14 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.util.Calendar
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 data class TargetServiceRuntimeState(
     val running: Boolean = false,
@@ -74,7 +95,11 @@ data class TargetServiceRuntimeState(
     val streamStatusMessage: String = "",
     val guardArmed: Boolean = false,
     val guardLens: CameraLensOption = CameraLensOption.BACK,
-    val guardStatusMessage: String = ""
+    val guardStatusMessage: String = "",
+    val intruderWatchArmed: Boolean = false,
+    val intruderStatusMessage: String = "",
+    val receivedDrops: List<EncryptedDropEntry> = emptyList(),
+    val screenCasting: Boolean = false
 )
 
 class RemoteTargetService : Service() {
@@ -94,6 +119,19 @@ class RemoteTargetService : Service() {
     private var streamAutoStopJob: Job? = null
     private var deterrentJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var powerDisconnectReceiver: BroadcastReceiver? = null
+    private var smartPowerReceiver: BroadcastReceiver? = null
+    private var sensorManager: SensorManager? = null
+    private var pickupSensorListener: SensorEventListener? = null
+    @Volatile
+    private var intruderArmedSinceMs: Long = 0L
+    @Volatile
+    private var lastIntruderAlertMs: Long = 0L
+    private var lastAccelMagnitude: Float = 9.81f
+    private var consecutivePickupSpikes: Int = 0
+    @Volatile
+    private var lastObservedCharging: Boolean? = null
+    private val smartRuleCooldowns = ConcurrentHashMap<String, Long>()
 
     private var activeDeviceId: String = ""
     private var activeSecretPin: String = ""
@@ -106,9 +144,14 @@ class RemoteTargetService : Service() {
     private val processedIntercomIds = LinkedHashSet<String>()
     private val processedIntercomOrder = ArrayDeque<String>()
     private val commandDedupLock = Any()
+    @Volatile
+    private var lowBatteryPanicDispatched = false
+    private var nightScheduleAppliedWindowActive: Boolean? = null
+    private var nightScheduleAutoArmedGuard = false
 
     override fun onCreate() {
         super.onCreate()
+        activeServiceInstance = this
         store = PairingStore(applicationContext)
         inspector = TargetDeviceInspector(applicationContext)
         mqttClient = MqttWebSocketClient()
@@ -276,10 +319,11 @@ class RemoteTargetService : Service() {
             override fun startGuard(
                 lens: CameraLensOption,
                 sensitivity: GuardSensitivity,
-                sirenEnabled: Boolean
+                sirenEnabled: Boolean,
+                nightFlash: Boolean
             ): Pair<Boolean, String> {
                 runCatching { startForegroundWithGrantedTypes(fromBoot = false) }
-                return motionGuard.start(lens, sensitivity, sirenEnabled)
+                return motionGuard.start(lens, sensitivity, sirenEnabled, nightFlash)
             }
 
             override fun stopGuard(reason: String): Pair<Boolean, String> {
@@ -291,7 +335,94 @@ class RemoteTargetService : Service() {
             override fun setGuardTorch(enabled: Boolean): Boolean =
                 motionGuard.setTorchEnabled(enabled)
         }
-        executor = TargetCommandExecutor(applicationContext, inspector, streamController, guardController)
+        val intruderController = object : IntruderWatchController {
+            override fun getConfig(): IntruderWatchConfig = store.currentSnapshot().intruderWatch
+
+            override fun armWatch(config: IntruderWatchConfig): Pair<Boolean, String> {
+                val saved = config.copy(armed = true)
+                store.updateIntruderWatchConfig(saved)
+                applyIntruderWatchState(saved)
+                val modes = buildList {
+                    if (saved.watchCharger) add("Charger")
+                    if (saved.watchPickup) add("Pickup")
+                    if (saved.captureFrontSnap) add("FrontSnap")
+                    if (saved.soundAlarm) add("Alarm")
+                }.joinToString("+").ifBlank { "Standby" }
+                val msg = "Anti-Theft Watch armed ($modes)"
+                publishIntruderStatus(saved, msg)
+                return true to msg
+            }
+
+            override fun disarmWatch(reason: String): Pair<Boolean, String> {
+                val next = store.currentSnapshot().intruderWatch.copy(armed = false)
+                store.updateIntruderWatchConfig(next)
+                applyIntruderWatchState(next)
+                publishIntruderStatus(next, reason)
+                return true to reason
+            }
+        }
+        val screenCastController = object : ScreenCastController {
+            override fun isCasting(): Boolean = ScreenCastService.isStreaming()
+
+            override fun startMirror(quality: StreamQuality): Pair<Boolean, String> {
+                return if (ScreenCastService.isRunning()) {
+                    ScreenCastService.updateStreamingState(streaming = true, quality = quality)
+                    true to "Display mirror live (${quality.label})"
+                } else {
+                    postScreenConsentNotification(quality)
+                    val msg = "Tap 'Allow Screen Share' notification on Target phone"
+                    publishScreenStatusInternal(
+                        RemoteScreenStatus(
+                            videoState = StreamVideoState.STARTING,
+                            quality = quality,
+                            needsConsent = true,
+                            message = msg
+                        )
+                    )
+                    true to msg
+                }
+            }
+
+            override fun stopMirror(reason: String): Pair<Boolean, String> {
+                cancelScreenConsentPrompt(applicationContext)
+                return if (ScreenCastService.isRunning()) {
+                    ScreenCastService.stopCastIfRunning(reason)
+                    true to reason
+                } else {
+                    publishScreenStatusInternal(
+                        RemoteScreenStatus(
+                            videoState = StreamVideoState.STOPPED,
+                            quality = StreamQuality.LOW,
+                            needsConsent = false,
+                            message = reason
+                        )
+                    )
+                    true to reason
+                }
+            }
+        }
+        val smartRulesController = object : SmartRulesController {
+            override fun getRules(): List<SmartAutomationRule> = store.currentSnapshot().smartRules
+
+            override fun syncRules(rules: List<SmartAutomationRule>): Pair<Boolean, String> {
+                store.replaceSmartRulesFromRemote(rules)
+                refreshSmartPowerReceiver()
+                appendEvent(
+                    ConnectionEventType.AUTOMATION_TRIGGERED,
+                    "Synced ${rules.size} smart automation rule(s) from Controller"
+                )
+                return true to "Synced ${rules.size} smart automation rule(s)"
+            }
+        }
+        executor = TargetCommandExecutor(
+            context = applicationContext,
+            inspector = inspector,
+            liveStreamController = streamController,
+            motionGuardController = guardController,
+            intruderWatchController = intruderController,
+            screenCastController = screenCastController,
+            smartRulesController = smartRulesController
+        )
         createSilentNotificationChannel()
     }
 
@@ -299,8 +430,40 @@ class RemoteTargetService : Service() {
         val fromBoot = intent?.getBooleanExtra(EXTRA_FROM_BOOT, false) ?: false
         startForegroundWithGrantedTypes(fromBoot)
 
-        serviceScope.launch {
-            initializeTargetMqtt(fromBoot)
+        when (intent?.action) {
+            ACTION_SYNC_INTRUDER -> {
+                serviceScope.launch {
+                    initializeTargetMqtt(fromBoot)
+                    val cfg = store.currentSnapshot().intruderWatch
+                    applyIntruderWatchState(cfg)
+                    publishIntruderStatus(
+                        cfg,
+                        if (cfg.armed) "Anti-Theft Watch armed locally" else "Anti-Theft Watch disarmed"
+                    )
+                }
+            }
+            ACTION_SYNC_RULES -> {
+                serviceScope.launch {
+                    initializeTargetMqtt(fromBoot)
+                    refreshSmartPowerReceiver()
+                }
+            }
+            ACTION_SEND_DROP -> {
+                val dropName = intent.getStringExtra(EXTRA_DROP_NAME).orEmpty()
+                val dropMime = intent.getStringExtra(EXTRA_DROP_MIME).orEmpty()
+                val isNote = intent.getBooleanExtra(EXTRA_DROP_IS_NOTE, false)
+                val dropPath = intent.getStringExtra(EXTRA_DROP_PATH).orEmpty()
+                val dropText = intent.getStringExtra(EXTRA_DROP_TEXT).orEmpty()
+                serviceScope.launch {
+                    initializeTargetMqtt(fromBoot)
+                    publishOutboundTargetDrop(dropName, dropMime, isNote, dropPath, dropText)
+                }
+            }
+            else -> {
+                serviceScope.launch {
+                    initializeTargetMqtt(fromBoot)
+                }
+            }
         }
         return START_STICKY
     }
@@ -358,6 +521,7 @@ class RemoteTargetService : Service() {
             streamAutoStopJob?.cancel()
             liveStreamer.stop("Target disarmed")
             motionGuard.stop("Target disarmed")
+            ScreenCastService.stopCastIfRunning("Target disarmed")
             intercomPlayer.stopPlayback()
             _runtimeState.value = TargetServiceRuntimeState(running = false)
             stopSelf()
@@ -422,6 +586,8 @@ class RemoteTargetService : Service() {
                 }
             )
         }
+        applyIntruderWatchState(snap.intruderWatch)
+        refreshSmartPowerReceiver()
     }
 
     private fun observeMqttStatus() {
@@ -508,40 +674,70 @@ class RemoteTargetService : Service() {
         }
         if (!isFreshNonce) return
 
-        val result = executor.execute(action, payload.ifBlank { null })
+        val ackPin = activeSecretPin
+        val result = executor.execute(action, payload.ifBlank { null }, ackPin)
         val status = if (result.success) CommandStatus.ACKED else CommandStatus.FAILED
+
+        if (result.rotatedNewPin != null && result.success) {
+            store.updateTargetSecretPin(result.rotatedNewPin)
+        }
+
         val ackPayload = PulseTopics.buildSignedAckJson(
             commandId = cmdId,
             action = action,
             status = status,
             message = result.message,
-            secretPin = activeSecretPin,
+            secretPin = ackPin,
             extra = result.extra
         )
         mqttClient.publish(PulseTopics.ack(activeDeviceId), ackPayload, qos = 1, retain = false)
+
+        if (result.rotatedNewPin != null && result.success) {
+            activeSecretPin = result.rotatedNewPin
+            appendEvent(
+                ConnectionEventType.PIN_ROTATED,
+                "Secret PIN rotated via verified remote command"
+            )
+        }
 
         if (result.mediaPhotoBase64 != null) {
             val mediaJson = PulseTopics.buildSignedPhotoMediaJson(
                 commandId = cmdId,
                 lens = result.mediaPhotoLens ?: "BACK",
                 base64Jpeg = result.mediaPhotoBase64,
-                secretPin = activeSecretPin
+                secretPin = ackPin
             )
             mqttClient.publish(PulseTopics.media(activeDeviceId), mediaJson, qos = 1, retain = false)
         } else if (result.mediaShellOutput != null) {
             val mediaJson = PulseTopics.buildSignedShellMediaJson(
                 commandId = cmdId,
                 output = result.mediaShellOutput,
-                secretPin = activeSecretPin
+                secretPin = ackPin
             )
             mqttClient.publish(PulseTopics.media(activeDeviceId), mediaJson, qos = 1, retain = false)
         } else if (result.mediaLocationFix != null) {
             val mediaJson = PulseTopics.buildSignedLocationMediaJson(
                 commandId = cmdId,
                 location = result.mediaLocationFix,
-                secretPin = activeSecretPin
+                secretPin = ackPin
             )
             mqttClient.publish(PulseTopics.media(activeDeviceId), mediaJson, qos = 1, retain = false)
+        } else if (result.mediaAppList != null) {
+            val mediaJson = PulseTopics.buildSignedAppListJson(
+                listId = cmdId,
+                apps = result.mediaAppList,
+                secretPin = ackPin
+            )
+            mqttClient.publish(PulseTopics.media(activeDeviceId), mediaJson, qos = 1, retain = false)
+        }
+
+        result.receivedDrop?.let { drop ->
+            val updatedDrops = (listOf(drop) + _runtimeState.value.receivedDrops).take(15)
+            _runtimeState.value = _runtimeState.value.copy(receivedDrops = updatedDrops)
+            appendEvent(
+                ConnectionEventType.FILE_DROP,
+                "Received ${if (drop.isNote) "note" else drop.name} (${drop.sizeBytes} B)"
+            )
         }
 
         publishOnlineAndTelemetry()
@@ -554,6 +750,166 @@ class RemoteTargetService : Service() {
         _runtimeState.value = _runtimeState.value.copy(
             lastCommandFeedback = "${action.title}: ${result.message}"
         )
+    }
+
+    private fun applyIntruderWatchState(config: IntruderWatchConfig) {
+        unregisterIntruderMonitors()
+        if (!config.armed) {
+            _runtimeState.value = _runtimeState.value.copy(
+                intruderWatchArmed = false,
+                intruderStatusMessage = "Anti-Theft Watch standby"
+            )
+            return
+        }
+        intruderArmedSinceMs = System.currentTimeMillis()
+        lastAccelMagnitude = 9.81f
+        consecutivePickupSpikes = 0
+
+        if (config.watchCharger) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    if (intent?.action == Intent.ACTION_POWER_DISCONNECTED) {
+                        triggerIntruderAlert(
+                            reason = "CHARGER_UNPLUGGED",
+                            detail = "Power cable unplugged while Anti-Theft Watch was armed!"
+                        )
+                    }
+                }
+            }
+            val filter = IntentFilter(Intent.ACTION_POWER_DISCONNECTED)
+            runCatching { ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED) }
+            powerDisconnectReceiver = receiver
+        }
+
+        if (config.watchPickup) {
+            val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            val accel = sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+            if (sm != null && accel != null) {
+                val listener = object : SensorEventListener {
+                    override fun onSensorChanged(event: SensorEvent?) {
+                        val vals = event?.values ?: return
+                        if (vals.size < 3) return
+                        if (System.currentTimeMillis() - intruderArmedSinceMs < 2_500L) return
+                        val mag = sqrt(vals[0] * vals[0] + vals[1] * vals[1] + vals[2] * vals[2])
+                        val delta = abs(mag - lastAccelMagnitude)
+                        lastAccelMagnitude = mag
+                        if (abs(mag - 9.81f) > 3.6f || delta > 4.4f) {
+                            consecutivePickupSpikes++
+                            if (consecutivePickupSpikes >= 2) {
+                                consecutivePickupSpikes = 0
+                                triggerIntruderAlert(
+                                    reason = "PICKUP_MOVEMENT",
+                                    detail = "Target phone picked up or moved while Anti-Theft Watch was armed!"
+                                )
+                            }
+                        } else {
+                            consecutivePickupSpikes = 0
+                        }
+                    }
+
+                    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+                }
+                sm.registerListener(listener, accel, SensorManager.SENSOR_DELAY_NORMAL)
+                sensorManager = sm
+                pickupSensorListener = listener
+            }
+        }
+
+        val activeList = buildList {
+            if (config.watchCharger) add("Charger")
+            if (config.watchPickup) add("Pickup")
+        }.joinToString(" + ").ifBlank { "Standby" }
+        _runtimeState.value = _runtimeState.value.copy(
+            intruderWatchArmed = true,
+            intruderStatusMessage = "Armed ($activeList)"
+        )
+    }
+
+    private fun unregisterIntruderMonitors() {
+        powerDisconnectReceiver?.let { r -> runCatching { unregisterReceiver(r) } }
+        powerDisconnectReceiver = null
+        pickupSensorListener?.let { l -> runCatching { sensorManager?.unregisterListener(l) } }
+        pickupSensorListener = null
+    }
+
+    private fun triggerIntruderAlert(reason: String, detail: String) {
+        val cfg = store.currentSnapshot().intruderWatch
+        if (!cfg.armed || activeDeviceId.isBlank() || activeSecretPin.isBlank()) return
+        val now = System.currentTimeMillis()
+        if (now - lastIntruderAlertMs < 25_000L) return
+        lastIntruderAlertMs = now
+
+        serviceScope.launch {
+            if (cfg.soundAlarm) {
+                runCatching { executor.execute(RemoteAction.FIND_RING_START, null, activeSecretPin) }
+            }
+            val snapB64 = if (cfg.captureFrontSnap && !liveStreamer.isStreaming && !motionGuard.isArmed) {
+                executor.captureFrontSnapBase64()
+            } else null
+
+            val alertId = "ia_${UUID.randomUUID().toString().take(8)}"
+            val json = PulseTopics.buildSignedIntruderAlertJson(
+                alertId = alertId,
+                reason = reason,
+                message = detail,
+                base64Jpeg = snapB64,
+                secretPin = activeSecretPin
+            )
+            mqttClient.publish(PulseTopics.media(activeDeviceId), json, qos = 1, retain = false)
+            appendEvent(ConnectionEventType.INTRUDER_ALERT, detail)
+            _runtimeState.value = _runtimeState.value.copy(
+                intruderStatusMessage = detail,
+                lastCommandFeedback = "Anti-Theft Alert: $reason"
+            )
+        }
+    }
+
+    private fun publishIntruderStatus(config: IntruderWatchConfig, message: String) {
+        _runtimeState.value = _runtimeState.value.copy(
+            intruderWatchArmed = config.armed,
+            intruderStatusMessage = message
+        )
+        if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return
+        val json = PulseTopics.buildSignedIntruderStatusJson(
+            statusId = "is_${UUID.randomUUID().toString().take(8)}",
+            config = config,
+            message = message,
+            secretPin = activeSecretPin
+        )
+        mqttClient.publish(PulseTopics.media(activeDeviceId), json, qos = 1, retain = false)
+    }
+
+    private fun publishOutboundTargetDrop(
+        rawName: String,
+        mime: String,
+        isNote: Boolean,
+        filePath: String,
+        noteText: String
+    ) {
+        if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return
+        val rawBytes = if (isNote) {
+            noteText.take(8000).toByteArray(StandardCharsets.UTF_8)
+        } else {
+            val f = File(filePath)
+            val dropsCanonical = File(applicationContext.filesDir, "drops").canonicalPath + File.separator
+            if (!f.exists() || !f.canonicalPath.startsWith(dropsCanonical)) return
+            f.readBytes().also { runCatching { f.delete() } }
+        }
+        if (rawBytes.isEmpty() || rawBytes.size > 225_000) return
+        val env = BackupCrypto.encryptPinGcm(rawBytes, activeSecretPin).getOrNull() ?: return
+        val dropId = "drop_${UUID.randomUUID().toString().take(8)}"
+        val safeName = PulseTopics.sanitizeDropFileName(rawName.ifBlank { if (isNote) "target_note.txt" else "target_file.bin" })
+        val json = PulseTopics.buildSignedFileDropJson(
+            dropId = dropId,
+            encryptedEnvelope = env,
+            name = safeName,
+            mimeType = mime.ifBlank { if (isNote) "text/plain" else "application/octet-stream" },
+            isNote = isNote,
+            sizeBytes = rawBytes.size,
+            secretPin = activeSecretPin
+        )
+        mqttClient.publish(PulseTopics.media(activeDeviceId), json, qos = 1, retain = false)
+        appendEvent(ConnectionEventType.FILE_DROP, "Sent encrypted ${if (isNote) "note" else safeName} to Controller")
     }
 
     private fun publishOnlineAndTelemetry() {
@@ -576,6 +932,224 @@ class RemoteTargetService : Service() {
             qos = 1,
             retain = true
         )
+        evaluateTargetAutomationRules(snap)
+    }
+
+    private fun evaluateTargetAutomationRules(telemetrySnap: TargetTelemetrySnapshot) {
+        if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return
+        val rules = store.currentSnapshot().targetAutomationRules
+
+        // 1. Low-Battery Panic Auto-Locate
+        if (telemetrySnap.charging || telemetrySnap.batteryPct >= rules.lowBatteryThresholdPct + 8) {
+            lowBatteryPanicDispatched = false
+        } else if (
+            rules.lowBatteryPanicEnabled &&
+            !lowBatteryPanicDispatched &&
+            !telemetrySnap.charging &&
+            telemetrySnap.batteryPct in 1..rules.lowBatteryThresholdPct
+        ) {
+            lowBatteryPanicDispatched = true
+            serviceScope.launch {
+                val res = executor.execute(RemoteAction.LOCATE_PING, null)
+                val fix = res.mediaLocationFix
+                if (fix != null) {
+                    val panicJson = PulseTopics.buildSignedLocationMediaJson(
+                        commandId = "panic_${System.currentTimeMillis()}",
+                        location = fix,
+                        secretPin = activeSecretPin
+                    )
+                    mqttClient.publish(PulseTopics.media(activeDeviceId), panicJson, qos = 1, retain = false)
+                }
+                appendEvent(
+                    ConnectionEventType.LOW_BATTERY_PANIC,
+                    "Low battery (${telemetrySnap.batteryPct}%) • Emergency fix: ${res.message}"
+                )
+                _runtimeState.value = _runtimeState.value.copy(
+                    lastCommandFeedback = "Low-Battery Panic (${telemetrySnap.batteryPct}%): ${res.message}"
+                )
+            }
+        }
+
+        // 2. Night Schedule Auto-Rules
+        if (!rules.nightScheduleEnabled) {
+            nightScheduleAppliedWindowActive = null
+            nightScheduleAutoArmedGuard = false
+        } else {
+            val cal = Calendar.getInstance()
+            val inNightWindow = BackupCrypto.isInNightWindow(
+                nowHour = cal.get(Calendar.HOUR_OF_DAY),
+                nowMinute = cal.get(Calendar.MINUTE),
+                startHour = rules.nightStartHour,
+                startMinute = rules.nightStartMinute,
+                endHour = rules.nightEndHour,
+                endMinute = rules.nightEndMinute
+            )
+            if (inNightWindow && nightScheduleAppliedWindowActive != true) {
+                nightScheduleAppliedWindowActive = true
+                serviceScope.launch {
+                    if (rules.nightSilenceRinger) {
+                        executor.execute(RemoteAction.RINGER_MODE, RingerModeOption.VIBRATE.name)
+                    }
+                    if (rules.nightArmGuard && !motionGuard.isArmed && !liveStreamer.isStreaming) {
+                        val payload = JSONObject().apply {
+                            put("enabled", true)
+                            put("lens", CameraLensOption.BACK.name)
+                            put("sensitivity", GuardSensitivity.MEDIUM.name)
+                            put("siren", false)
+                            put("nightFlash", true)
+                        }.toString()
+                        val guardRes = executor.execute(RemoteAction.GUARD_MODE, payload)
+                        if (guardRes.success) {
+                            nightScheduleAutoArmedGuard = true
+                        }
+                    }
+                    appendEvent(
+                        ConnectionEventType.SERVICE_STARTED,
+                        "Night schedule active • Applied auto-rules"
+                    )
+                }
+            } else if (!inNightWindow && nightScheduleAppliedWindowActive == true) {
+                nightScheduleAppliedWindowActive = false
+                if (nightScheduleAutoArmedGuard && motionGuard.isArmed) {
+                    nightScheduleAutoArmedGuard = false
+                    motionGuard.stop("Night schedule ended • Motion Guard disarmed")
+                }
+            }
+        }
+
+        evaluateCustomSmartRules(telemetrySnap)
+    }
+
+    private fun evaluateCustomSmartRules(telemetrySnap: TargetTelemetrySnapshot) {
+        val snap = store.currentSnapshot()
+        val smartRules = snap.smartRules
+        val prevCharging = lastObservedCharging
+        lastObservedCharging = telemetrySnap.charging
+        if (smartRules.isEmpty()) return
+
+        val cal = Calendar.getInstance()
+        val nowHour = cal.get(Calendar.HOUR_OF_DAY)
+        val nowMinute = cal.get(Calendar.MINUTE)
+        val nowMs = System.currentTimeMillis()
+        val tempC = telemetrySnap.batteryTempTenthsC / 10f
+
+        for (rule in smartRules) {
+            val lastFired = smartRuleCooldowns[rule.id] ?: 0L
+            val shouldFire = PulseTopics.shouldTriggerAutomationRule(
+                rule = rule,
+                batteryPct = telemetrySnap.batteryPct,
+                charging = telemetrySnap.charging,
+                wasCharging = prevCharging,
+                tempC = tempC,
+                nowHour = nowHour,
+                nowMinute = nowMinute,
+                nowMs = nowMs,
+                lastFiredMs = lastFired
+            )
+            if (!shouldFire) continue
+            smartRuleCooldowns[rule.id] = nowMs
+            executeSmartRuleAction(rule)
+        }
+    }
+
+    private fun executeSmartRuleAction(rule: SmartAutomationRule) {
+        serviceScope.launch {
+            val res = when (rule.thenAction) {
+                AutomationThenAction.LOCATE_PING -> {
+                    val r = executor.execute(RemoteAction.LOCATE_PING, null, activeSecretPin)
+                    r.mediaLocationFix?.let { fix ->
+                        val json = PulseTopics.buildSignedLocationMediaJson(
+                            commandId = "rule_${System.currentTimeMillis()}",
+                            location = fix,
+                            secretPin = activeSecretPin
+                        )
+                        mqttClient.publish(PulseTopics.media(activeDeviceId), json, qos = 1, retain = false)
+                    }
+                    r
+                }
+                AutomationThenAction.ARM_GUARD -> {
+                    if (motionGuard.isArmed || liveStreamer.isStreaming) {
+                        return@launch
+                    }
+                    val payload = JSONObject().apply {
+                        put("enabled", true)
+                        put("lens", CameraLensOption.BACK.name)
+                        put("sensitivity", GuardSensitivity.MEDIUM.name)
+                        put("siren", false)
+                        put("nightFlash", true)
+                    }.toString()
+                    executor.execute(RemoteAction.GUARD_MODE, payload, activeSecretPin)
+                }
+                AutomationThenAction.ARM_ANTI_THEFT -> {
+                    val payload = JSONObject().apply { put("armed", true) }.toString()
+                    executor.execute(RemoteAction.INTRUDER_WATCH, payload, activeSecretPin)
+                }
+                AutomationThenAction.SILENCE_RINGER -> {
+                    executor.execute(RemoteAction.RINGER_MODE, RingerModeOption.VIBRATE.name, activeSecretPin)
+                }
+                AutomationThenAction.SOUND_ALARM -> {
+                    executor.execute(RemoteAction.FIND_RING_START, null, activeSecretPin)
+                }
+                AutomationThenAction.STOP_ALARM -> {
+                    executor.execute(RemoteAction.FIND_RING_STOP, null, activeSecretPin)
+                }
+            }
+            val msg = "Rule '${rule.name}': ${res.message}"
+            appendEvent(ConnectionEventType.AUTOMATION_TRIGGERED, msg)
+            _runtimeState.value = _runtimeState.value.copy(lastCommandFeedback = msg)
+        }
+    }
+
+    private fun refreshSmartPowerReceiver() {
+        smartPowerReceiver?.let { r -> runCatching { unregisterReceiver(r) } }
+        smartPowerReceiver = null
+
+        val rules = store.currentSnapshot().smartRules
+        val needsPower = rules.any {
+            it.enabled && (it.trigger == AutomationTrigger.CHARGER_UNPLUGGED || it.trigger == AutomationTrigger.CHARGER_PLUGGED)
+        }
+        if (!needsPower) return
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val chargingNow = when (intent?.action) {
+                    Intent.ACTION_POWER_CONNECTED -> true
+                    Intent.ACTION_POWER_DISCONNECTED -> false
+                    else -> return
+                }
+                val prevCharging = lastObservedCharging ?: !chargingNow
+                lastObservedCharging = chargingNow
+                serviceScope.launch {
+                    val snap = inspector.captureTelemetry(executor.torchOn, executor.ringing, includeClipboard = false)
+                    val cal = Calendar.getInstance()
+                    val nowMs = System.currentTimeMillis()
+                    for (rule in store.currentSnapshot().smartRules) {
+                        val lastFired = smartRuleCooldowns[rule.id] ?: 0L
+                        val fired = PulseTopics.shouldTriggerAutomationRule(
+                            rule = rule,
+                            batteryPct = snap.batteryPct,
+                            charging = chargingNow,
+                            wasCharging = prevCharging,
+                            tempC = snap.batteryTempTenthsC / 10f,
+                            nowHour = cal.get(Calendar.HOUR_OF_DAY),
+                            nowMinute = cal.get(Calendar.MINUTE),
+                            nowMs = nowMs,
+                            lastFiredMs = lastFired
+                        )
+                        if (fired) {
+                            smartRuleCooldowns[rule.id] = nowMs
+                            executeSmartRuleAction(rule)
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+        }
+        runCatching { ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED) }
+        smartPowerReceiver = receiver
     }
 
     private fun triggerDeterrentBurst(lens: CameraLensOption) {
@@ -687,7 +1261,77 @@ class RemoteTargetService : Service() {
                 enableVibration(false)
             }
             nm.createNotificationChannel(channel)
+            val consentChannel = NotificationChannel(
+                CONSENT_CHANNEL_ID,
+                "PulseLink Display Share Requests",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Alerts you when your paired Controller requests one-time screen-share permission."
+            }
+            nm.createNotificationChannel(consentChannel)
         }
+    }
+
+    private fun postScreenConsentNotification(quality: StreamQuality) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                applicationContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val consentIntent = Intent(applicationContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(MainActivity.EXTRA_REQUEST_SCREEN_CAST, true)
+            putExtra(MainActivity.EXTRA_SCREEN_CAST_QUALITY, quality.name)
+        }
+        val pending = PendingIntent.getActivity(
+            applicationContext,
+            CONSENT_NOTIFICATION_ID,
+            consentIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notification = NotificationCompat.Builder(applicationContext, CONSENT_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher_round)
+            .setContentTitle("Remote Display Request")
+            .setContentText("Tap to allow live screen sharing with your Controller")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        nm.notify(CONSENT_NOTIFICATION_ID, notification)
+    }
+
+    private fun publishScreenFrameInternal(
+        seq: Long,
+        quality: StreamQuality,
+        width: Int,
+        height: Int,
+        base64Jpeg: String
+    ) {
+        if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return
+        val json = PulseTopics.buildSignedScreenFrameJson(
+            frameId = "sf_${seq}_${System.currentTimeMillis()}",
+            seq = seq,
+            quality = quality,
+            width = width,
+            height = height,
+            base64Jpeg = base64Jpeg,
+            secretPin = activeSecretPin
+        )
+        mqttClient.publish(PulseTopics.media(activeDeviceId), json, qos = 0, retain = false)
+    }
+
+    private fun publishScreenStatusInternal(status: RemoteScreenStatus) {
+        if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return
+        val json = PulseTopics.buildSignedScreenStatusJson(
+            statusId = "scs_${UUID.randomUUID().toString().take(8)}",
+            status = status,
+            secretPin = activeSecretPin
+        )
+        mqttClient.publish(PulseTopics.media(activeDeviceId), json, qos = 1, retain = false)
     }
 
     private fun buildSilentNotification(statusText: String): Notification {
@@ -715,11 +1359,18 @@ class RemoteTargetService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeServiceInstance === this) {
+            activeServiceInstance = null
+        }
+        unregisterIntruderMonitors()
+        smartPowerReceiver?.let { r -> runCatching { unregisterReceiver(r) } }
+        smartPowerReceiver = null
         streamAutoStopJob?.cancel()
         deterrentJob?.cancel()
         PulseNotificationListenerService.setNotificationCallback(null)
         runCatching { liveStreamer.stop("Target service stopped") }
         runCatching { motionGuard.stop("Target service stopped") }
+        runCatching { ScreenCastService.stopCastIfRunning("Target service stopped") }
         runCatching { intercomPlayer.release() }
         if (activeDeviceId.isNotBlank() && activeSecretPin.isNotBlank()) {
             mqttClient.publish(
@@ -745,17 +1396,93 @@ class RemoteTargetService : Service() {
     companion object {
         private const val TAG = "RemoteTargetService"
         private const val CHANNEL_ID = "pulselink_silent_listener"
+        private const val CONSENT_CHANNEL_ID = "pulselink_screen_consent"
         private const val NOTIFICATION_ID = 4109
+        private const val CONSENT_NOTIFICATION_ID = 4119
         private const val EXTRA_FROM_BOOT = "extra_from_boot"
+        private const val ACTION_SYNC_INTRUDER = "com.example.action.SYNC_INTRUDER"
+        private const val ACTION_SYNC_RULES = "com.example.action.SYNC_RULES"
+        private const val ACTION_SEND_DROP = "com.example.action.SEND_DROP"
+        private const val EXTRA_DROP_NAME = "extra_drop_name"
+        private const val EXTRA_DROP_MIME = "extra_drop_mime"
+        private const val EXTRA_DROP_IS_NOTE = "extra_drop_is_note"
+        private const val EXTRA_DROP_PATH = "extra_drop_path"
+        private const val EXTRA_DROP_TEXT = "extra_drop_text"
         private const val HEARTBEAT_INTERVAL_MS = 5_000L
         private const val MAX_REPLAY_CACHE = 500
+
+        @Volatile
+        private var activeServiceInstance: RemoteTargetService? = null
 
         private val _runtimeState = MutableStateFlow(TargetServiceRuntimeState())
         val runtimeState: StateFlow<TargetServiceRuntimeState> = _runtimeState.asStateFlow()
 
+        fun publishScreenFrame(
+            seq: Long,
+            quality: StreamQuality,
+            width: Int,
+            height: Int,
+            base64Jpeg: String
+        ) {
+            activeServiceInstance?.publishScreenFrameInternal(seq, quality, width, height, base64Jpeg)
+        }
+
+        fun publishScreenStatus(status: RemoteScreenStatus) {
+            activeServiceInstance?.publishScreenStatusInternal(status)
+        }
+
+        fun notifyScreenCastActive(
+            active: Boolean,
+            quality: StreamQuality,
+            width: Int,
+            height: Int
+        ) {
+            _runtimeState.value = _runtimeState.value.copy(screenCasting = active)
+            activeServiceInstance?.appendEvent(
+                ConnectionEventType.SCREEN_CAST,
+                if (active) "Live display share started (${width}x${height} • ${quality.label})"
+                else "Live display share stopped"
+            )
+        }
+
+        fun cancelScreenConsentPrompt(context: Context) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            nm.cancel(CONSENT_NOTIFICATION_ID)
+        }
+
         fun createStartIntent(context: Context, fromBoot: Boolean = false): Intent {
             return Intent(context, RemoteTargetService::class.java).apply {
                 putExtra(EXTRA_FROM_BOOT, fromBoot)
+            }
+        }
+
+        fun createSyncIntruderIntent(context: Context): Intent {
+            return Intent(context, RemoteTargetService::class.java).apply {
+                action = ACTION_SYNC_INTRUDER
+            }
+        }
+
+        fun createSyncRulesIntent(context: Context): Intent {
+            return Intent(context, RemoteTargetService::class.java).apply {
+                action = ACTION_SYNC_RULES
+            }
+        }
+
+        fun createSendDropIntent(
+            context: Context,
+            name: String,
+            mimeType: String,
+            isNote: Boolean,
+            stagedFilePath: String = "",
+            noteText: String = ""
+        ): Intent {
+            return Intent(context, RemoteTargetService::class.java).apply {
+                action = ACTION_SEND_DROP
+                putExtra(EXTRA_DROP_NAME, name)
+                putExtra(EXTRA_DROP_MIME, mimeType)
+                putExtra(EXTRA_DROP_IS_NOTE, isNote)
+                putExtra(EXTRA_DROP_PATH, stagedFilePath)
+                putExtra(EXTRA_DROP_TEXT, noteText)
             }
         }
     }

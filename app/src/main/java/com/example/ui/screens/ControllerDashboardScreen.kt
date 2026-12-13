@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -72,8 +73,10 @@ import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.ViewCarousel
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -89,6 +92,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -108,27 +112,44 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.model.AutomationThenAction
+import com.example.model.AutomationTrigger
 import com.example.model.CameraLensOption
 import com.example.model.CommandRecord
+import com.example.model.ControllerSecurityConfig
 import com.example.model.CustomMacro
 import com.example.model.CustomMacroStep
+import com.example.model.GeofenceConfig
 import com.example.model.GuardSensitivity
 import com.example.model.MirroredNotification
 import com.example.model.MqttConnectionPhase
 import com.example.model.MqttLinkStatus
 import com.example.model.NetworkTransport
 import com.example.model.RemoteAction
+import com.example.model.RemoteKeyboardKey
 import com.example.model.RingerModeOption
 import com.example.model.SavedTargetDevice
+import com.example.model.SmartAutomationRule
+import com.example.model.TelemetryAlertConfig
+import com.example.system.ControllerAuthGate
 import com.example.ui.components.AnimatedPulseBeacon
 import com.example.ui.components.CommandStatusBadge
 import com.example.ui.components.CustomMacroBuilderDialog
+import com.example.ui.components.EncryptedDropCard
+import com.example.ui.components.GeofenceAlertCard
+import com.example.ui.components.IntruderWatchCard
 import com.example.ui.components.LiveCameraStreamCard
 import com.example.ui.components.MirroredNotificationsCard
 import com.example.ui.components.MotionGuardCard
+import com.example.ui.components.MultiDeviceGridCard
+import com.example.ui.components.RemoteAppLauncherCard
+import com.example.ui.components.RemoteDisplayCard
+import com.example.ui.components.SmartRulesCard
+import com.example.ui.components.TelemetryChartsCard
 import com.example.ui.components.TelemetryChip
 import com.example.ui.components.formatTimestampShort
 import com.example.ui.theme.AmberReconnect
@@ -140,6 +161,14 @@ import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.roundToInt
 
+private val SENSITIVE_ACTIONS = setOf(
+    RemoteAction.SHELL_EXEC,
+    RemoteAction.CALL_DIAL,
+    RemoteAction.SMS_COMPOSE,
+    RemoteAction.WAKE_SCREEN,
+    RemoteAction.PIN_ROTATE
+)
+
 @Composable
 fun ControllerDashboardScreen(
     activeTarget: SavedTargetDevice?,
@@ -148,6 +177,9 @@ fun ControllerDashboardScreen(
     localNetwork: NetworkTransport,
     commands: List<CommandRecord>,
     customMacros: List<CustomMacro>,
+    geofence: GeofenceConfig,
+    controllerSecurity: ControllerSecurityConfig,
+    onVerifyPasscode: (String) -> Boolean,
     onSendCommand: (RemoteAction, String?) -> Unit,
     onStartLiveStream: () -> Unit,
     onStopLiveStream: () -> Unit,
@@ -161,13 +193,44 @@ fun ControllerDashboardScreen(
     onSelectGuardLens: (CameraLensOption) -> Unit,
     onSelectGuardSensitivity: (GuardSensitivity) -> Unit,
     onToggleGuardSiren: () -> Unit,
+    onToggleGuardNightFlash: () -> Unit,
+    onSetGeofenceHere: () -> Unit,
+    onToggleGeofence: (Boolean) -> Unit,
+    onSelectGeofenceRadius: (Int) -> Unit,
+    onCycleGeofenceAutoPoll: () -> Unit,
+    onToggleIntruderWatch: () -> Unit,
+    onUpdateIntruderWatchOptions: (watchCharger: Boolean?, watchPickup: Boolean?, captureFrontSnap: Boolean?, soundAlarm: Boolean?) -> Unit,
+    onFetchRemoteApps: () -> Unit,
+    onLaunchRemoteApp: (String) -> Unit,
+    onSendNoteDrop: (String) -> Unit,
+    onSendFileDrop: (Uri) -> Unit,
     onDismissNotification: (MirroredNotification) -> Unit,
     onClearNotifications: () -> Unit,
     onRunMacro: (RemoteMacro) -> Unit,
     onSaveCustomMacro: (String, List<CustomMacroStep>) -> Unit,
     onDeleteCustomMacro: (String) -> Unit,
     onRunCustomMacro: (CustomMacro) -> Unit,
+    onStartScreenMirror: () -> Unit,
+    onStopScreenMirror: () -> Unit,
+    onToggleScreenQuality: () -> Unit,
+    onSendRemoteTouch: (Float, Float, Boolean) -> Unit,
+    onSendRemoteSwipe: (Float, Float, Float, Float, Long) -> Unit,
     onForceReconnect: () -> Unit,
+    savedTargets: List<SavedTargetDevice> = emptyList(),
+    smartRules: List<SmartAutomationRule> = emptyList(),
+    telemetryAlertConfig: TelemetryAlertConfig = TelemetryAlertConfig(),
+    onSelectTarget: (String) -> Unit = {},
+    onBatchCommand: (RemoteAction, String?) -> Unit = { _, _ -> },
+    onSaveSmartRule: (String, AutomationTrigger, Int, String, AutomationThenAction, Int) -> Unit = { _, _, _, _, _, _ -> },
+    onToggleSmartRule: (String) -> Unit = {},
+    onDeleteSmartRule: (String) -> Unit = {},
+    onSyncSmartRules: () -> Unit = {},
+    onUpdateTelemetryAlertConfig: (TelemetryAlertConfig) -> Unit = {},
+    onDismissTelemetryAlert: () -> Unit = {},
+    onSendRemoteTypeText: (String, Boolean) -> Unit = { _, _ -> },
+    onSendRemoteKey: (RemoteKeyboardKey) -> Unit = {},
+    onEnterScreenPip: (() -> Unit)? = null,
+    onEnterCameraPip: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     if (activeTarget == null) {
@@ -180,6 +243,19 @@ fun ControllerDashboardScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var showMacroBuilder by remember { mutableStateOf(false) }
+    var pendingSensitiveCmd by remember { mutableStateOf<Pair<RemoteAction, String?>?>(null) }
+    var sensitivePinDraft by remember { mutableStateOf("") }
+    var sensitivePinError by remember { mutableStateOf<String?>(null) }
+
+    val dispatchCommand: (RemoteAction, String?) -> Unit = { action, payload ->
+        if (controllerSecurity.confirmSensitiveCommands && action in SENSITIVE_ACTIONS) {
+            sensitivePinDraft = ""
+            sensitivePinError = null
+            pendingSensitiveCmd = action to payload
+        } else {
+            onSendCommand(action, payload)
+        }
+    }
 
     BoxWithConstraints(
         modifier = modifier
@@ -208,6 +284,20 @@ fun ControllerDashboardScreen(
                         onPing = { onSendCommand(RemoteAction.PING, null) },
                         onForceReconnect = onForceReconnect
                     )
+                    MultiDeviceGridCard(
+                        savedTargets = savedTargets,
+                        activeTargetId = activeTarget.deviceId,
+                        multiStatuses = liveState.multiTargetStatuses,
+                        onSelectTarget = onSelectTarget,
+                        onBatchCommand = onBatchCommand
+                    )
+                    TelemetryChartsCard(
+                        telemetryHistory = liveState.telemetryHistory,
+                        alertConfig = telemetryAlertConfig,
+                        activeAlert = liveState.activeTelemetryAlert,
+                        onDismissAlert = onDismissTelemetryAlert,
+                        onUpdateAlertConfig = onUpdateTelemetryAlertConfig
+                    )
                     MacrosAndLocationDeck(
                         liveState = liveState,
                         customMacros = customMacros,
@@ -217,12 +307,29 @@ fun ControllerDashboardScreen(
                         onOpenMacroBuilder = { showMacroBuilder = true },
                         onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) }
                     )
+                    SmartRulesCard(
+                        rules = smartRules,
+                        showSyncToTargetButton = true,
+                        onSaveRule = onSaveSmartRule,
+                        onToggleRule = onToggleSmartRule,
+                        onDeleteRule = onDeleteSmartRule,
+                        onSyncRulesToTarget = onSyncSmartRules
+                    )
+                    GeofenceAlertCard(
+                        geofence = geofence,
+                        liveState = liveState,
+                        onToggleEnabled = onToggleGeofence,
+                        onSetAnchorHere = onSetGeofenceHere,
+                        onSelectRadius = onSelectGeofenceRadius,
+                        onCycleAutoPoll = onCycleGeofenceAutoPoll
+                    )
                     MotionGuardCard(
                         liveState = liveState,
                         onToggleGuard = onToggleGuard,
                         onSelectLens = onSelectGuardLens,
                         onSelectSensitivity = onSelectGuardSensitivity,
-                        onToggleSiren = onToggleGuardSiren
+                        onToggleSiren = onToggleGuardSiren,
+                        onToggleNightFlash = onToggleGuardNightFlash
                     )
                     MirroredNotificationsCard(
                         notifications = liveState.mirroredNotifications,
@@ -232,6 +339,11 @@ fun ControllerDashboardScreen(
                         },
                         onDismissNotification = onDismissNotification,
                         onClearAll = onClearNotifications
+                    )
+                    IntruderWatchCard(
+                        liveState = liveState,
+                        onToggleWatch = onToggleIntruderWatch,
+                        onToggleOption = onUpdateIntruderWatchOptions
                     )
                     CameraAndShellDeck(
                         liveState = liveState,
@@ -243,7 +355,8 @@ fun ControllerDashboardScreen(
                         onToggleIntercom = onToggleIntercom,
                         onCycleAutoStop = onCycleAutoStop,
                         onCycleStreamZoom = onCycleStreamZoom,
-                        onSendCommand = onSendCommand
+                        onSendCommand = dispatchCommand,
+                        onEnterCameraPip = onEnterCameraPip
                     )
                     RecentCommandLogCard(commands = commands)
                 }
@@ -253,9 +366,33 @@ fun ControllerDashboardScreen(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    RemoteDisplayCard(
+                        liveState = liveState,
+                        onStartMirror = onStartScreenMirror,
+                        onStopMirror = onStopScreenMirror,
+                        onToggleQuality = onToggleScreenQuality,
+                        onSendTouch = onSendRemoteTouch,
+                        onSendSwipe = onSendRemoteSwipe,
+                        onSendNavCommand = dispatchCommand,
+                        onTypeText = onSendRemoteTypeText,
+                        onSendKey = onSendRemoteKey,
+                        onEnterPip = onEnterScreenPip
+                    )
                     RemoteControlsDeck(
                         liveState = liveState,
-                        onSendCommand = onSendCommand
+                        onSendCommand = dispatchCommand
+                    )
+                    RemoteAppLauncherCard(
+                        apps = liveState.remoteApps,
+                        onFetchApps = onFetchRemoteApps,
+                        onLaunchApp = onLaunchRemoteApp
+                    )
+                    EncryptedDropCard(
+                        title = "Encrypted File & Note Drop",
+                        subtitle = "AES-256-GCM encrypted using ${activeTarget.displayName}'s Secret PIN.",
+                        drops = liveState.dropEntries,
+                        onSendNote = onSendNoteDrop,
+                        onSendFileUri = onSendFileDrop
                     )
                 }
             }
@@ -280,6 +417,32 @@ fun ControllerDashboardScreen(
                         onPing = { onSendCommand(RemoteAction.PING, null) },
                         onForceReconnect = onForceReconnect
                     )
+                    MultiDeviceGridCard(
+                        savedTargets = savedTargets,
+                        activeTargetId = activeTarget.deviceId,
+                        multiStatuses = liveState.multiTargetStatuses,
+                        onSelectTarget = onSelectTarget,
+                        onBatchCommand = onBatchCommand
+                    )
+                    TelemetryChartsCard(
+                        telemetryHistory = liveState.telemetryHistory,
+                        alertConfig = telemetryAlertConfig,
+                        activeAlert = liveState.activeTelemetryAlert,
+                        onDismissAlert = onDismissTelemetryAlert,
+                        onUpdateAlertConfig = onUpdateTelemetryAlertConfig
+                    )
+                    RemoteDisplayCard(
+                        liveState = liveState,
+                        onStartMirror = onStartScreenMirror,
+                        onStopMirror = onStopScreenMirror,
+                        onToggleQuality = onToggleScreenQuality,
+                        onSendTouch = onSendRemoteTouch,
+                        onSendSwipe = onSendRemoteSwipe,
+                        onSendNavCommand = dispatchCommand,
+                        onTypeText = onSendRemoteTypeText,
+                        onSendKey = onSendRemoteKey,
+                        onEnterPip = onEnterScreenPip
+                    )
                     MacrosAndLocationDeck(
                         liveState = liveState,
                         customMacros = customMacros,
@@ -289,12 +452,46 @@ fun ControllerDashboardScreen(
                         onOpenMacroBuilder = { showMacroBuilder = true },
                         onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) }
                     )
+                    SmartRulesCard(
+                        rules = smartRules,
+                        showSyncToTargetButton = true,
+                        onSaveRule = onSaveSmartRule,
+                        onToggleRule = onToggleSmartRule,
+                        onDeleteRule = onDeleteSmartRule,
+                        onSyncRulesToTarget = onSyncSmartRules
+                    )
+                    GeofenceAlertCard(
+                        geofence = geofence,
+                        liveState = liveState,
+                        onToggleEnabled = onToggleGeofence,
+                        onSetAnchorHere = onSetGeofenceHere,
+                        onSelectRadius = onSelectGeofenceRadius,
+                        onCycleAutoPoll = onCycleGeofenceAutoPoll
+                    )
                     MotionGuardCard(
                         liveState = liveState,
                         onToggleGuard = onToggleGuard,
                         onSelectLens = onSelectGuardLens,
                         onSelectSensitivity = onSelectGuardSensitivity,
-                        onToggleSiren = onToggleGuardSiren
+                        onToggleSiren = onToggleGuardSiren,
+                        onToggleNightFlash = onToggleGuardNightFlash
+                    )
+                    IntruderWatchCard(
+                        liveState = liveState,
+                        onToggleWatch = onToggleIntruderWatch,
+                        onToggleOption = onUpdateIntruderWatchOptions
+                    )
+                    RemoteAppLauncherCard(
+                        apps = liveState.remoteApps,
+                        onFetchApps = onFetchRemoteApps,
+                        onLaunchApp = onLaunchRemoteApp
+                    )
+                    EncryptedDropCard(
+                        title = "Encrypted File & Note Drop",
+                        subtitle = "AES-256-GCM encrypted using ${activeTarget.displayName}'s Secret PIN.",
+                        drops = liveState.dropEntries,
+                        onSendNote = onSendNoteDrop,
+                        onSendFileUri = onSendFileDrop
                     )
                     MirroredNotificationsCard(
                         notifications = liveState.mirroredNotifications,
@@ -307,7 +504,7 @@ fun ControllerDashboardScreen(
                     )
                     RemoteControlsDeck(
                         liveState = liveState,
-                        onSendCommand = onSendCommand
+                        onSendCommand = dispatchCommand
                     )
                     CameraAndShellDeck(
                         liveState = liveState,
@@ -319,7 +516,8 @@ fun ControllerDashboardScreen(
                         onToggleIntercom = onToggleIntercom,
                         onCycleAutoStop = onCycleAutoStop,
                         onCycleStreamZoom = onCycleStreamZoom,
-                        onSendCommand = onSendCommand
+                        onSendCommand = dispatchCommand,
+                        onEnterCameraPip = onEnterCameraPip
                     )
                     RecentCommandLogCard(commands = commands)
                 }
@@ -334,6 +532,127 @@ fun ControllerDashboardScreen(
                 showMacroBuilder = false
             },
             onDismiss = { showMacroBuilder = false }
+        )
+    }
+
+    pendingSensitiveCmd?.let { (action, payload) ->
+        val activity = context as? ComponentActivity
+        val deviceLockAvailable = ControllerAuthGate.canUseDeviceLock(context)
+        val preview = payload?.trim()?.take(80).orEmpty()
+        AlertDialog(
+            onDismissRequest = { pendingSensitiveCmd = null },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = AmberReconnect)
+                    Text("Confirm Sensitive Action")
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Send ${action.title} to ${activeTarget.displayName}?",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (preview.isNotBlank()) {
+                        Text(
+                            text = "Payload: $preview",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (controllerSecurity.appLockEnabled && controllerSecurity.hasCustomPasscode) {
+                        OutlinedTextField(
+                            value = sensitivePinDraft,
+                            onValueChange = {
+                                sensitivePinDraft = it.take(16)
+                                sensitivePinError = null
+                            },
+                            label = { Text("Enter App Lock PIN") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("input_sensitive_pin")
+                        )
+                    }
+                    sensitivePinError?.let { err ->
+                        Text(err, style = MaterialTheme.typography.bodySmall, color = CrimsonAlert)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (controllerSecurity.appLockEnabled && controllerSecurity.hasCustomPasscode) {
+                            if (onVerifyPasscode(sensitivePinDraft)) {
+                                pendingSensitiveCmd = null
+                                onSendCommand(action, payload)
+                            } else {
+                                sensitivePinError = "Incorrect App Lock PIN"
+                            }
+                        } else if (controllerSecurity.appLockEnabled && deviceLockAvailable && activity != null) {
+                            ControllerAuthGate.promptDeviceUnlock(
+                                activity = activity,
+                                title = "Confirm ${action.title}",
+                                subtitle = "Authenticate to send sensitive command",
+                                onSuccess = {
+                                    pendingSensitiveCmd = null
+                                    onSendCommand(action, payload)
+                                },
+                                onError = { err ->
+                                    sensitivePinError = err
+                                }
+                            )
+                        } else {
+                            pendingSensitiveCmd = null
+                            onSendCommand(action, payload)
+                        }
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_confirm_sensitive_cmd")
+                ) {
+                    Text("Confirm & Run")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (controllerSecurity.appLockEnabled &&
+                        controllerSecurity.hasCustomPasscode &&
+                        deviceLockAvailable &&
+                        activity != null
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                ControllerAuthGate.promptDeviceUnlock(
+                                    activity = activity,
+                                    title = "Confirm ${action.title}",
+                                    subtitle = "Biometric verification",
+                                    onSuccess = {
+                                        pendingSensitiveCmd = null
+                                        onSendCommand(action, payload)
+                                    },
+                                    onError = { err ->
+                                        sensitivePinError = err
+                                    }
+                                )
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("Biometric")
+                        }
+                    }
+                    TextButton(
+                        onClick = { pendingSensitiveCmd = null },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("Cancel")
+                    }
+                }
+            }
         )
     }
 }
@@ -1116,7 +1435,8 @@ private fun CameraAndShellDeck(
     onToggleIntercom: () -> Unit,
     onCycleAutoStop: () -> Unit,
     onCycleStreamZoom: () -> Unit,
-    onSendCommand: (RemoteAction, String?) -> Unit
+    onSendCommand: (RemoteAction, String?) -> Unit,
+    onEnterCameraPip: (() -> Unit)? = null
 ) {
     var shellInput by remember { mutableStateOf("uname -a") }
 
@@ -1131,7 +1451,8 @@ private fun CameraAndShellDeck(
         onCycleAutoStop = onCycleAutoStop,
         onCycleZoom = onCycleStreamZoom,
         onSendCommand = onSendCommand,
-        onSavePhoto = { ctx, bytes, lens -> savePhotoToDevice(ctx, bytes, lens) }
+        onSavePhoto = { ctx, bytes, lens -> savePhotoToDevice(ctx, bytes, lens) },
+        onEnterPip = onEnterCameraPip
     )
 
     // Termux / Shell Executor Card

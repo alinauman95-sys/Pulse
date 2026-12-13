@@ -45,6 +45,7 @@ class TargetMotionGuard(
     private var currentLens: CameraLensOption = CameraLensOption.BACK
     private var currentSensitivity: GuardSensitivity = GuardSensitivity.MEDIUM
     private var currentSirenEnabled: Boolean = false
+    private var currentNightFlash: Boolean = false
     private var torchEnabled: Boolean = false
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
@@ -60,13 +61,15 @@ class TargetMotionGuard(
     fun start(
         lens: CameraLensOption,
         sensitivity: GuardSensitivity = GuardSensitivity.MEDIUM,
-        sirenEnabled: Boolean = false
+        sirenEnabled: Boolean = false,
+        nightFlash: Boolean = false
     ): Pair<Boolean, String> {
         synchronized(lock) {
             stopLocked(emitStatus = false, reason = "")
             currentLens = lens
             currentSensitivity = sensitivity
             currentSirenEnabled = sirenEnabled
+            currentNightFlash = nightFlash
 
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) !=
                 PackageManager.PERMISSION_GRANTED
@@ -115,12 +118,31 @@ class TargetMotionGuard(
             var lastAlertMs = 0L
             var warmupFrames = 0
             var prevGrid: IntArray? = null
+            var flashCapturePending = false
+            var flashPulseStartMs = 0L
+            var pendingScorePct = 0
 
             reader.setOnImageAvailableListener({ r ->
                 val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
                 try {
                     if (!active.get()) return@setOnImageAvailableListener
                     val now = SystemClock.elapsedRealtime()
+
+                    if (flashCapturePending) {
+                        if (now - flashPulseStartMs < FLASH_SETTLE_MS) return@setOnImageAvailableListener
+                        flashCapturePending = false
+                        lastAlertMs = now
+                        lastSampleMs = now
+                        val jpegBytes = encodeYuvToJpeg(image, 68, sensorOrientation)
+                        val b64 = jpegBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+                        synchronized(lock) {
+                            applyFlashModeLocked(torchEnabled && lens == CameraLensOption.BACK)
+                        }
+                        prevGrid = sampleLumaGrid(image, GRID_W, GRID_H)
+                        onMotionDetected(pendingScorePct, lens, b64, sirenEnabled)
+                        return@setOnImageAvailableListener
+                    }
+
                     if (now - lastSampleMs < SAMPLE_INTERVAL_MS) return@setOnImageAvailableListener
                     lastSampleMs = now
 
@@ -135,6 +157,20 @@ class TargetMotionGuard(
 
                     val scorePct = computeMotionScorePct(baseline, grid, sensitivity.pixelDeltaThreshold)
                     if (scorePct >= sensitivity.motionPctThreshold && now - lastAlertMs >= ALERT_COOLDOWN_MS) {
+                        val avgLuma = grid.average()
+                        val shouldPulseFlash = nightFlash &&
+                            lens == CameraLensOption.BACK &&
+                            !torchEnabled &&
+                            avgLuma < DARK_LUMA_THRESHOLD
+                        if (shouldPulseFlash) {
+                            val pulsed = synchronized(lock) { applyFlashModeLocked(true) }
+                            if (pulsed) {
+                                flashCapturePending = true
+                                flashPulseStartMs = now
+                                pendingScorePct = scorePct
+                                return@setOnImageAvailableListener
+                            }
+                        }
                         lastAlertMs = now
                         val jpegBytes = encodeYuvToJpeg(image, 62, sensorOrientation)
                         val b64 = jpegBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
@@ -189,7 +225,8 @@ class TargetMotionGuard(
                                             }.build()
                                             session.setRepeatingRequest(req, null, handler)
                                             val sirenTag = if (sirenEnabled) " • Siren" else ""
-                                            onGuardStatusChanged(true, lens, "Motion Guard armed (${lens.label} • ${sensitivity.label}$sirenTag)")
+                                            val flashTag = if (nightFlash && lens == CameraLensOption.BACK) " • Flash" else ""
+                                            onGuardStatusChanged(true, lens, "Motion Guard armed (${lens.label} • ${sensitivity.label}$sirenTag$flashTag)")
                                         }.onFailure { err ->
                                             failAndStopLocked("Guard camera preview error: ${err.localizedMessage}")
                                         }
@@ -246,27 +283,32 @@ class TargetMotionGuard(
         synchronized(lock) {
             if (!active.get()) return false
             torchEnabled = enabled
-            val cam = cameraDevice ?: return true
-            val session = captureSession ?: return true
-            val surface = previewSurface ?: return true
-            val handler = cameraHandler ?: return true
-            return runCatching {
-                val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                    addTarget(surface)
-                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    set(
-                        CaptureRequest.FLASH_MODE,
-                        if (enabled && currentLens == CameraLensOption.BACK) {
-                            CaptureRequest.FLASH_MODE_TORCH
-                        } else {
-                            CaptureRequest.FLASH_MODE_OFF
-                        }
-                    )
-                }.build()
-                session.setRepeatingRequest(req, null, handler)
-                true
-            }.getOrDefault(false)
+            if (cameraDevice == null || captureSession == null || previewSurface == null) return true
+            return applyFlashModeLocked(enabled && currentLens == CameraLensOption.BACK)
         }
+    }
+
+    private fun applyFlashModeLocked(flashOn: Boolean): Boolean {
+        val cam = cameraDevice ?: return false
+        val session = captureSession ?: return false
+        val surface = previewSurface ?: return false
+        val handler = cameraHandler ?: return false
+        return runCatching {
+            val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(surface)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(
+                    CaptureRequest.FLASH_MODE,
+                    if (flashOn && currentLens == CameraLensOption.BACK) {
+                        CaptureRequest.FLASH_MODE_TORCH
+                    } else {
+                        CaptureRequest.FLASH_MODE_OFF
+                    }
+                )
+            }.build()
+            session.setRepeatingRequest(req, null, handler)
+            true
+        }.getOrDefault(false)
     }
 
     fun stop(reason: String = "Motion Guard disarmed"): Pair<Boolean, String> {
@@ -412,9 +454,9 @@ class TargetMotionGuard(
     private companion object {
         const val SAMPLE_INTERVAL_MS = 700L
         const val ALERT_COOLDOWN_MS = 20_000L
+        const val FLASH_SETTLE_MS = 280L
+        const val DARK_LUMA_THRESHOLD = 48.0
         const val GRID_W = 32
         const val GRID_H = 24
-        const val PIXEL_DELTA_THRESHOLD = 22
-        const val MOTION_THRESHOLD_PCT = 16
     }
 }

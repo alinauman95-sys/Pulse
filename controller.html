@@ -7,8 +7,6 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>PulseLink Controller</title>
-  <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
   <style>
     :root {
       --bg: #0b0f17;
@@ -86,6 +84,7 @@
     .row { display: flex; gap: 10px; align-items: center; }
     .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
     .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
     .chips { display: flex; flex-wrap: wrap; gap: 8px; }
     .chip {
       display: inline-flex;
@@ -192,6 +191,37 @@
       border-radius: 8px;
       letter-spacing: 0.04em;
     }
+    .screen-stage {
+      position: relative;
+      width: fit-content;
+      max-width: 100%;
+      margin: 10px auto 0;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: #06090f;
+      touch-action: none;
+      user-select: none;
+      cursor: crosshair;
+    }
+    .screen-stage img {
+      display: block;
+      width: auto;
+      max-width: 100%;
+      max-height: 440px;
+      pointer-events: none;
+    }
+    .screen-tap-dot {
+      position: absolute;
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      border: 2px solid var(--cyan);
+      background: rgba(34, 211, 238, 0.28);
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+      box-shadow: 0 0 12px rgba(34, 211, 238, 0.7);
+    }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
     .hidden { display: none !important; }
     .modal-backdrop {
@@ -236,6 +266,32 @@
       background: #000;
       max-height: 280px;
       object-fit: cover;
+    }
+    .fleet-tile {
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      background: var(--surface-2);
+      cursor: pointer;
+      text-align: left;
+      min-height: 48px;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .fleet-tile.active {
+      border-color: var(--cyan);
+      background: rgba(34, 211, 238, 0.12);
+    }
+    .alert-banner {
+      padding: 10px 12px;
+      border-radius: 14px;
+      border: 1px solid rgba(244, 63, 94, 0.5);
+      background: rgba(244, 63, 94, 0.14);
+      color: #fecdd3;
+      margin-bottom: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
     }
   </style>
 </head>
@@ -296,13 +352,161 @@
       <div id="brokerDetail" class="muted mono">Broker: wss://broker.hivemq.com:8884/mqtt</div>
     </section>
 
+    <div id="telemetryAlertBanner" class="alert-banner hidden">
+      <div id="telemetryAlertText" style="font-size:13px;font-weight:600;">Telemetry threshold alert</div>
+      <button id="dismissTelemetryAlertBtn" class="small danger" type="button">Dismiss</button>
+    </div>
+
+    <!-- Multi-Device Fleet Grid & Batch Commands -->
+    <section class="card">
+      <div class="card-title">
+        <span>Multi-Device Fleet Grid</span>
+        <span id="fleetCountBadge" class="chip cyan">0 / 0 Online</span>
+      </div>
+      <div id="fleetGrid" class="grid-2" style="margin-bottom:10px;"></div>
+      <div class="grid-4">
+        <button id="batchPingBtn" class="small" type="button">Ping All</button>
+        <button id="batchLocateBtn" class="small" type="button">Locate All</button>
+        <button id="batchLockBtn" class="small warn" type="button">Lock All</button>
+        <button id="batchGuardBtn" class="small active" type="button">Guard All</button>
+      </div>
+    </section>
+
+    <!-- Live Telemetry & Thermal Trends Chart -->
+    <section class="card">
+      <div class="card-title">
+        <span>Telemetry &amp; Thermal Trends</span>
+        <span id="chartSampleBadge" class="chip">0 samples</span>
+      </div>
+      <canvas id="telemetryChartCanvas" style="width:100%;height:160px;display:block;border-radius:12px;background:#06090f;border:1px solid var(--border);margin-bottom:8px;"></canvas>
+      <div class="chips" style="margin-bottom:10px;">
+        <span class="chip cyan">Battery %</span>
+        <span class="chip red">Temp °C</span>
+        <span class="chip green">Free RAM %</span>
+      </div>
+      <div class="grid-4" style="align-items:center;">
+        <button id="alertEnabledBtn" class="small active" type="button">Alerts: ON</button>
+        <input id="alertThermalInput" type="number" min="32" max="65" step="0.5" value="42" title="Thermal alert threshold (°C)" placeholder="°C" />
+        <input id="alertBatteryInput" type="number" min="5" max="50" step="1" value="15" title="Low battery threshold (%)" placeholder="Bat %" />
+        <button id="saveAlertCfgBtn" class="small" type="button">Save</button>
+      </div>
+    </section>
+
+    <!-- Remote Display & Interactive Touch Control -->
+    <section class="card">
+      <div class="card-title">
+        <span>Remote Display &amp; Touch</span>
+        <div class="row" style="gap:6px;">
+          <span id="screenFpsBadge" class="chip cyan hidden">0 FPS</span>
+          <span id="screenStateBadge" class="chip">IDLE</span>
+        </div>
+      </div>
+      <div id="screenStatusMsg" class="muted mono" style="margin-bottom:8px;">Mirror Target screen &amp; control with touch/swipe</div>
+      <div id="screenAccWarning" class="muted hidden" style="margin-bottom:8px;padding:8px 10px;border-radius:10px;border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.12);color:#fcd34d;">
+        Accessibility Service is OFF on Target — enable PulseLink Accessibility on Target phone for remote taps, swipes &amp; typing.
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <button id="screenStartBtn" class="primary" style="flex:1;" type="button">View Screen</button>
+        <button id="screenStopBtn" class="danger" type="button" disabled>Stop Mirror</button>
+      </div>
+      <div class="chips" style="margin-bottom:6px;">
+        <button id="screenQualityBtn" class="small" type="button">Low Data</button>
+        <button id="screenTouchToggleBtn" class="small" type="button">Touch: Off</button>
+      </div>
+      <div id="screenStage" class="screen-stage hidden">
+        <span id="screenOverlayBadge" class="live-overlay">DISPLAY LIVE</span>
+        <img id="screenImg" alt="Live mirrored screen from Target device" />
+        <div id="screenTapDot" class="screen-tap-dot hidden"></div>
+      </div>
+      <div class="grid-4" style="margin-top:10px;">
+        <button id="screenNavBackBtn" class="small" type="button">Back</button>
+        <button id="screenNavHomeBtn" class="small" type="button">Home</button>
+        <button id="screenNavRecentsBtn" class="small" type="button">Recents</button>
+        <button id="screenNavShadeBtn" class="small" type="button">Shade</button>
+        <button id="screenScrollDownBtn" class="small" type="button">Scroll Down</button>
+        <button id="screenScrollUpBtn" class="small" type="button">Scroll Up</button>
+        <button id="screenWakeBtn" class="small" type="button">Wake</button>
+        <button id="screenLockBtn" class="small warn" type="button">Lock</button>
+      </div>
+      <div style="border-top:1px solid var(--border);margin-top:10px;padding-top:10px;">
+        <div class="muted" style="margin-bottom:6px;">Remote Keyboard Injection</div>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="remoteTypeInput" maxlength="400" placeholder="Type into Target's focused field..." />
+          <button id="remoteTypeAppendBtn" class="small" type="button">Append</button>
+          <button id="remoteTypeSendBtn" class="small primary" type="button">Type</button>
+        </div>
+        <div class="chips">
+          <button class="small screen-key-btn" data-key="ENTER" type="button">Enter</button>
+          <button class="small screen-key-btn" data-key="BACKSPACE" type="button">Backspace</button>
+          <button class="small screen-key-btn" data-key="SELECT_ALL" type="button">Select All</button>
+          <button class="small screen-key-btn" data-key="CLEAR" type="button">Clear</button>
+          <button class="small screen-key-btn" data-key="PASTE" type="button">Paste</button>
+        </div>
+      </div>
+    </section>
+
     <!-- Quick & Custom Macros -->
     <section class="card">
       <div class="card-title">
         <span>Quick &amp; Custom Macros</span>
-        <button id="openMacroModalBtn" class="small" type="button">+ Custom Macro</button>
+        <div class="row" style="gap:6px;">
+          <button id="locateNowBtn" class="small" type="button">Locate</button>
+          <button id="openMacroModalBtn" class="small" type="button">+ Custom Macro</button>
+        </div>
       </div>
       <div id="macroChips" class="chips"></div>
+      <div id="lastLocationBox" class="muted mono hidden" style="margin-top:10px;"></div>
+    </section>
+
+    <!-- Smart "If -> Then" Automation Rules -->
+    <section class="card">
+      <div class="card-title">
+        <span>Smart &ldquo;If &rarr; Then&rdquo; Rules</span>
+        <button id="syncRulesBtn" class="small active" type="button">Sync Rules</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
+        <input id="ruleNameInput" maxlength="40" placeholder="Rule name (e.g. Low Battery Locate)" />
+        <div class="grid-2">
+          <select id="ruleTriggerSelect">
+            <option value="BATTERY_BELOW">If Battery &le; %</option>
+            <option value="CHARGER_UNPLUGGED">If Charger Unplugged</option>
+            <option value="CHARGER_PLUGGED">If Charger Plugged In</option>
+            <option value="TEMP_ABOVE">If Temp &ge; °C</option>
+            <option value="SCHEDULE_WINDOW">If Time Window</option>
+          </select>
+          <select id="ruleActionSelect">
+            <option value="LOCATE_PING">Then Locate Ping</option>
+            <option value="ARM_GUARD">Then Arm Motion Guard</option>
+            <option value="ARM_ANTI_THEFT">Then Arm Anti-Theft</option>
+            <option value="SILENCE_RINGER">Then Silence Ringer</option>
+            <option value="SOUND_ALARM">Then Sound Alarm</option>
+            <option value="STOP_ALARM">Then Stop Alarm</option>
+          </select>
+        </div>
+        <div class="grid-3">
+          <input id="ruleParamInput" value="15" placeholder="Threshold / HH:MM-HH:MM" />
+          <input id="ruleCooldownInput" type="number" min="1" max="180" value="5" placeholder="Cooldown (m)" />
+          <button id="addSmartRuleBtn" class="small primary" type="button">Add Rule</button>
+        </div>
+      </div>
+      <div id="smartRulesList" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </section>
+
+    <!-- Geofence & Distance Alert -->
+    <section class="card">
+      <div class="card-title">
+        <span>Geofence &amp; Distance Alert</span>
+        <button id="geofenceToggleBtn" class="small" type="button">Zone: OFF</button>
+      </div>
+      <div id="geofenceStatusMsg" class="muted mono" style="margin-bottom:10px;">Locate Target first, then tap Anchor Here to set safe zone.</div>
+      <div class="chips" style="margin-bottom:8px;">
+        <button id="geofenceAnchorBtn" class="small" type="button" disabled>Anchor Here</button>
+        <button id="gfRadius100Btn" class="small" type="button">100m</button>
+        <button id="gfRadius500Btn" class="small active" type="button">500m</button>
+        <button id="gfRadius1000Btn" class="small" type="button">1km</button>
+        <button id="gfRadius5000Btn" class="small" type="button">5km</button>
+        <button id="gfAutoPollBtn" class="small" type="button">Auto-Check: Off</button>
+      </div>
     </section>
 
     <!-- Security Guard Mode -->
@@ -322,11 +526,35 @@
         <button id="guardSensMedBtn" class="small active" type="button">Sens: Med</button>
         <button id="guardSensHighBtn" class="small" type="button">Sens: High</button>
         <button id="guardSirenBtn" class="small" type="button">Silent Alert</button>
+        <button id="guardNightFlashBtn" class="small" type="button">Night Flash Off</button>
       </div>
       <div id="motionAlertBox" class="photo-box">
         <span id="motionAlertBadge" class="live-overlay">MOTION</span>
         <img id="motionAlertImg" alt="Motion alert snapshot from Target device" />
       </div>
+    </section>
+
+    <!-- Anti-Theft Intruder & Charger Watch -->
+    <section class="card">
+      <div class="card-title">
+        <span>Anti-Theft &amp; Charger Watch</span>
+        <span id="intruderStatusBadge" class="chip">STANDBY</span>
+      </div>
+      <div id="intruderStatusMsg" class="muted mono" style="margin-bottom:10px;">Anti-Theft Watch standby</div>
+      <div class="row" style="margin-bottom:10px;">
+        <button id="intruderToggleBtn" class="primary" style="flex:1;" type="button">Arm Anti-Theft</button>
+      </div>
+      <div class="chips" style="margin-bottom:10px;">
+        <button id="intruderChargerBtn" class="small active" type="button">Unplug: On</button>
+        <button id="intruderPickupBtn" class="small active" type="button">Pickup: On</button>
+        <button id="intruderSnapBtn" class="small active" type="button">Front Snap: On</button>
+        <button id="intruderAlarmBtn" class="small" type="button">Siren: Off</button>
+      </div>
+      <div id="intruderAlertBox" class="photo-box">
+        <span id="intruderAlertBadge" class="live-overlay">INTRUDER</span>
+        <img id="intruderAlertImg" alt="Intruder selfie snapshot from Target device" />
+      </div>
+      <div id="intruderAlertMsg" class="muted mono hidden" style="margin-top:8px;color:var(--red);"></div>
     </section>
 
     <!-- Mirrored Notifications & OTP -->
@@ -391,6 +619,37 @@
         <button id="openUrlBtn" class="small" type="button">Open URL</button>
       </div>
       <div id="pulledClipBox" class="muted mono" style="margin-top:8px;word-break:break-word;"></div>
+    </section>
+
+    <!-- Remote App Launcher -->
+    <section class="card">
+      <div class="card-title">
+        <span>Remote App Launcher</span>
+        <button id="fetchAppsBtn" class="small" type="button">Refresh Apps</button>
+      </div>
+      <input id="appFilterInput" placeholder="Filter apps by name or package..." style="margin-bottom:8px;" />
+      <div id="remoteAppsList" style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;">
+        <div class="muted">Tap Refresh Apps to load launcher apps from Target device.</div>
+      </div>
+    </section>
+
+    <!-- 2-Way Encrypted File & Note Drop -->
+    <section class="card">
+      <div class="card-title">
+        <span>Encrypted File &amp; Note Drop</span>
+        <span class="chip cyan">AES-256-GCM</span>
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <input id="dropNoteInput" placeholder="Encrypted quick note..." />
+        <button id="dropSendNoteBtn" class="small primary" type="button">Send Note</button>
+      </div>
+      <div class="row" style="margin-bottom:10px;">
+        <button id="dropPickFileBtn" class="small" style="flex:1;" type="button">Send Encrypted File (&le; 220 KB)</button>
+        <input id="dropFileInput" type="file" class="hidden" />
+      </div>
+      <div id="dropEntriesList" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="muted">Send or receive Secret_PIN encrypted notes &amp; files here.</div>
+      </div>
     </section>
 
     <!-- Phone Call & SMS -->
@@ -490,6 +749,29 @@
         <button id="resetBrokerBtn" class="small" type="button">Reset Default</button>
       </div>
     </div>
+    <div style="border-top:1px solid var(--border);padding-top:12px;margin-bottom:12px;">
+      <div class="muted" style="margin-bottom:6px;">Rotate Active Target Secret PIN (Live)</div>
+      <div class="row" style="margin-bottom:6px;">
+        <input id="rotatePinInput" placeholder="New Secret PIN (8+ chars, blank = auto)" />
+        <button id="rotatePinBtn" class="small warn" type="button">Rotate PIN</button>
+      </div>
+      <div class="muted mono" style="font-size:11px;">Target rotates first, signs ACK with old PIN, then Controller re-keys automatically.</div>
+    </div>
+    <div style="border-top:1px solid var(--border);padding-top:12px;margin-bottom:12px;">
+      <div class="muted" style="margin-bottom:6px;">Encrypted Backup / Transfer (AES-256-GCM)</div>
+      <input id="backupPassphraseInput" type="password" placeholder="Passphrase (min 8 chars)" style="margin-bottom:8px;" />
+      <div class="grid-2" style="margin-bottom:8px;">
+        <button id="backupExportBtn" class="small active" type="button">Export Bundle</button>
+        <button id="backupDownloadBtn" class="small" type="button" disabled>Download File</button>
+      </div>
+      <textarea id="backupPayloadArea" rows="3" placeholder="Generated PLBACKUP1:... bundle or paste bundle to import..." style="margin-bottom:8px;"></textarea>
+      <div class="grid-2">
+        <button id="backupImportBtn" class="small" type="button">Decrypt &amp; Import</button>
+        <button id="backupUploadBtn" class="small" type="button">Load Backup File</button>
+      </div>
+      <input id="backupFileInput" type="file" accept=".txt,.json,.plbackup" class="hidden" />
+      <div id="backupStatusMsg" class="muted mono" style="margin-top:6px;"></div>
+    </div>
     <div style="display:flex;flex-direction:column;gap:8px;">
       <button id="addSecondDeviceBtn" class="primary" type="button">+ Pair Another Phone</button>
       <button id="resetAllDevicesBtn" class="danger" type="button">Unpair &amp; Clear All Storage</button>
@@ -505,8 +787,11 @@
       <button id="closeQrBtn" class="small" type="button">Close</button>
     </div>
     <video id="qrVideo" class="qr-video" playsinline muted></video>
-    <canvas id="qrCanvas" class="hidden"></canvas>
-    <p id="qrStatus" class="muted" style="margin-bottom:0;">Point camera at the QR code on Target phone...</p>
+    <p id="qrStatus" class="muted" style="margin:8px 0;">Point camera at the QR code on Target phone...</p>
+    <div class="row" style="margin-top:8px;">
+      <input id="qrPasteInput" placeholder="Or paste pulselink://pair?... URI" />
+      <button id="qrPasteBtn" class="small primary" type="button">Import</button>
+    </div>
   </div>
 </div>
 
@@ -563,13 +848,18 @@
   const CLIENT_KEY = "pulselink_ctrl_client_v1";
   const MACROS_KEY = "pulselink_macros_v1";
   const BROKER_KEY = "pulselink_broker_url_v1";
+  const GEOFENCE_KEY = "pulselink_geofence_v1";
+  const RULES_KEY = "pulselink_smart_rules_v1";
+  const ALERT_CFG_KEY = "pulselink_alert_cfg_v1";
   const ALLOWED_ACTIONS = new Set([
     "MEDIA_PLAY_PAUSE", "MEDIA_NEXT", "MEDIA_PREV", "VOLUME_UP", "VOLUME_DOWN", "VOLUME_SET",
     "TORCH_ON", "TORCH_OFF", "FIND_RING_START", "FIND_RING_STOP", "RINGER_MODE", "VIBRATE_PATTERN",
     "TTS_SPEAK", "CLIPBOARD_PUSH", "CLIPBOARD_PULL", "OPEN_URL", "CALL_DIAL", "SMS_COMPOSE",
     "CAMERA_SNAP", "STREAM_START", "STREAM_STOP", "STREAM_ZOOM", "GUARD_MODE", "NOTIF_DISMISS",
     "SHELL_EXEC", "LOCATE_PING", "NAV_BACK", "NAV_HOME", "NAV_RECENTS", "NAV_NOTIFICATIONS",
-    "NAV_LOCK", "WAKE_SCREEN", "PING"
+    "NAV_LOCK", "WAKE_SCREEN", "INTRUDER_WATCH", "APP_LIST", "APP_LAUNCH", "FILE_DROP", "PIN_ROTATE",
+    "SCREEN_START", "SCREEN_STOP", "SCREEN_TOUCH", "SCREEN_SWIPE", "SCREEN_TYPE", "SCREEN_KEY",
+    "RULES_SYNC", "PING"
   ]);
   const AUTO_STOP_OPTS = [
     { minutes: 5, label: "Timer: 5m" },
@@ -577,6 +867,256 @@
     { minutes: 3, label: "Timer: 3m" },
     { minutes: 0, label: "Timer: Off" }
   ];
+
+  // Offline self-contained native WebSocket MQTT 3.1.1 client (no third-party CDN scripts)
+  class PulseMqttClient {
+    constructor(url, opts) {
+      this.url = url;
+      this.clientId = opts.clientId;
+      this.clean = Boolean(opts.clean);
+      this.keepaliveSec = Number(opts.keepalive || 30);
+      this.reconnectPeriod = Number(opts.reconnectPeriod || 3000);
+      this.handlers = new Map();
+      this.ws = null;
+      this.connected = false;
+      this.ended = false;
+      this.nextPid = 1;
+      this.rxBuf = new Uint8Array(0);
+      this.pingTimer = null;
+      this.reconnectTimer = null;
+      this.enc = new TextEncoder();
+      this.dec = new TextDecoder();
+      this._openSocket();
+    }
+
+    on(event, fn) {
+      if (!this.handlers.has(event)) this.handlers.set(event, []);
+      this.handlers.get(event).push(fn);
+    }
+
+    _emit(event, ...args) {
+      const list = this.handlers.get(event) || [];
+      for (const fn of list) {
+        try { fn(...args); } catch (_) {}
+      }
+    }
+
+    _nextPacketId() {
+      const id = this.nextPid;
+      this.nextPid = (this.nextPid % 65535) + 1;
+      return id;
+    }
+
+    _encodeStr(s) {
+      const bytes = this.enc.encode(String(s || ""));
+      const out = new Uint8Array(2 + bytes.length);
+      out[0] = (bytes.length >> 8) & 0xff;
+      out[1] = bytes.length & 0xff;
+      out.set(bytes, 2);
+      return out;
+    }
+
+    _encodeRemLen(len) {
+      const out = [];
+      let x = len;
+      do {
+        let d = x % 128;
+        x = Math.floor(x / 128);
+        if (x > 0) d |= 0x80;
+        out.push(d);
+      } while (x > 0);
+      return new Uint8Array(out);
+    }
+
+    _concat(parts) {
+      const total = parts.reduce((sum, p) => sum + p.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    }
+
+    _sendRaw(bytes) {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(bytes);
+        return true;
+      }
+      return false;
+    }
+
+    _sendConnect() {
+      const varHdr = new Uint8Array([
+        0x00, 0x04, 0x4d, 0x51, 0x54, 0x54,
+        0x04,
+        this.clean ? 0x02 : 0x00,
+        (this.keepaliveSec >> 8) & 0xff,
+        this.keepaliveSec & 0xff
+      ]);
+      const payload = this._encodeStr(this.clientId);
+      const rem = this._encodeRemLen(varHdr.length + payload.length);
+      this._sendRaw(this._concat([new Uint8Array([0x10]), rem, varHdr, payload]));
+    }
+
+    subscribe(topics, opts) {
+      const list = Array.isArray(topics) ? topics : [topics];
+      const qos = Number(opts?.qos ?? 1);
+      const pid = this._nextPacketId();
+      const parts = [new Uint8Array([(pid >> 8) & 0xff, pid & 0xff])];
+      for (const t of list) {
+        parts.push(this._encodeStr(t));
+        parts.push(new Uint8Array([qos & 0x03]));
+      }
+      const body = this._concat(parts);
+      const rem = this._encodeRemLen(body.length);
+      this._sendRaw(this._concat([new Uint8Array([0x82]), rem, body]));
+    }
+
+    publish(topic, message, opts) {
+      if (!this.connected) return false;
+      const qos = Number(opts?.qos ?? 0) & 0x03;
+      const retain = opts?.retain ? 1 : 0;
+      const header = 0x30 | (qos << 1) | retain;
+      const tBytes = this._encodeStr(topic);
+      const pBytes = this.enc.encode(String(message ?? ""));
+      const parts = [tBytes];
+      if (qos > 0) {
+        const pid = this._nextPacketId();
+        parts.push(new Uint8Array([(pid >> 8) & 0xff, pid & 0xff]));
+      }
+      parts.push(pBytes);
+      const body = this._concat(parts);
+      const rem = this._encodeRemLen(body.length);
+      return this._sendRaw(this._concat([new Uint8Array([header]), rem, body]));
+    }
+
+    _openSocket() {
+      if (this.ended) return;
+      clearTimeout(this.reconnectTimer);
+      clearInterval(this.pingTimer);
+      this.connected = false;
+      this.rxBuf = new Uint8Array(0);
+      let ws;
+      try {
+        ws = new WebSocket(this.url, "mqtt");
+      } catch (_) {
+        this._scheduleReconnect();
+        return;
+      }
+      ws.binaryType = "arraybuffer";
+      this.ws = ws;
+
+      ws.onopen = () => {
+        if (this.ws !== ws || this.ended) return;
+        this._sendConnect();
+        this.pingTimer = setInterval(() => {
+          if (this.connected) this._sendRaw(new Uint8Array([0xc0, 0x00]));
+        }, Math.max(10000, (this.keepaliveSec - 5) * 1000));
+      };
+
+      ws.onmessage = (ev) => {
+        if (this.ws !== ws || this.ended) return;
+        const chunk = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : null;
+        if (!chunk || chunk.length === 0) return;
+        this.rxBuf = this._concat([this.rxBuf, chunk]);
+        this._drainRx();
+      };
+
+      ws.onclose = () => {
+        if (this.ws !== ws) return;
+        const wasConn = this.connected;
+        this.connected = false;
+        clearInterval(this.pingTimer);
+        if (!this.ended) {
+          if (wasConn) this._emit("offline");
+          this._scheduleReconnect();
+        }
+      };
+
+      ws.onerror = () => {
+        if (this.ws !== ws || this.ended) return;
+        try { ws.close(); } catch (_) {}
+      };
+    }
+
+    _scheduleReconnect() {
+      if (this.ended) return;
+      clearTimeout(this.reconnectTimer);
+      this._emit("reconnect");
+      this.reconnectTimer = setTimeout(() => this._openSocket(), this.reconnectPeriod);
+    }
+
+    _drainRx() {
+      while (this.rxBuf.length >= 2) {
+        const b0 = this.rxBuf[0];
+        let mult = 1;
+        let remLen = 0;
+        let idx = 1;
+        let encodedByte = 0;
+        let varintComplete = true;
+        do {
+          if (idx >= this.rxBuf.length) { varintComplete = false; break; }
+          encodedByte = this.rxBuf[idx++];
+          remLen += (encodedByte & 0x7f) * mult;
+          if (mult > 128 * 128 * 128 || remLen > 2097152) {
+            try { this.ws?.close(); } catch (_) {}
+            this.rxBuf = new Uint8Array(0);
+            return;
+          }
+          mult *= 128;
+        } while ((encodedByte & 0x80) !== 0);
+        if (!varintComplete || this.rxBuf.length < idx + remLen) break;
+
+        const body = this.rxBuf.slice(idx, idx + remLen);
+        this.rxBuf = this.rxBuf.slice(idx + remLen);
+        const type = b0 & 0xf0;
+
+        if (type === 0x20 && body.length >= 2) {
+          const sessionPresent = (body[0] & 0x01) !== 0;
+          const rc = body[1];
+          if (rc === 0) {
+            this.connected = true;
+            this._emit("connect", { sessionPresent });
+          } else {
+            try { this.ws?.close(); } catch (_) {}
+          }
+        } else if (type === 0x30 && body.length >= 2) {
+          const qos = (b0 >> 1) & 0x03;
+          const tLen = (body[0] << 8) | body[1];
+          let pos = 2 + tLen;
+          if (pos > body.length) continue;
+          const topic = this.dec.decode(body.slice(2, pos));
+          if (qos > 0) {
+            if (pos + 2 > body.length) continue;
+            const pid = (body[pos] << 8) | body[pos + 1];
+            pos += 2;
+            if (qos === 1) {
+              this._sendRaw(new Uint8Array([0x40, 0x02, (pid >> 8) & 0xff, pid & 0xff]));
+            }
+          }
+          const payload = body.slice(pos);
+          this._emit("message", topic, payload);
+        }
+      }
+    }
+
+    reconnect() {
+      if (this.ended) return;
+      try { this.ws?.close(); } catch (_) {}
+      this._openSocket();
+    }
+
+    end() {
+      this.ended = true;
+      this.connected = false;
+      clearInterval(this.pingTimer);
+      clearTimeout(this.reconnectTimer);
+      try { this.ws?.close(); } catch (_) {}
+      this.ws = null;
+    }
+  }
 
   const state = {
     devices: [],
@@ -590,6 +1130,7 @@
       ringing: false,
       volumePct: 50,
       ringerMode: "NORMAL",
+      accessibilityEnabled: false,
       storageFreeMb: 0,
       ramFreePct: 0,
       batteryTempTenthsC: 0
@@ -625,11 +1166,40 @@
     guardLens: "BACK",
     guardSensitivity: "MEDIUM",
     guardSiren: false,
+    guardNightFlash: false,
     guardMessage: "Guard standby",
+    lastLocation: null,
+    geofence: { enabled: false, centerLat: 0, centerLon: 0, radiusMeters: 500, autoPollMinutes: 0 },
+    geofenceDistanceMeters: null,
+    geofenceBreachActive: false,
+    geofenceBreachAlerted: false,
+    geofencePollTimer: null,
+    lastBackupBundle: "",
     notifications: [],
     customMacros: [],
     macroDraft: [],
+    intruderWatch: { armed: false, charger: true, pickup: true, snap: true, alarm: false },
+    intruderMessage: "Anti-Theft Watch standby",
+    intruderAlert: null,
+    remoteApps: [],
+    dropEntries: [],
+    pendingPinRotations: new Map(),
+    screenVideoState: "IDLE",
+    screenQuality: "LOW",
+    screenTouchEnabled: false,
+    screenNeedsConsent: false,
+    screenStatusMsg: "Mirror Target screen & control with touch/swipe",
+    screenFps: 0,
+    screenFpsCount: 0,
+    screenFpsWindowStart: 0,
     lastTelemetryTs: 0,
+    fleetKey: "",
+    fleetStatus: {},
+    fleetTelemetryTs: {},
+    telemetryHistory: {},
+    telemetryAlerts: { enabled: true, thermalThresholdC: 42.0, lowBatteryThresholdPct: 15 },
+    activeTelemetryAlert: "",
+    smartRules: [],
     seenMsgIds: new Set(),
     seenMsgOrder: []
   };
@@ -800,6 +1370,41 @@
     } catch (_) {
       state.customMacros = [];
     }
+    try {
+      const gf = JSON.parse(localStorage.getItem(GEOFENCE_KEY) || "{}");
+      const lat = Number(gf?.centerLat || 0);
+      const lon = Number(gf?.centerLon || 0);
+      const valid = Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && !(lat === 0 && lon === 0);
+      const rad = Math.max(50, Math.min(50000, Number(gf?.radiusMeters || 500) || 500));
+      const poll = [0, 5, 15].includes(Number(gf?.autoPollMinutes)) ? Number(gf.autoPollMinutes) : 0;
+      state.geofence = {
+        enabled: Boolean(gf?.enabled) && valid,
+        centerLat: valid ? lat : 0,
+        centerLon: valid ? lon : 0,
+        radiusMeters: rad,
+        autoPollMinutes: poll
+      };
+    } catch (_) {
+      state.geofence = { enabled: false, centerLat: 0, centerLon: 0, radiusMeters: 500, autoPollMinutes: 0 };
+    }
+    try {
+      const rawRules = JSON.parse(localStorage.getItem(RULES_KEY) || "[]");
+      state.smartRules = normalizeSmartRulesArray(rawRules);
+    } catch (_) {
+      state.smartRules = [];
+    }
+    try {
+      const ac = JSON.parse(localStorage.getItem(ALERT_CFG_KEY) || "{}");
+      const therm = Math.max(32, Math.min(65, Number(ac?.thermalThresholdC || 42) || 42));
+      const lowBat = Math.max(5, Math.min(50, Math.round(Number(ac?.lowBatteryThresholdPct || 15) || 15)));
+      state.telemetryAlerts = {
+        enabled: ac?.enabled !== false,
+        thermalThresholdC: therm,
+        lowBatteryThresholdPct: lowBat
+      };
+    } catch (_) {
+      state.telemetryAlerts = { enabled: true, thermalThresholdC: 42.0, lowBatteryThresholdPct: 15 };
+    }
   }
 
   function persistStorage() {
@@ -868,6 +1473,8 @@
     el("targetIdLabel").textContent = "ID: " + active.deviceId;
     ensureMqttConnected(active);
     refreshStatusBadges();
+    renderFleetGrid();
+    drawTelemetryChart();
   }
 
   function disconnectMqtt() {
@@ -875,6 +1482,11 @@
     resetStreamPlayback();
     state.streamVideoState = "IDLE";
     state.streamAudioState = "IDLE";
+    state.screenVideoState = "IDLE";
+    state.screenNeedsConsent = false;
+    state.screenFps = 0;
+    state.screenFpsCount = 0;
+    state.screenFpsWindowStart = 0;
     state.lastTelemetryTs = 0;
     state.lastRttMs = null;
     state.pendingRttMap.clear();
@@ -885,6 +1497,7 @@
       ringing: false,
       volumePct: 50,
       ringerMode: "NORMAL",
+      accessibilityEnabled: false,
       storageFreeMb: 0,
       ramFreePct: 0,
       batteryTempTenthsC: 0
@@ -910,45 +1523,87 @@
     state.guardArmed = false;
     state.guardMessage = "Guard standby";
     state.notifications = [];
+    state.lastLocation = null;
+    state.geofenceBreachAlerted = false;
+    state.intruderWatch = { armed: false, charger: true, pickup: true, snap: true, alarm: false };
+    state.intruderMessage = "Anti-Theft Watch standby";
+    state.intruderAlert = null;
+    state.remoteApps = [];
+    state.dropEntries = [];
+    state.pendingPinRotations.clear();
+    el("appFilterInput").value = "";
     el("motionAlertBox").style.display = "none";
     el("motionAlertImg").removeAttribute("src");
+    el("intruderAlertBox").style.display = "none";
+    el("intruderAlertImg").removeAttribute("src");
+    el("intruderAlertMsg").classList.add("hidden");
+    state.screenVideoState = "IDLE";
+    state.screenTouchEnabled = false;
+    state.screenNeedsConsent = false;
+    state.screenStatusMsg = "Mirror Target screen & control with touch/swipe";
+    state.screenFps = 0;
+    state.screenFpsCount = 0;
+    state.screenFpsWindowStart = 0;
+    el("screenStage").classList.add("hidden");
+    el("screenImg").removeAttribute("src");
+    el("screenTapDot").classList.add("hidden");
+    refreshScreenDisplayUi();
     renderNotifications();
     refreshGuardUi();
+    refreshIntruderUi();
+    renderRemoteApps();
+    renderDropEntries();
+    renderLocationAndGeofence(getActiveDevice()?.displayName || "Target");
     renderMacros();
   }
 
   function ensureMqttConnected(target) {
-    if (state.mqttClient && state.subscribedDeviceId === target.deviceId && state.connectedBrokerUrl === state.brokerUrl) return;
+    const fleetKey = state.devices.map((d) => d.deviceId).sort().join(",");
+    if (
+      state.mqttClient &&
+      state.subscribedDeviceId === target.deviceId &&
+      state.fleetKey === fleetKey &&
+      state.connectedBrokerUrl === state.brokerUrl
+    ) {
+      return;
+    }
     disconnectMqtt();
     resetDashboardForTargetSwitch();
 
     const prefix = `pulselink/v1/${target.deviceId}`;
     state.subscribedDeviceId = target.deviceId;
+    state.fleetKey = fleetKey;
     state.connectedBrokerUrl = state.brokerUrl;
     state.presenceOnline = false;
     state.lastHeartbeatMs = 0;
 
-    const client = mqtt.connect(state.brokerUrl, {
+    const client = new PulseMqttClient(state.brokerUrl, {
       clientId: state.clientId,
       clean: false,
       keepalive: 30,
-      reconnectPeriod: 3000,
-      connectTimeout: 12000
+      reconnectPeriod: 3000
     });
     state.mqttClient = client;
 
     client.on("connect", (connack) => {
-      client.subscribe([
+      const subs = new Set([
         `${prefix}/presence`,
         `${prefix}/telemetry`,
         `${prefix}/ack`,
         `${prefix}/media`
-      ], { qos: 1 });
+      ]);
+      state.devices.forEach((d) => {
+        subs.add(`pulselink/v1/${d.deviceId}/presence`);
+        subs.add(`pulselink/v1/${d.deviceId}/telemetry`);
+      });
+      client.subscribe(Array.from(subs), { qos: 1 });
       el("brokerDetail").textContent = connack.sessionPresent
         ? `Connected (Session Resumed) • ${state.brokerUrl}`
         : `Connected to ${state.brokerUrl}`;
       appendLog(`MQTT connected to ${state.brokerUrl} (clean_session=false)`);
       refreshStatusBadges();
+      renderFleetGrid();
+      drawTelemetryChart();
     });
 
     client.on("reconnect", () => {
@@ -961,12 +1616,16 @@
       refreshStatusBadges();
     });
 
+    const textDecoder = new TextDecoder();
     client.on("message", async (topic, payloadBuf) => {
       const current = getActiveDevice();
-      if (!current || topic.indexOf(`pulselink/v1/${current.deviceId}/`) !== 0) return;
+      if (!current) return;
+      const targetDev = state.devices.find((d) => topic.indexOf(`pulselink/v1/${d.deviceId}/`) === 0);
+      if (!targetDev) return;
+      const isActiveTarget = targetDev.deviceId === current.deviceId;
       if (!payloadBuf || payloadBuf.length > 1600000) return;
       let data;
-      try { data = JSON.parse(payloadBuf.toString()); } catch (_) { return; }
+      try { data = JSON.parse(textDecoder.decode(payloadBuf)); } catch (_) { return; }
 
       if (topic.endsWith("/presence")) {
         const presId = String(data.deviceId || "").trim();
@@ -974,47 +1633,99 @@
         const presSource = String(data.source || "LWT").trim();
         const presTs = Number(data.ts || 0);
         const presSig = String(data.sig || "");
-        if (presId !== current.deviceId || !presStatus || !presSource || !Number.isFinite(presTs) || presTs <= 0) return;
+        if (presId !== targetDev.deviceId || !presStatus || !presSource || !Number.isFinite(presTs) || presTs <= 0) return;
         if (presSource.toUpperCase() !== "LWT" && Math.abs(Date.now() - presTs) > 300000) return;
-        const expectedPresSig = await hmacSha256Hex(current.secretPin, `${presId}|${presStatus}|${presSource}|${presTs}`);
+        const expectedPresSig = await hmacSha256Hex(targetDev.secretPin, `${presId}|${presStatus}|${presSource}|${presTs}`);
         if (!constantTimeEquals(expectedPresSig, presSig)) return;
-        if (!recordInboundNonce(`presence:${presSource}:${presTs}:${presStatus}`)) return;
+        if (!recordInboundNonce(`presence:${targetDev.deviceId}:${presSource}:${presTs}:${presStatus}`)) return;
 
-        state.presenceOnline = presStatus === "ONLINE";
+        const isOnlineNow = presStatus === "ONLINE";
+        const prevFleet = state.fleetStatus[targetDev.deviceId] || {
+          deviceId: targetDev.deviceId,
+          displayName: targetDev.displayName
+        };
+        state.fleetStatus[targetDev.deviceId] = {
+          ...prevFleet,
+          online: isOnlineNow,
+          presenceSource: presSource,
+          lastSeenMs: isOnlineNow ? Date.now() : (prevFleet.lastSeenMs || 0)
+        };
+        renderFleetGrid();
+        if (!isActiveTarget) return;
+
+        state.presenceOnline = isOnlineNow;
         state.presenceSource = presSource;
         if (state.presenceOnline) {
           state.lastHeartbeatMs = Date.now();
-        } else if (state.streamVideoState === "STREAMING" || state.streamVideoState === "STARTING") {
-          resetStreamPlayback();
-          state.streamVideoState = "STOPPED";
-          state.streamAudioState = "STOPPED";
-          el("liveOverlayBadge").classList.add("hidden");
-          el("streamStatusMsg").textContent = "Target went offline; live stream ended";
-          refreshStreamBadges();
+        } else {
+          if (state.streamVideoState === "STREAMING" || state.streamVideoState === "STARTING") {
+            resetStreamPlayback();
+            state.streamVideoState = "STOPPED";
+            state.streamAudioState = "STOPPED";
+            el("liveOverlayBadge").classList.add("hidden");
+            el("streamStatusMsg").textContent = "Target went offline; live stream ended";
+            refreshStreamBadges();
+          }
+          if (state.screenVideoState === "STREAMING" || state.screenVideoState === "STARTING") {
+            state.screenVideoState = "STOPPED";
+            state.screenNeedsConsent = false;
+            state.screenFps = 0;
+            state.screenStatusMsg = "Target went offline; display mirror ended";
+            refreshScreenDisplayUi();
+          }
         }
         appendLog(`Presence -> ${presStatus} (${state.presenceSource})`);
         refreshStatusBadges();
       } else if (topic.endsWith("/telemetry")) {
-        if (data.deviceId !== current.deviceId) return;
+        if (data.deviceId !== targetDev.deviceId) return;
         const telTs = Number(data.ts || 0);
-        if (!Number.isFinite(telTs) || telTs < state.lastTelemetryTs) return;
+        const lastFleetTs = Number(state.fleetTelemetryTs[targetDev.deviceId] || 0);
+        if (!Number.isFinite(telTs) || telTs < lastFleetTs) return;
         const displayName = String(data.displayName || "");
         const ringerMode = String(data.ringerMode || "NORMAL");
         const storageFreeMb = Math.max(0, Number(data.storageFreeMb ?? 0) || 0);
         const ramFreePct = Math.max(0, Math.min(100, Number(data.ramFreePct ?? 0) || 0));
         const batteryTempTenthsC = Math.max(0, Math.min(1200, Number(data.batteryTempTenthsC ?? 0) || 0));
         const canonical = `${data.deviceId}|${displayName}|${data.batteryPct}|${data.charging}|${data.network}|${data.torchOn}|${data.volumePct}|${data.ringing}|${ringerMode}|${data.accessibilityEnabled}|${storageFreeMb}|${ramFreePct}|${batteryTempTenthsC}|${data.ts}`;
-        const expectedSig = await hmacSha256Hex(current.secretPin, canonical);
+        const expectedSig = await hmacSha256Hex(targetDev.secretPin, canonical);
         if (!constantTimeEquals(expectedSig, data.sig)) return;
+        state.fleetTelemetryTs[targetDev.deviceId] = telTs;
+
+        const batPct = Math.max(0, Math.min(100, Number(data.batteryPct ?? 100)));
+        const tempC = batteryTempTenthsC / 10.0;
+        const prevFleet = state.fleetStatus[targetDev.deviceId] || {};
+        state.fleetStatus[targetDev.deviceId] = {
+          ...prevFleet,
+          deviceId: targetDev.deviceId,
+          displayName: displayName || prevFleet.displayName || targetDev.displayName,
+          online: true,
+          presenceSource: "HEARTBEAT",
+          batteryPct: batPct,
+          charging: Boolean(data.charging),
+          tempC,
+          ramFreePct,
+          network: data.network || "WIFI",
+          torchOn: Boolean(data.torchOn),
+          ringing: Boolean(data.ringing),
+          lastSeenMs: Date.now()
+        };
+        const hist = state.telemetryHistory[targetDev.deviceId] || [];
+        hist.push({ ts: Date.now(), batteryPct: batPct, tempC, ramFreePct });
+        if (hist.length > 40) hist.splice(0, hist.length - 40);
+        state.telemetryHistory[targetDev.deviceId] = hist;
+        renderFleetGrid();
+
+        if (!isActiveTarget) return;
         state.lastTelemetryTs = telTs;
         state.telemetry = {
-          batteryPct: data.batteryPct ?? 100,
+          batteryPct: batPct,
           charging: Boolean(data.charging),
           network: data.network || "WIFI",
           torchOn: Boolean(data.torchOn),
           volumePct: Number(data.volumePct ?? 50),
           ringing: Boolean(data.ringing),
           ringerMode: ringerMode,
+          accessibilityEnabled: Boolean(data.accessibilityEnabled),
           storageFreeMb,
           ramFreePct,
           batteryTempTenthsC
@@ -1022,8 +1733,12 @@
         state.presenceOnline = true;
         state.lastHeartbeatMs = Date.now();
         if (displayName) el("targetTitle").textContent = displayName;
+        evaluateTelemetryAlert(batPct, tempC);
+        drawTelemetryChart();
         refreshStatusBadges();
+        refreshScreenDisplayUi();
       } else if (topic.endsWith("/ack")) {
+        if (!isActiveTarget) return;
         const ackId = String(data.id || "").trim();
         if (!ackId) return;
         const tsNum = Number(data.ts || 0);
@@ -1047,7 +1762,24 @@
           const term = el("shellOutput");
           term.textContent = `$ ${data.message}\n` + (data.extra || "");
         }
+        if (data.action === "PIN_ROTATE") {
+          const rot = state.pendingPinRotations.get(ackId);
+          state.pendingPinRotations.delete(ackId);
+          if (data.status === "ACKED" && rot && rot.deviceId === current.deviceId) {
+            state.devices = state.devices.map((d) =>
+              d.deviceId === rot.deviceId ? { ...d, secretPin: rot.newPin } : d
+            );
+            persistStorage();
+            appendLog(`Target Secret PIN rotated & synced for ${current.displayName}`);
+            showToast("Secret PIN rotated & synced!");
+            disconnectMqtt();
+            renderView();
+          } else if (data.status === "FAILED") {
+            showToast("PIN rotation failed: " + (data.message || "Target error"));
+          }
+        }
       } else if (topic.endsWith("/media")) {
+        if (!isActiveTarget) return;
         const mediaId = String(data.id || "").trim();
         if (!mediaId) return;
         const tsNum = Number(data.ts || 0);
@@ -1105,6 +1837,38 @@
             el("streamStatusMsg").textContent = String(data.message).slice(0, 200);
           }
           refreshStreamBadges();
+        } else if (data.kind === "SCREEN_FRAME" && typeof data.base64 === "string" && data.base64.length <= 620000 && /^[A-Za-z0-9+/=]+$/.test(data.base64)) {
+          const nowMs = Date.now();
+          if (!state.screenFpsWindowStart) state.screenFpsWindowStart = nowMs;
+          state.screenFpsCount += 1;
+          if (nowMs - state.screenFpsWindowStart >= 1000) {
+            state.screenFps = state.screenFpsCount;
+            state.screenFpsCount = 0;
+            state.screenFpsWindowStart = nowMs;
+          }
+          state.screenVideoState = "STREAMING";
+          state.screenNeedsConsent = false;
+          el("screenImg").src = "data:image/jpeg;base64," + data.base64;
+          el("screenStage").classList.remove("hidden");
+          const w = Number(data.w || 0);
+          const h = Number(data.h || 0);
+          el("screenOverlayBadge").textContent = w > 0 && h > 0 ? `DISPLAY • ${w}x${h}` : "DISPLAY LIVE";
+          refreshScreenDisplayUi();
+        } else if (data.kind === "SCREEN_STATUS") {
+          state.screenVideoState = String(data.videoState || "IDLE").toUpperCase();
+          state.screenNeedsConsent = Boolean(data.needsConsent);
+          if (data.quality) {
+            state.screenQuality = String(data.quality).toUpperCase() === "MEDIUM" ? "MEDIUM" : "LOW";
+          }
+          if (data.message) {
+            state.screenStatusMsg = String(data.message).slice(0, 220);
+          }
+          if (state.screenVideoState === "STOPPED" || state.screenVideoState === "ERROR") {
+            state.screenFps = 0;
+            state.screenFpsCount = 0;
+            state.screenFpsWindowStart = 0;
+          }
+          refreshScreenDisplayUi();
         } else if (data.kind === "NOTIFICATION_EVENT") {
           const title = String(data.title || "").slice(0, 120);
           const text = String(data.text || "").slice(0, 260);
@@ -1131,8 +1895,74 @@
           state.guardLens = String(data.lens || "BACK").toUpperCase() === "FRONT" ? "FRONT" : "BACK";
           state.guardMessage = String(data.message || (state.guardArmed ? "Guard armed" : "Guard standby")).slice(0, 200);
           refreshGuardUi();
+        } else if (data.kind === "INTRUDER_STATUS") {
+          state.intruderWatch = {
+            armed: Boolean(data.armed),
+            charger: data.charger !== false,
+            pickup: data.pickup !== false,
+            snap: data.snap !== false,
+            alarm: Boolean(data.alarm)
+          };
+          state.intruderMessage = String(data.message || (state.intruderWatch.armed ? "Anti-Theft Watch ARMED" : "Anti-Theft Watch standby")).slice(0, 200);
+          refreshIntruderUi();
+        } else if (data.kind === "INTRUDER_ALERT") {
+          const reason = String(data.reason || "TAMPER").slice(0, 48);
+          const msgTxt = String(data.message || "Anti-Theft Alert triggered").slice(0, 220);
+          state.intruderMessage = msgTxt;
+          el("intruderAlertMsg").textContent = `${reason}: ${msgTxt}`;
+          el("intruderAlertMsg").classList.remove("hidden");
+          if (typeof data.base64 === "string" && data.base64.length > 0 && data.base64.length <= 600000 && /^[A-Za-z0-9+/=]+$/.test(data.base64)) {
+            el("intruderAlertImg").src = "data:image/jpeg;base64," + data.base64;
+            el("intruderAlertBadge").textContent = `INTRUDER • ${reason}`;
+            el("intruderAlertBox").style.display = "block";
+          }
+          appendLog(`ANTI-THEFT ALERT [${reason}]: ${msgTxt}`);
+          showToast(`Anti-Theft Alert: ${reason}`);
+          refreshIntruderUi();
+        } else if (data.kind === "APP_LIST" && Array.isArray(data.apps)) {
+          state.remoteApps = data.apps.slice(0, 80).map((a) => ({
+            label: String(a?.label || a?.pkg || "App").slice(0, 48),
+            pkg: String(a?.pkg || "").trim().slice(0, 120)
+          })).filter((a) => a.pkg.length >= 3);
+          renderRemoteApps();
+          appendLog(`Synced ${state.remoteApps.length} launcher app(s)`);
+        } else if (data.kind === "FILE_DROP" && typeof data.envelope === "string") {
+          try {
+            const plainBytes = await decryptPinGcm(data.envelope, current.secretPin);
+            if (plainBytes.length > 0 && plainBytes.length <= 260000) {
+              const isNote = Boolean(data.isNote);
+              const name = String(data.name || "drop.bin").replace(/[^A-Za-z0-9._\- ]/g, "_").slice(0, 80) || "drop.bin";
+              const mime = String(data.mime || "application/octet-stream").slice(0, 80);
+              const noteText = isNote ? new TextDecoder().decode(plainBytes).slice(0, 8000) : null;
+              state.dropEntries = [{
+                id: mediaId,
+                name,
+                mime,
+                isNote,
+                textContent: noteText,
+                bytes: plainBytes,
+                sizeBytes: plainBytes.length,
+                direction: "INBOUND",
+                ts: tsNum
+              }, ...state.dropEntries].slice(0, 15);
+              renderDropEntries();
+              appendLog(`Encrypted Drop received: ${isNote ? "Note" : name} (${plainBytes.length} B)`);
+              showToast(`Encrypted ${isNote ? "note" : name} received`);
+            }
+          } catch (_) {
+            appendLog("Failed to decrypt incoming FILE_DROP (PIN mismatch or corrupted payload)");
+          }
         } else if (data.kind === "SHELL" && typeof data.output === "string") {
           el("shellOutput").textContent = data.output;
+        } else if (data.kind === "LOCATION") {
+          const lat = Number(data.lat);
+          const lon = Number(data.lon);
+          const acc = Number(data.acc || 0);
+          if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+            state.lastLocation = { latitude: lat, longitude: lon, accuracyMeters: acc, provider: String(data.provider || "network"), ts: tsNum };
+            renderLocationAndGeofence(current.displayName);
+            appendLog(`Location fix: ${lat.toFixed(4)}, ${lon.toFixed(4)} (±${Math.round(acc)}m)`);
+          }
         }
       }
     });
@@ -1331,41 +2161,46 @@
 
   async function startQrScanner() {
     el("qrModal").classList.remove("hidden");
-    el("qrStatus").textContent = "Starting camera...";
+    el("qrPasteInput").value = "";
+    const hasNativeQr = typeof window.BarcodeDetector === "function";
+    el("qrStatus").textContent = hasNativeQr
+      ? "Starting camera (native BarcodeDetector)..."
+      : "Live camera QR decoding unavailable in this browser; paste QR URI below.";
+    if (!hasNativeQr) return;
     try {
+      const detector = new BarcodeDetector({ formats: ["qr_code"] });
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
       state.qrStream = stream;
       const video = el("qrVideo");
       video.srcObject = stream;
       await video.play();
       el("qrStatus").textContent = "Point camera at the QR code on Target phone...";
-      const canvas = el("qrCanvas");
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      let lastScanAt = 0;
 
-      const tick = () => {
+      const tick = async () => {
         if (!state.qrStream) return;
-        if (video.readyState === video.HAVE_ENOUGH_DATA) {
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          if (typeof jsQR === "function") {
-            const code = jsQR(img.data, img.width, img.height);
-            if (code && code.data) {
-              const parsed = parseQrText(code.data);
-              if (parsed) {
-                stopQrScanner();
-                savePairedDevice(parsed.deviceId, parsed.secretPin, parsed.displayName);
-                return;
+        const now = performance.now();
+        if (video.readyState === video.HAVE_ENOUGH_DATA && now - lastScanAt >= 200) {
+          lastScanAt = now;
+          try {
+            const codes = await detector.detect(video);
+            for (const c of codes) {
+              if (c.rawValue) {
+                const parsed = parseQrText(c.rawValue);
+                if (parsed) {
+                  stopQrScanner();
+                  savePairedDevice(parsed.deviceId, parsed.secretPin, parsed.displayName);
+                  return;
+                }
               }
             }
-          }
+          } catch (_) {}
         }
         state.qrAnimId = requestAnimationFrame(tick);
       };
       state.qrAnimId = requestAnimationFrame(tick);
-    } catch (err) {
-      el("qrStatus").textContent = "Camera unavailable on this browser; enter Device_ID & Secret_PIN manually.";
+    } catch (_) {
+      el("qrStatus").textContent = "Camera unavailable; paste pulselink://pair URI below or enter ID & PIN manually.";
     }
   }
 
@@ -1440,6 +2275,10 @@
     showToast("All paired devices cleared");
   };
 
+  function confirmHighRiskAction(label, detail) {
+    return window.confirm(`Confirm high-risk command?\n\n${label}\n${detail}`);
+  }
+
   el("pingBtn").onclick = () => sendCommand("PING");
   el("torchBtn").onclick = () => sendCommand(state.telemetry.torchOn ? "TORCH_OFF" : "TORCH_ON");
   el("alarmBtn").onclick = () => sendCommand(state.telemetry.ringing ? "FIND_RING_STOP" : "FIND_RING_START");
@@ -1450,7 +2289,11 @@
   el("modeVibrateBtn").onclick = () => sendCommand("RINGER_MODE", "VIBRATE");
   el("modeSilentBtn").onclick = () => sendCommand("RINGER_MODE", "SILENT");
   el("vibrateBtn").onclick = () => sendCommand("VIBRATE_PATTERN", el("vibratePattern").value.trim() || "500");
-  el("wakeScreenBtn").onclick = () => sendCommand("WAKE_SCREEN");
+  el("wakeScreenBtn").onclick = () => {
+    if (confirmHighRiskAction("Wake / Unlock Target Screen", "Wakes screen and requests device unlock.")) {
+      sendCommand("WAKE_SCREEN");
+    }
+  };
   el("lockScreenBtn").onclick = () => sendCommand("NAV_LOCK");
 
   el("mediaPrevBtn").onclick = () => sendCommand("MEDIA_PREV");
@@ -1479,13 +2322,17 @@
   el("callBtn").onclick = () => {
     const num = el("phoneNumberInput").value.trim();
     if (!num) return showToast("Enter phone number");
-    sendCommand("CALL_DIAL", num);
+    if (confirmHighRiskAction("Trigger Phone Call", `Dial ${num} from Target phone`)) {
+      sendCommand("CALL_DIAL", num);
+    }
   };
   el("smsBtn").onclick = () => {
     const to = el("phoneNumberInput").value.trim();
     const body = el("smsBodyInput").value.trim();
     if (!to || !body) return showToast("Enter phone number & SMS message");
-    sendCommand("SMS_COMPOSE", JSON.stringify({ to, body }));
+    if (confirmHighRiskAction("Open / Send SMS", `To: ${to}\nMessage: ${body.slice(0, 80)}`)) {
+      sendCommand("SMS_COMPOSE", JSON.stringify({ to, body }));
+    }
   };
   function extractOtpCode(txt) {
     const lower = String(txt || "").toLowerCase();
@@ -1611,6 +2458,254 @@
     el("guardSensHighBtn").className = state.guardSensitivity === "HIGH" ? "small warn" : "small";
     el("guardSirenBtn").textContent = state.guardSiren ? "Siren + Strobe ON" : "Silent Alert";
     el("guardSirenBtn").className = state.guardSiren ? "small danger" : "small";
+    const flashBtn = el("guardNightFlashBtn");
+    const isBack = state.guardLens === "BACK";
+    flashBtn.disabled = !isBack;
+    flashBtn.textContent = !isBack ? "Night Flash (Back)" : (state.guardNightFlash ? "Night Flash ON" : "Night Flash Off");
+    flashBtn.className = (state.guardNightFlash && isBack) ? "small warn" : "small";
+  }
+
+  function haversineMeters(lat1, lon1, lat2, lon2) {
+    const toRad = (deg) => (deg * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return 6371000 * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+  }
+
+  function renderLocationAndGeofence(targetName) {
+    const locBox = el("lastLocationBox");
+    const fix = state.lastLocation;
+    if (fix) {
+      locBox.classList.remove("hidden");
+      while (locBox.firstChild) locBox.removeChild(locBox.firstChild);
+      const link = document.createElement("a");
+      link.href = `https://maps.google.com/?q=${fix.latitude.toFixed(6)},${fix.longitude.toFixed(6)}`;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.style.color = "var(--cyan)";
+      link.textContent = `${fix.latitude.toFixed(4)}, ${fix.longitude.toFixed(4)} (±${Math.round(fix.accuracyMeters)}m) • Open Map`;
+      locBox.appendChild(link);
+    } else {
+      locBox.classList.add("hidden");
+    }
+
+    const gf = state.geofence;
+    el("geofenceAnchorBtn").disabled = !fix;
+    el("geofenceToggleBtn").textContent = gf.enabled ? "Zone: ON" : "Zone: OFF";
+    el("geofenceToggleBtn").className = gf.enabled ? "small active" : "small";
+    [100, 500, 1000, 5000].forEach((r) => {
+      el(`gfRadius${r}Btn`).className = gf.radiusMeters === r ? "small active" : "small";
+    });
+    el("gfAutoPollBtn").textContent = gf.autoPollMinutes === 0 ? "Auto-Check: Off" : `Auto-Check: ${gf.autoPollMinutes}m`;
+    el("gfAutoPollBtn").className = gf.autoPollMinutes > 0 ? "small active" : "small";
+
+    const hasAnchor = !(gf.centerLat === 0 && gf.centerLon === 0);
+    if (!gf.enabled || !hasAnchor) {
+      state.geofenceDistanceMeters = null;
+      state.geofenceBreachActive = false;
+      el("geofenceStatusMsg").style.color = "var(--muted)";
+      el("geofenceStatusMsg").textContent = hasAnchor
+        ? `Zone paused (${gf.centerLat.toFixed(4)}, ${gf.centerLon.toFixed(4)} • ${gf.radiusMeters}m)`
+        : "Locate Target first, then tap Anchor Here to set safe zone.";
+      return;
+    }
+
+    if (!fix) {
+      el("geofenceStatusMsg").style.color = "var(--cyan)";
+      el("geofenceStatusMsg").textContent = `Zone active (${gf.centerLat.toFixed(4)}, ${gf.centerLon.toFixed(4)} • ${gf.radiusMeters}m) • Waiting for fix`;
+      return;
+    }
+
+    const dist = haversineMeters(gf.centerLat, gf.centerLon, fix.latitude, fix.longitude);
+    state.geofenceDistanceMeters = dist;
+    const breached = dist > gf.radiusMeters;
+    state.geofenceBreachActive = breached;
+    const rounded = Math.round(dist);
+    if (breached) {
+      el("geofenceStatusMsg").style.color = "var(--red)";
+      el("geofenceStatusMsg").textContent = `BREACH ALERT: Target is ${rounded}m away (limit ${gf.radiusMeters}m)`;
+      if (!state.geofenceBreachAlerted) {
+        state.geofenceBreachAlerted = true;
+        appendLog(`GEOFENCE BREACH: ${targetName || "Target"} moved ${rounded}m away`);
+        showToast(`Geofence Alert: ${rounded}m from zone`);
+      }
+    } else {
+      state.geofenceBreachAlerted = false;
+      el("geofenceStatusMsg").style.color = "var(--green)";
+      el("geofenceStatusMsg").textContent = `Inside Safe Zone • ${rounded}m from anchor (${gf.radiusMeters}m limit)`;
+    }
+  }
+
+  function syncGeofenceAutoPollTimer() {
+    clearInterval(state.geofencePollTimer);
+    state.geofencePollTimer = null;
+    if (state.geofence.enabled && state.geofence.autoPollMinutes > 0) {
+      state.geofencePollTimer = setInterval(() => {
+        if (state.mqttClient && state.mqttClient.connected && getActiveDevice()) {
+          sendCommand("LOCATE_PING");
+        }
+      }, state.geofence.autoPollMinutes * 60000);
+    }
+  }
+
+  function saveGeofence() {
+    localStorage.setItem(GEOFENCE_KEY, JSON.stringify(state.geofence));
+    syncGeofenceAutoPollTimer();
+    renderLocationAndGeofence(getActiveDevice()?.displayName || "Target");
+  }
+
+  function bytesToB64(uint8) {
+    let bin = "";
+    for (let i = 0; i < uint8.length; i++) bin += String.fromCharCode(uint8[i]);
+    return btoa(bin);
+  }
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64.trim());
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function deriveBackupAesKey(passphrase, saltBytes, iterations) {
+    const baseKey = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(passphrase),
+      "PBKDF2",
+      false,
+      ["deriveKey"]
+    );
+    return crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt: saltBytes, iterations, hash: "SHA-256" },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  }
+
+  async function exportEncryptedBackupBundle(passphrase) {
+    if (!passphrase || passphrase.length < 8) {
+      throw new Error("Passphrase must be at least 8 characters.");
+    }
+    const payload = {
+      format: "pulselink-backup-v1",
+      exportedAtMs: Date.now(),
+      activeTargetId: state.activeId,
+      customBrokerUrl: state.brokerUrl === DEFAULT_BROKER_URL ? "" : state.brokerUrl,
+      targets: state.devices.map((d) => ({
+        deviceId: d.deviceId,
+        secretPin: d.secretPin,
+        displayName: d.displayName,
+        addedAtMs: Date.now()
+      })),
+      macros: state.customMacros,
+      smartRules: state.smartRules
+    };
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveBackupAesKey(passphrase, salt, 100000);
+    const pt = new TextEncoder().encode(JSON.stringify(payload));
+    const ctBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, pt);
+    const envelope = {
+      v: 1,
+      kdf: "PBKDF2-SHA256",
+      iter: 100000,
+      salt: bytesToB64(salt),
+      iv: bytesToB64(iv),
+      ct: bytesToB64(new Uint8Array(ctBuf))
+    };
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(envelope));
+    return "PLBACKUP1:" + bytesToB64(jsonBytes);
+  }
+
+  async function importEncryptedBackupBundle(rawText, passphrase) {
+    if (!passphrase || passphrase.length < 8) {
+      throw new Error("Passphrase must be at least 8 characters.");
+    }
+    const trimmed = String(rawText || "").trim();
+    if (!trimmed || trimmed.length > 262144) {
+      throw new Error("Backup text is empty or too large.");
+    }
+    const envJson = trimmed.startsWith("PLBACKUP1:")
+      ? new TextDecoder().decode(b64ToBytes(trimmed.slice("PLBACKUP1:".length)))
+      : trimmed;
+    const env = JSON.parse(envJson);
+    if (env.v !== 1 || env.kdf !== "PBKDF2-SHA256" || env.iter < 50000 || env.iter > 500000) {
+      throw new Error("Unsupported backup format or KDF.");
+    }
+    const salt = b64ToBytes(env.salt);
+    const iv = b64ToBytes(env.iv);
+    const ct = b64ToBytes(env.ct);
+    if (salt.length !== 16 || iv.length !== 12 || ct.length <= 16) {
+      throw new Error("Corrupted backup data.");
+    }
+    const key = await deriveBackupAesKey(passphrase, salt, env.iter);
+    let ptBuf;
+    try {
+      ptBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
+    } catch (_) {
+      throw new Error("Incorrect passphrase or tampered backup.");
+    }
+    const data = JSON.parse(new TextDecoder().decode(ptBuf));
+    let importedTargets = 0;
+    if (Array.isArray(data.targets)) {
+      data.targets.slice(0, 25).forEach((t) => {
+        const id = sanitizeDeviceId(t?.deviceId || t?.id);
+        const pin = String(t?.secretPin || t?.pin || "").trim();
+        const name = String(t?.displayName || id).trim().slice(0, 48) || id;
+        if (id.length >= 4 && pin.length >= 8) {
+          state.devices = state.devices.filter((x) => x.deviceId !== id);
+          state.devices.unshift({ deviceId: id, secretPin: pin, displayName: name });
+          importedTargets++;
+        }
+      });
+    }
+    let importedMacros = 0;
+    if (Array.isArray(data.macros)) {
+      data.macros.slice(0, 20).forEach((m) => {
+        const name = String(m?.name || "").trim().slice(0, 32);
+        const steps = Array.isArray(m?.steps)
+          ? m.steps.slice(0, 6).map((s) => ({
+              action: String(s?.action || "").trim().toUpperCase(),
+              payload: String(s?.payload || "").trim().slice(0, 240)
+            })).filter((s) => ALLOWED_ACTIONS.has(s.action))
+          : [];
+        if (name.length >= 2 && steps.length > 0) {
+          const id = sanitizeDeviceId(m?.id) || randomId("m_");
+          state.customMacros = state.customMacros.filter((x) => x.id !== id && x.name !== name);
+          state.customMacros.unshift({ id, name, steps });
+          importedMacros++;
+        }
+      });
+      state.customMacros = state.customMacros.slice(0, 20);
+      localStorage.setItem(MACROS_KEY, JSON.stringify(state.customMacros));
+    }
+    let importedRules = 0;
+    if (Array.isArray(data.smartRules)) {
+      const normalized = normalizeSmartRulesArray(data.smartRules);
+      normalized.forEach((r) => {
+        state.smartRules = state.smartRules.filter((x) => x.id !== r.id && x.name.toLowerCase() !== r.name.toLowerCase());
+        state.smartRules.unshift(r);
+        importedRules++;
+      });
+      state.smartRules = state.smartRules.slice(0, 20);
+      localStorage.setItem(RULES_KEY, JSON.stringify(state.smartRules));
+    }
+    const nextBroker = normalizeWssBrokerUrl(data.customBrokerUrl || "");
+    if (nextBroker) {
+      state.brokerUrl = nextBroker;
+      localStorage.setItem(BROKER_KEY, nextBroker);
+    }
+    const reqActive = sanitizeDeviceId(data.activeTargetId || "");
+    if (reqActive && state.devices.some((d) => d.deviceId === reqActive)) {
+      state.activeId = reqActive;
+    } else if (!state.activeId && state.devices.length > 0) {
+      state.activeId = state.devices[0].deviceId;
+    }
+    persistStorage();
+    return { importedTargets, importedMacros, importedRules, updatedBroker: Boolean(nextBroker) };
   }
 
   function renderNotifications() {
@@ -1859,7 +2954,8 @@
       enabled,
       lens: state.guardLens,
       sensitivity: state.guardSensitivity,
-      siren: state.guardSiren
+      siren: state.guardSiren,
+      nightFlash: state.guardNightFlash && state.guardLens === "BACK"
     });
   }
 
@@ -1891,6 +2987,108 @@
     if (state.guardArmed) sendCommand("GUARD_MODE", buildGuardPayload(true));
     else showToast(state.guardSiren ? "Motion deterrent siren + strobe armed" : "Motion deterrent siren disabled");
   };
+  el("guardNightFlashBtn").onclick = () => {
+    state.guardNightFlash = !state.guardNightFlash;
+    refreshGuardUi();
+    if (state.guardArmed) sendCommand("GUARD_MODE", buildGuardPayload(true));
+    else showToast(state.guardNightFlash ? "Night Flash armed for dark alerts" : "Night Flash disabled");
+  };
+
+  el("locateNowBtn").onclick = () => sendCommand("LOCATE_PING");
+  el("geofenceAnchorBtn").onclick = () => {
+    if (!state.lastLocation) return showToast("Locate Target first");
+    state.geofence.enabled = true;
+    state.geofence.centerLat = state.lastLocation.latitude;
+    state.geofence.centerLon = state.lastLocation.longitude;
+    state.geofenceBreachAlerted = false;
+    saveGeofence();
+    showToast(`Geofence anchored (${state.geofence.radiusMeters}m)`);
+  };
+  el("geofenceToggleBtn").onclick = () => {
+    const next = !state.geofence.enabled;
+    if (next && state.geofence.centerLat === 0 && state.geofence.centerLon === 0) {
+      if (state.lastLocation) {
+        state.geofence.centerLat = state.lastLocation.latitude;
+        state.geofence.centerLon = state.lastLocation.longitude;
+      } else {
+        return showToast("Locate Target first, then tap Anchor Here");
+      }
+    }
+    state.geofence.enabled = next;
+    state.geofenceBreachAlerted = false;
+    saveGeofence();
+  };
+  [100, 500, 1000, 5000].forEach((r) => {
+    el(`gfRadius${r}Btn`).onclick = () => {
+      state.geofence.radiusMeters = r;
+      saveGeofence();
+    };
+  });
+  el("gfAutoPollBtn").onclick = () => {
+    state.geofence.autoPollMinutes = state.geofence.autoPollMinutes === 0 ? 5 : (state.geofence.autoPollMinutes === 5 ? 15 : 0);
+    saveGeofence();
+  };
+
+  el("qrPasteBtn").onclick = () => {
+    try {
+      const parsed = parseQrText(el("qrPasteInput").value);
+      if (!parsed) return showToast("Unrecognized pulselink://pair URI");
+      stopQrScanner();
+      savePairedDevice(parsed.deviceId, parsed.secretPin, parsed.displayName);
+    } catch (_) {
+      showToast("Unrecognized pulselink://pair URI");
+    }
+  };
+
+  el("backupExportBtn").onclick = async () => {
+    try {
+      const pass = el("backupPassphraseInput").value;
+      const bundle = await exportEncryptedBackupBundle(pass);
+      state.lastBackupBundle = bundle;
+      el("backupPayloadArea").value = bundle;
+      el("backupDownloadBtn").disabled = false;
+      el("backupStatusMsg").textContent = `Encrypted bundle ready (${bundle.length} chars).`;
+      navigator.clipboard?.writeText(bundle).catch(() => {});
+      showToast("Encrypted backup copied");
+    } catch (err) {
+      el("backupStatusMsg").textContent = err.message || "Export failed";
+    }
+  };
+  el("backupDownloadBtn").onclick = () => {
+    if (!state.lastBackupBundle) return;
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([state.lastBackupBundle], { type: "text/plain" }));
+    a.download = `pulselink-backup-${Date.now()}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+  el("backupImportBtn").onclick = async () => {
+    try {
+      const summary = await importEncryptedBackupBundle(
+        el("backupPayloadArea").value,
+        el("backupPassphraseInput").value
+      );
+      el("backupStatusMsg").textContent = `Restored ${summary.importedTargets} target(s), ${summary.importedMacros} macro(s), ${summary.importedRules} rule(s).`;
+      renderSavedDevicesModal();
+      renderMacros();
+      renderSmartRules();
+      renderFleetGrid();
+      renderView();
+      showToast("Encrypted backup restored");
+    } catch (err) {
+      el("backupStatusMsg").textContent = err.message || "Import failed";
+    }
+  };
+  el("backupUploadBtn").onclick = () => el("backupFileInput").click();
+  el("backupFileInput").onchange = async (ev) => {
+    const file = ev.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    el("backupPayloadArea").value = text.trim();
+    el("backupStatusMsg").textContent = `Loaded ${file.name} (${text.length} chars). Enter passphrase and tap Decrypt & Import.`;
+  };
+
   el("clearNotifsBtn").onclick = () => {
     state.notifications = [];
     renderNotifications();
@@ -1958,9 +3156,312 @@
 
   el("snapBackBtn").onclick = () => prepareForSnapshot("BACK");
   el("snapFrontBtn").onclick = () => prepareForSnapshot("FRONT");
+  async function derivePinGcmKey(saltBytes, secretPin) {
+    const pinBytes = new TextEncoder().encode(String(secretPin || ""));
+    const combined = new Uint8Array(saltBytes.length + pinBytes.length);
+    combined.set(saltBytes, 0);
+    combined.set(pinBytes, saltBytes.length);
+    const hash = await crypto.subtle.digest("SHA-256", combined);
+    return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  }
+
+  async function encryptPinGcm(plainUint8, secretPin) {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await derivePinGcmKey(salt, secretPin);
+    const ctBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plainUint8);
+    const env = {
+      v: 1,
+      kdf: "SHA256-SALT",
+      salt: bytesToB64(salt),
+      iv: bytesToB64(iv),
+      ct: bytesToB64(new Uint8Array(ctBuf))
+    };
+    return "PLGCM1:" + bytesToB64(new TextEncoder().encode(JSON.stringify(env)));
+  }
+
+  async function decryptPinGcm(rawEnvelope, secretPin) {
+    const trimmed = String(rawEnvelope || "").trim();
+    if (!trimmed.startsWith("PLGCM1:")) throw new Error("Unsupported envelope");
+    const env = JSON.parse(new TextDecoder().decode(b64ToBytes(trimmed.slice(7))));
+    if (env.v !== 1 || env.kdf !== "SHA256-SALT") throw new Error("Unsupported drop KDF");
+    const salt = b64ToBytes(env.salt);
+    const iv = b64ToBytes(env.iv);
+    const ct = b64ToBytes(env.ct);
+    if (salt.length !== 16 || iv.length !== 12 || ct.length <= 16) throw new Error("Corrupted drop");
+    const key = await derivePinGcmKey(salt, secretPin);
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
+    return new Uint8Array(pt);
+  }
+
+  function refreshIntruderUi() {
+    const w = state.intruderWatch;
+    const badge = el("intruderStatusBadge");
+    badge.textContent = w.armed ? "ARMED" : "STANDBY";
+    badge.className = w.armed ? "chip red" : "chip";
+    el("intruderStatusMsg").textContent = state.intruderMessage;
+    el("intruderToggleBtn").textContent = w.armed ? "Disarm Anti-Theft" : "Arm Anti-Theft";
+    el("intruderToggleBtn").className = w.armed ? "danger" : "primary";
+    el("intruderChargerBtn").textContent = `Unplug: ${w.charger ? "On" : "Off"}`;
+    el("intruderChargerBtn").className = w.charger ? "small active" : "small";
+    el("intruderPickupBtn").textContent = `Pickup: ${w.pickup ? "On" : "Off"}`;
+    el("intruderPickupBtn").className = w.pickup ? "small active" : "small";
+    el("intruderSnapBtn").textContent = `Front Snap: ${w.snap ? "On" : "Off"}`;
+    el("intruderSnapBtn").className = w.snap ? "small active" : "small";
+    el("intruderAlarmBtn").textContent = `Siren: ${w.alarm ? "On" : "Off"}`;
+    el("intruderAlarmBtn").className = w.alarm ? "small danger" : "small";
+  }
+
+  function buildIntruderPayload(armedOverride) {
+    const w = state.intruderWatch;
+    return JSON.stringify({
+      armed: typeof armedOverride === "boolean" ? armedOverride : w.armed,
+      charger: w.charger,
+      pickup: w.pickup,
+      snap: w.snap,
+      alarm: w.alarm
+    });
+  }
+
+  el("intruderToggleBtn").onclick = () => {
+    const next = !state.intruderWatch.armed;
+    state.intruderWatch.armed = next;
+    refreshIntruderUi();
+    sendCommand("INTRUDER_WATCH", buildIntruderPayload(next));
+  };
+  el("intruderChargerBtn").onclick = () => {
+    state.intruderWatch.charger = !state.intruderWatch.charger;
+    refreshIntruderUi();
+    if (state.intruderWatch.armed) sendCommand("INTRUDER_WATCH", buildIntruderPayload(true));
+  };
+  el("intruderPickupBtn").onclick = () => {
+    state.intruderWatch.pickup = !state.intruderWatch.pickup;
+    refreshIntruderUi();
+    if (state.intruderWatch.armed) sendCommand("INTRUDER_WATCH", buildIntruderPayload(true));
+  };
+  el("intruderSnapBtn").onclick = () => {
+    state.intruderWatch.snap = !state.intruderWatch.snap;
+    refreshIntruderUi();
+    if (state.intruderWatch.armed) sendCommand("INTRUDER_WATCH", buildIntruderPayload(true));
+  };
+  el("intruderAlarmBtn").onclick = () => {
+    state.intruderWatch.alarm = !state.intruderWatch.alarm;
+    refreshIntruderUi();
+    if (state.intruderWatch.armed) sendCommand("INTRUDER_WATCH", buildIntruderPayload(true));
+  };
+
+  function renderRemoteApps() {
+    const list = el("remoteAppsList");
+    while (list.firstChild) list.removeChild(list.firstChild);
+    const q = (el("appFilterInput").value || "").trim().toLowerCase();
+    const filtered = state.remoteApps.filter((a) =>
+      !q || a.label.toLowerCase().includes(q) || a.pkg.toLowerCase().includes(q)
+    );
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = state.remoteApps.length === 0
+        ? "Tap Refresh Apps to load launcher apps from Target device."
+        : "No apps match your search.";
+      list.appendChild(empty);
+      return;
+    }
+    filtered.forEach((app) => {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.cssText = "justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2);";
+      const meta = document.createElement("div");
+      meta.style.minWidth = "0";
+      const lbl = document.createElement("div");
+      lbl.style.fontWeight = "600";
+      lbl.textContent = app.label;
+      const pkg = document.createElement("div");
+      pkg.className = "muted mono";
+      pkg.style.fontSize = "11px";
+      pkg.textContent = app.pkg;
+      meta.appendChild(lbl);
+      meta.appendChild(pkg);
+      const btn = document.createElement("button");
+      btn.className = "small active";
+      btn.type = "button";
+      btn.textContent = "Launch";
+      btn.onclick = () => sendCommand("APP_LAUNCH", JSON.stringify({ pkg: app.pkg }));
+      row.appendChild(meta);
+      row.appendChild(btn);
+      list.appendChild(row);
+    });
+  }
+
+  el("fetchAppsBtn").onclick = () => sendCommand("APP_LIST");
+  el("appFilterInput").addEventListener("input", renderRemoteApps);
+
+  function renderDropEntries() {
+    const box = el("dropEntriesList");
+    while (box.firstChild) box.removeChild(box.firstChild);
+    if (state.dropEntries.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "Send or receive Secret_PIN encrypted notes & files here.";
+      box.appendChild(empty);
+      return;
+    }
+    state.dropEntries.forEach((d) => {
+      const card = document.createElement("div");
+      card.style.cssText = "padding:10px;border:1px solid var(--border);border-radius:14px;background:var(--surface-2);display:flex;flex-direction:column;gap:6px;";
+      const top = document.createElement("div");
+      top.className = "row";
+      top.style.justifyContent = "space-between";
+      const chip = document.createElement("span");
+      chip.className = d.direction === "INBOUND" ? "chip green" : "chip cyan";
+      chip.textContent = `${d.direction} • ${d.isNote ? "Note" : d.name} (${d.sizeBytes} B)`;
+      top.appendChild(chip);
+      card.appendChild(top);
+      if (d.textContent) {
+        const body = document.createElement("div");
+        body.className = "mono";
+        body.style.fontSize = "12px";
+        body.style.whiteSpace = "pre-wrap";
+        body.style.wordBreak = "break-word";
+        body.textContent = d.textContent;
+        card.appendChild(body);
+        const copyBtn = document.createElement("button");
+        copyBtn.className = "small";
+        copyBtn.type = "button";
+        copyBtn.textContent = "Copy Note";
+        copyBtn.onclick = () => {
+          navigator.clipboard?.writeText(d.textContent).catch(() => {});
+          showToast("Copied decrypted note");
+        };
+        card.appendChild(copyBtn);
+      } else if (d.bytes && d.direction === "INBOUND") {
+        const saveBtn = document.createElement("button");
+        saveBtn.className = "small active";
+        saveBtn.type = "button";
+        saveBtn.textContent = `Save Decrypted ${d.name}`;
+        saveBtn.onclick = () => {
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(new Blob([d.bytes], { type: d.mime || "application/octet-stream" }));
+          a.download = d.name;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        };
+        card.appendChild(saveBtn);
+      }
+      box.appendChild(card);
+    });
+  }
+
+  el("dropSendNoteBtn").onclick = async () => {
+    const active = getActiveDevice();
+    if (!active) return showToast("Pair a Target phone first");
+    const txt = el("dropNoteInput").value.trim().slice(0, 8000);
+    if (!txt) return showToast("Enter a note to encrypt and send");
+    try {
+      const bytes = new TextEncoder().encode(txt);
+      const envelope = await encryptPinGcm(bytes, active.secretPin);
+      await sendCommand("FILE_DROP", JSON.stringify({
+        name: "quick_note.txt",
+        mime: "text/plain",
+        isNote: true,
+        size: bytes.length,
+        envelope
+      }));
+      state.dropEntries = [{
+        id: randomId("drop_"),
+        name: "quick_note.txt",
+        mime: "text/plain",
+        isNote: true,
+        textContent: txt,
+        bytes: null,
+        sizeBytes: bytes.length,
+        direction: "OUTBOUND",
+        ts: Date.now()
+      }, ...state.dropEntries].slice(0, 15);
+      el("dropNoteInput").value = "";
+      renderDropEntries();
+    } catch (err) {
+      showToast("Note encryption failed: " + (err.message || err));
+    }
+  };
+
+  el("dropPickFileBtn").onclick = () => el("dropFileInput").click();
+  el("dropFileInput").onchange = async (ev) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = "";
+    if (!file) return;
+    const active = getActiveDevice();
+    if (!active) return showToast("Pair a Target phone first");
+    if (file.size <= 0 || file.size > 225280) {
+      return showToast("Select a non-empty file up to 220 KB");
+    }
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const envelope = await encryptPinGcm(bytes, active.secretPin);
+      const cleanName = String(file.name || "drop.bin").replace(/[^A-Za-z0-9._\- ]/g, "_").slice(0, 80) || "drop.bin";
+      await sendCommand("FILE_DROP", JSON.stringify({
+        name: cleanName,
+        mime: file.type || "application/octet-stream",
+        isNote: false,
+        size: bytes.length,
+        envelope
+      }));
+      state.dropEntries = [{
+        id: randomId("drop_"),
+        name: cleanName,
+        mime: file.type || "application/octet-stream",
+        isNote: false,
+        textContent: null,
+        bytes: null,
+        sizeBytes: bytes.length,
+        direction: "OUTBOUND",
+        ts: Date.now()
+      }, ...state.dropEntries].slice(0, 15);
+      renderDropEntries();
+    } catch (err) {
+      showToast("File encryption failed: " + (err.message || err));
+    }
+  };
+
+  function generateRandomPin(len = 12) {
+    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const r = crypto.getRandomValues(new Uint8Array(len));
+    return Array.from(r, (x) => chars[x % chars.length]).join("");
+  }
+
+  el("rotatePinBtn").onclick = async () => {
+    const active = getActiveDevice();
+    if (!active) return showToast("Pair a Target phone first");
+    const raw = el("rotatePinInput").value.trim();
+    const nextPin = raw || generateRandomPin(12);
+    if (nextPin.length < 8 || nextPin.length > 64) {
+      return showToast("New Secret PIN must be 8-64 characters");
+    }
+    if (!confirmHighRiskAction("Rotate Target Secret PIN", `Update signing key on ${active.displayName} (${active.deviceId})?`)) {
+      return;
+    }
+    if (!state.mqttClient) return showToast("Connecting to MQTT...");
+    const cmdId = randomId("web-");
+    const ts = Date.now();
+    const payloadStr = JSON.stringify({ newPin: nextPin });
+    state.pendingPinRotations.set(cmdId, { deviceId: active.deviceId, newPin: nextPin });
+    state.pendingRttMap.set(cmdId, ts);
+    const sig = await hmacSha256Hex(active.secretPin, `${cmdId}|PIN_ROTATE|${payloadStr}|${ts}`);
+    state.mqttClient.publish(
+      `pulselink/v1/${active.deviceId}/cmd`,
+      JSON.stringify({ id: cmdId, action: "PIN_ROTATE", payload: payloadStr, ts, sig }),
+      { qos: 1, retain: false }
+    );
+    el("rotatePinInput").value = "";
+    el("devicesModal").classList.add("hidden");
+    appendLog("Sent -> PIN_ROTATE (waiting for Target ACK)");
+    showToast("Sent Secret PIN rotation request");
+  };
+
   el("shellRunBtn").onclick = () => {
     const cmd = el("shellInput").value.trim();
     if (!cmd) return showToast("Enter a shell command first");
+    if (!confirmHighRiskAction("Run Remote Shell Command", cmd)) return;
     el("shellOutput").textContent = `$ ${cmd}\nRunning...`;
     sendCommand("SHELL_EXEC", cmd);
   };
@@ -1987,6 +3488,7 @@
   document.querySelectorAll(".quick-cmd").forEach((btn) => {
     btn.addEventListener("click", () => {
       const cmd = btn.getAttribute("data-cmd");
+      if (!confirmHighRiskAction("Run Quick Shell Command", cmd)) return;
       el("shellInput").value = cmd;
       el("shellOutput").textContent = `$ ${cmd}\nRunning...`;
       sendCommand("SHELL_EXEC", cmd);
@@ -2002,11 +3504,510 @@
   });
   setInterval(refreshStatusBadges, 4000);
 
+  function refreshScreenDisplayUi() {
+    const isLive = state.screenVideoState === "STREAMING" || state.screenVideoState === "STARTING";
+    el("screenStartBtn").disabled = isLive;
+    el("screenStopBtn").disabled = !isLive;
+    el("screenQualityBtn").textContent = state.screenQuality === "MEDIUM" ? "Medium Data" : "Low Data";
+    el("screenTouchToggleBtn").textContent = state.screenTouchEnabled ? "Touch: ON" : "Touch: Off";
+    el("screenTouchToggleBtn").className = state.screenTouchEnabled ? "small active" : "small";
+    el("screenStatusMsg").textContent = state.screenStatusMsg || "Mirror Target screen & control with touch/swipe";
+    el("screenAccWarning").classList.toggle("hidden", Boolean(state.telemetry.accessibilityEnabled));
+
+    const badge = el("screenStateBadge");
+    if (state.screenVideoState === "STREAMING") {
+      badge.textContent = "LIVE DISPLAY";
+      badge.className = "chip green";
+    } else if (state.screenVideoState === "STARTING") {
+      badge.textContent = state.screenNeedsConsent ? "APPROVE ON TARGET" : "CONNECTING";
+      badge.className = "chip amber";
+    } else if (state.screenVideoState === "ERROR") {
+      badge.textContent = "DISPLAY ERROR";
+      badge.className = "chip red";
+    } else {
+      badge.textContent = state.screenVideoState || "IDLE";
+      badge.className = "chip";
+    }
+
+    const fpsBadge = el("screenFpsBadge");
+    if (state.screenVideoState === "STREAMING" && state.screenFps > 0) {
+      fpsBadge.textContent = `${state.screenFps} FPS`;
+      fpsBadge.classList.remove("hidden");
+    } else {
+      fpsBadge.classList.add("hidden");
+    }
+  }
+
+  el("screenStartBtn").onclick = () => {
+    state.screenVideoState = "STARTING";
+    state.screenStatusMsg = "Requesting display mirror from Target phone...";
+    refreshScreenDisplayUi();
+    sendCommand("SCREEN_START", JSON.stringify({ quality: state.screenQuality }));
+  };
+  el("screenStopBtn").onclick = () => {
+    sendCommand("SCREEN_STOP");
+    state.screenVideoState = "STOPPED";
+    state.screenNeedsConsent = false;
+    state.screenFps = 0;
+    state.screenStatusMsg = "Stopping display mirror...";
+    refreshScreenDisplayUi();
+  };
+  el("screenQualityBtn").onclick = () => {
+    state.screenQuality = state.screenQuality === "LOW" ? "MEDIUM" : "LOW";
+    refreshScreenDisplayUi();
+    if (state.screenVideoState === "STREAMING" || state.screenVideoState === "STARTING") {
+      sendCommand("SCREEN_START", JSON.stringify({ quality: state.screenQuality }));
+    }
+  };
+  el("screenTouchToggleBtn").onclick = () => {
+    if (!state.telemetry.accessibilityEnabled && !state.screenTouchEnabled) {
+      showToast("Enable Accessibility on Target phone for remote touch");
+    }
+    state.screenTouchEnabled = !state.screenTouchEnabled;
+    refreshScreenDisplayUi();
+  };
+  el("screenNavBackBtn").onclick = () => sendCommand("NAV_BACK");
+  el("screenNavHomeBtn").onclick = () => sendCommand("NAV_HOME");
+  el("screenNavRecentsBtn").onclick = () => sendCommand("NAV_RECENTS");
+  el("screenNavShadeBtn").onclick = () => sendCommand("NAV_NOTIFICATIONS");
+  el("screenScrollDownBtn").onclick = () => sendCommand("SCREEN_SWIPE", JSON.stringify({ x1: 0.5, y1: 0.72, x2: 0.5, y2: 0.28, durationMs: 280 }));
+  el("screenScrollUpBtn").onclick = () => sendCommand("SCREEN_SWIPE", JSON.stringify({ x1: 0.5, y1: 0.30, x2: 0.5, y2: 0.75, durationMs: 280 }));
+  el("screenWakeBtn").onclick = () => sendCommand("WAKE_SCREEN");
+  el("screenLockBtn").onclick = () => {
+    if (confirmHighRiskAction("Lock Target Screen", "Lock the Target phone screen remotely?")) {
+      sendCommand("NAV_LOCK");
+    }
+  };
+
+  (function wireScreenPointerGestures() {
+    const stage = el("screenStage");
+    const img = el("screenImg");
+    const dot = el("screenTapDot");
+    let downInfo = null;
+    let dotTimer = null;
+
+    function showFeedbackDot(px, py) {
+      dot.style.left = `${px}px`;
+      dot.style.top = `${py}px`;
+      dot.classList.remove("hidden");
+      clearTimeout(dotTimer);
+      dotTimer = setTimeout(() => dot.classList.add("hidden"), 450);
+    }
+
+    function normalizedCoords(ev) {
+      const rect = img.getBoundingClientRect();
+      if (!rect || rect.width <= 4 || rect.height <= 4) return null;
+      const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      return { nx, ny, px: ev.clientX - rect.left, py: ev.clientY - rect.top };
+    }
+
+    stage.addEventListener("pointerdown", (ev) => {
+      if (!state.screenTouchEnabled) return;
+      const pt = normalizedCoords(ev);
+      if (!pt) return;
+      stage.setPointerCapture?.(ev.pointerId);
+      downInfo = { pointerId: ev.pointerId, startNx: pt.nx, startNy: pt.ny, startTime: Date.now(), startX: ev.clientX, startY: ev.clientY };
+      showFeedbackDot(pt.px, pt.py);
+    });
+
+    stage.addEventListener("pointerup", (ev) => {
+      if (!downInfo || downInfo.pointerId !== ev.pointerId) return;
+      const info = downInfo;
+      downInfo = null;
+      const pt = normalizedCoords(ev);
+      if (!pt || !state.screenTouchEnabled) return;
+      const distPx = Math.hypot(ev.clientX - info.startX, ev.clientY - info.startY);
+      const elapsed = Math.max(80, Math.min(1800, Date.now() - info.startTime));
+      showFeedbackDot(pt.px, pt.py);
+      if (distPx > 14) {
+        sendCommand("SCREEN_SWIPE", JSON.stringify({
+          x1: Number(info.startNx.toFixed(4)),
+          y1: Number(info.startNy.toFixed(4)),
+          x2: Number(pt.nx.toFixed(4)),
+          y2: Number(pt.ny.toFixed(4)),
+          durationMs: elapsed
+        }));
+      } else {
+        sendCommand("SCREEN_TOUCH", JSON.stringify({
+          x: Number(pt.nx.toFixed(4)),
+          y: Number(pt.ny.toFixed(4)),
+          longPress: elapsed >= 520
+        }));
+      }
+    });
+
+    stage.addEventListener("pointercancel", () => { downInfo = null; });
+  })();
+
+  const VALID_TRIGGERS = new Set(["BATTERY_BELOW", "CHARGER_UNPLUGGED", "CHARGER_PLUGGED", "TEMP_ABOVE", "SCHEDULE_WINDOW"]);
+  const VALID_THEN_ACTIONS = new Set(["LOCATE_PING", "ARM_GUARD", "ARM_ANTI_THEFT", "SILENCE_RINGER", "SOUND_ALARM", "STOP_ALARM"]);
+  const TRIGGER_LABELS = {
+    BATTERY_BELOW: "Battery ≤",
+    CHARGER_UNPLUGGED: "Charger Unplugged",
+    CHARGER_PLUGGED: "Charger Plugged",
+    TEMP_ABOVE: "Temp ≥",
+    SCHEDULE_WINDOW: "Window"
+  };
+  const ACTION_LABELS = {
+    LOCATE_PING: "Locate Ping",
+    ARM_GUARD: "Arm Guard",
+    ARM_ANTI_THEFT: "Arm Anti-Theft",
+    SILENCE_RINGER: "Silence Ringer",
+    SOUND_ALARM: "Sound Alarm",
+    STOP_ALARM: "Stop Alarm"
+  };
+
+  function normalizeSmartRulesArray(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    const out = [];
+    for (let i = 0; i < Math.min(rawList.length, 20); i++) {
+      const r = rawList[i];
+      const name = String(r?.name || "").trim().slice(0, 40);
+      if (name.length < 2) continue;
+      const trig = String(r?.trigger || "BATTERY_BELOW").trim().toUpperCase();
+      const act = String(r?.thenAction || "LOCATE_PING").trim().toUpperCase();
+      const thresholdVal = Math.max(5, Math.min(85, Math.round(Number(r?.thresholdValue ?? r?.threshold ?? 15) || 15)));
+      const sched = String(r?.scheduleWindow ?? r?.window ?? "23:00-07:00").trim().slice(0, 16) || "23:00-07:00";
+      const cd = Math.max(1, Math.min(180, Math.round(Number(r?.cooldownMinutes ?? r?.cooldownMin ?? 5) || 5)));
+      out.push({
+        id: sanitizeDeviceId(r?.id) || randomId("rule_"),
+        name,
+        enabled: r?.enabled !== false,
+        trigger: VALID_TRIGGERS.has(trig) ? trig : "BATTERY_BELOW",
+        thresholdValue: thresholdVal,
+        scheduleWindow: sched,
+        thenAction: VALID_THEN_ACTIONS.has(act) ? act : "LOCATE_PING",
+        cooldownMinutes: cd
+      });
+    }
+    return out;
+  }
+
+  function evaluateTelemetryAlert(batPct, tempC) {
+    const cfg = state.telemetryAlerts;
+    if (!cfg.enabled) {
+      state.activeTelemetryAlert = "";
+      el("telemetryAlertBanner").classList.add("hidden");
+      return;
+    }
+    let msg = "";
+    if (tempC > 0 && tempC >= cfg.thermalThresholdC) {
+      msg = `Thermal Alert: ${tempC.toFixed(1)}°C (≥ ${cfg.thermalThresholdC.toFixed(1)}°C threshold)`;
+    } else if (batPct >= 1 && batPct <= cfg.lowBatteryThresholdPct) {
+      msg = `Low Battery Alert: ${batPct}% (≤ ${cfg.lowBatteryThresholdPct}% threshold)`;
+    }
+    if (msg) {
+      state.activeTelemetryAlert = msg;
+      el("telemetryAlertText").textContent = msg;
+      el("telemetryAlertBanner").classList.remove("hidden");
+    } else {
+      state.activeTelemetryAlert = "";
+      el("telemetryAlertBanner").classList.add("hidden");
+    }
+  }
+
+  function refreshAlertConfigUi() {
+    const cfg = state.telemetryAlerts;
+    el("alertEnabledBtn").textContent = cfg.enabled ? "Alerts: ON" : "Alerts: OFF";
+    el("alertEnabledBtn").className = cfg.enabled ? "small active" : "small";
+    el("alertThermalInput").value = String(cfg.thermalThresholdC);
+    el("alertBatteryInput").value = String(cfg.lowBatteryThresholdPct);
+  }
+
+  function drawTelemetryChart() {
+    const canvas = el("telemetryChartCanvas");
+    if (!canvas) return;
+    const active = getActiveDevice();
+    const samples = (active && state.telemetryHistory[active.deviceId]) ? state.telemetryHistory[active.deviceId] : [];
+    el("chartSampleBadge").textContent = `${samples.length} samples`;
+
+    const dpr = window.devicePixelRatio || 1;
+    const width = Math.max(280, canvas.clientWidth || 320);
+    const height = Math.max(140, canvas.clientHeight || 160);
+    if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    const padL = 10;
+    const padR = 10;
+    const padT = 14;
+    const padB = 18;
+    const plotW = width - padL - padR;
+    const plotH = height - padT - padB;
+
+    ctx.strokeStyle = "rgba(142, 160, 189, 0.2)";
+    ctx.lineWidth = 1;
+    [0, 0.5, 1].forEach((f) => {
+      const y = padT + plotH * f;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + plotW, y);
+      ctx.stroke();
+    });
+
+    if (samples.length === 0) {
+      ctx.fillStyle = "#8ea0bd";
+      ctx.font = "12px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("Waiting for Target telemetry samples...", width / 2, height / 2);
+      return;
+    }
+
+    function drawSeries(vals, maxScale, color) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      vals.forEach((v, idx) => {
+        const x = vals.length === 1 ? (padL + plotW / 2) : (padL + (idx / (vals.length - 1)) * plotW);
+        const norm = Math.max(0, Math.min(1, v / maxScale));
+        const y = padT + plotH - norm * plotH;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+
+    drawSeries(samples.map((s) => s.batteryPct), 100, "#22d3ee");
+    drawSeries(samples.map((s) => s.ramFreePct), 100, "#10b981");
+    drawSeries(samples.map((s) => s.tempC), 65, "#f43f5e");
+  }
+
+  function renderFleetGrid() {
+    const grid = el("fleetGrid");
+    if (!grid) return;
+    while (grid.firstChild) grid.removeChild(grid.firstChild);
+    let onlineCount = 0;
+    state.devices.forEach((dev) => {
+      const st = state.fleetStatus[dev.deviceId];
+      const fresh = st && st.lastSeenMs > 0 && (Date.now() - st.lastSeenMs) < 18000;
+      const isOnline = Boolean(st && (st.online || fresh));
+      if (isOnline) onlineCount++;
+
+      const tile = document.createElement("button");
+      tile.type = "button";
+      tile.className = "fleet-tile" + (dev.deviceId === state.activeId ? " active" : "");
+      tile.onclick = () => {
+        if (dev.deviceId === state.activeId) return;
+        state.activeId = dev.deviceId;
+        persistStorage();
+        renderFleetGrid();
+        renderView();
+        showToast(`Switched to ${dev.displayName || dev.deviceId}`);
+      };
+
+      const title = document.createElement("div");
+      title.style.fontWeight = "700";
+      title.style.fontSize = "13px";
+      title.textContent = (st?.displayName || dev.displayName || dev.deviceId) + (dev.deviceId === state.activeId ? " • Active" : "");
+
+      const meta = document.createElement("div");
+      meta.className = "muted mono";
+      meta.style.fontSize = "11px";
+      meta.style.marginTop = "4px";
+      const batTxt = typeof st?.batteryPct === "number" ? `${st.batteryPct}%${st.charging ? "⚡" : ""}` : "--%";
+      const tempTxt = st?.tempC > 0 ? `${st.tempC.toFixed(1)}°C` : "--°C";
+      meta.textContent = `${isOnline ? "ONLINE" : "OFFLINE"} • ${batTxt} • ${tempTxt}`;
+
+      tile.appendChild(title);
+      tile.appendChild(meta);
+      grid.appendChild(tile);
+    });
+    el("fleetCountBadge").textContent = `${onlineCount} / ${state.devices.length} Online`;
+  }
+
+  async function sendBatchCommand(action, payload = "") {
+    if (state.devices.length === 0) return showToast("No paired Target devices");
+    if (!state.mqttClient || !state.mqttClient.connected) return showToast("MQTT not connected");
+    let count = 0;
+    for (const dev of state.devices) {
+      const id = randomId("wbat-");
+      const ts = Date.now();
+      const safePayload = String(payload ?? "");
+      const sig = await hmacSha256Hex(dev.secretPin, `${id}|${action}|${safePayload}|${ts}`);
+      const body = JSON.stringify({ id, action, payload: safePayload, ts, sig });
+      state.mqttClient.publish(`pulselink/v1/${dev.deviceId}/cmd`, body, { qos: 1, retain: false });
+      count++;
+    }
+    appendLog(`Batch -> ${action} dispatched to ${count} device(s)`);
+    showToast(`Sent ${action} to ${count} device(s)`);
+  }
+
+  function renderSmartRules() {
+    const box = el("smartRulesList");
+    if (!box) return;
+    while (box.firstChild) box.removeChild(box.firstChild);
+    if (state.smartRules.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "No Smart Rules yet. Add an If -> Then rule and tap Sync Rules.";
+      box.appendChild(empty);
+      return;
+    }
+    state.smartRules.forEach((rule) => {
+      const card = document.createElement("div");
+      card.style.cssText = "padding:10px;border:1px solid var(--border);border-radius:14px;background:var(--surface-2);display:flex;align-items:center;justify-content:space-between;gap:8px;";
+      const info = document.createElement("div");
+      info.style.minWidth = "0";
+      const title = document.createElement("div");
+      title.style.fontWeight = "700";
+      title.style.fontSize = "13px";
+      title.textContent = rule.name;
+      const condSuffix = rule.trigger === "BATTERY_BELOW"
+        ? ` ${rule.thresholdValue}%`
+        : (rule.trigger === "TEMP_ABOVE" ? ` ${rule.thresholdValue}°C` : (rule.trigger === "SCHEDULE_WINDOW" ? ` ${rule.scheduleWindow}` : ""));
+      const sub = document.createElement("div");
+      sub.className = "muted mono";
+      sub.style.fontSize = "11px";
+      sub.textContent = `If ${TRIGGER_LABELS[rule.trigger] || rule.trigger}${condSuffix} -> ${ACTION_LABELS[rule.thenAction] || rule.thenAction} (${rule.cooldownMinutes}m)`;
+      info.appendChild(title);
+      info.appendChild(sub);
+
+      const btns = document.createElement("div");
+      btns.className = "row";
+      btns.style.gap = "6px";
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = rule.enabled ? "small active" : "small";
+      toggleBtn.textContent = rule.enabled ? "ON" : "OFF";
+      toggleBtn.onclick = () => {
+        rule.enabled = !rule.enabled;
+        localStorage.setItem(RULES_KEY, JSON.stringify(state.smartRules));
+        renderSmartRules();
+      };
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "small danger";
+      delBtn.textContent = "✕";
+      delBtn.onclick = () => {
+        state.smartRules = state.smartRules.filter((x) => x.id !== rule.id);
+        localStorage.setItem(RULES_KEY, JSON.stringify(state.smartRules));
+        renderSmartRules();
+      };
+      btns.appendChild(toggleBtn);
+      btns.appendChild(delBtn);
+      card.appendChild(info);
+      card.appendChild(btns);
+      box.appendChild(card);
+    });
+  }
+
+  el("dismissTelemetryAlertBtn").onclick = () => {
+    state.activeTelemetryAlert = "";
+    el("telemetryAlertBanner").classList.add("hidden");
+  };
+  el("alertEnabledBtn").onclick = () => {
+    state.telemetryAlerts.enabled = !state.telemetryAlerts.enabled;
+    localStorage.setItem(ALERT_CFG_KEY, JSON.stringify(state.telemetryAlerts));
+    refreshAlertConfigUi();
+    evaluateTelemetryAlert(state.telemetry.batteryPct ?? 100, (state.telemetry.batteryTempTenthsC ?? 0) / 10.0);
+  };
+  el("saveAlertCfgBtn").onclick = () => {
+    const therm = Math.max(32, Math.min(65, Number(el("alertThermalInput").value || 42) || 42));
+    const bat = Math.max(5, Math.min(50, Math.round(Number(el("alertBatteryInput").value || 15) || 15)));
+    state.telemetryAlerts.thermalThresholdC = therm;
+    state.telemetryAlerts.lowBatteryThresholdPct = bat;
+    localStorage.setItem(ALERT_CFG_KEY, JSON.stringify(state.telemetryAlerts));
+    refreshAlertConfigUi();
+    evaluateTelemetryAlert(state.telemetry.batteryPct ?? 100, (state.telemetry.batteryTempTenthsC ?? 0) / 10.0);
+    showToast(`Saved alert thresholds (${therm.toFixed(1)}°C / ${bat}%)`);
+  };
+
+  el("batchPingBtn").onclick = () => sendBatchCommand("PING");
+  el("batchLocateBtn").onclick = () => sendBatchCommand("LOCATE_PING");
+  el("batchLockBtn").onclick = () => {
+    if (confirmHighRiskAction("Lock All Paired Targets", `Send NAV_LOCK to ${state.devices.length} device(s)?`)) {
+      sendBatchCommand("NAV_LOCK");
+    }
+  };
+  el("batchGuardBtn").onclick = () => {
+    sendBatchCommand("GUARD_MODE", buildGuardPayload(true));
+  };
+
+  el("remoteTypeSendBtn").onclick = () => {
+    const txt = el("remoteTypeInput").value.slice(0, 400);
+    if (!txt.trim()) return showToast("Enter text to inject");
+    sendCommand("SCREEN_TYPE", JSON.stringify({ text: txt, append: false }));
+    el("remoteTypeInput").value = "";
+  };
+  el("remoteTypeAppendBtn").onclick = () => {
+    const txt = el("remoteTypeInput").value.slice(0, 400);
+    if (!txt.trim()) return showToast("Enter text to append");
+    sendCommand("SCREEN_TYPE", JSON.stringify({ text: txt, append: true }));
+    el("remoteTypeInput").value = "";
+  };
+  el("remoteTypeInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") el("remoteTypeSendBtn").click();
+  });
+  document.querySelectorAll(".screen-key-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const k = btn.getAttribute("data-key") || "ENTER";
+      sendCommand("SCREEN_KEY", JSON.stringify({ key: k }));
+    });
+  });
+
+  el("addSmartRuleBtn").onclick = () => {
+    const name = el("ruleNameInput").value.trim().slice(0, 40);
+    if (name.length < 2) return showToast("Enter a rule name (2+ chars)");
+    const trigger = el("ruleTriggerSelect").value;
+    const thenAction = el("ruleActionSelect").value;
+    const paramRaw = el("ruleParamInput").value.trim();
+    const thresholdValue = Math.max(5, Math.min(85, Math.round(Number(paramRaw) || 15)));
+    const scheduleWindow = paramRaw.includes("-") ? paramRaw.slice(0, 16) : "23:00-07:00";
+    const cooldownMinutes = Math.max(1, Math.min(180, Math.round(Number(el("ruleCooldownInput").value || 5) || 5)));
+    state.smartRules.unshift({
+      id: randomId("rule_"),
+      name,
+      enabled: true,
+      trigger,
+      thresholdValue,
+      scheduleWindow,
+      thenAction,
+      cooldownMinutes
+    });
+    state.smartRules = state.smartRules.slice(0, 20);
+    localStorage.setItem(RULES_KEY, JSON.stringify(state.smartRules));
+    el("ruleNameInput").value = "";
+    renderSmartRules();
+    showToast(`Added rule: ${name}`);
+  };
+
+  el("syncRulesBtn").onclick = () => {
+    const payload = JSON.stringify({
+      rules: state.smartRules.slice(0, 20).map((r) => ({
+        id: r.id,
+        name: r.name,
+        enabled: r.enabled,
+        trigger: r.trigger,
+        threshold: r.thresholdValue,
+        window: r.scheduleWindow,
+        thenAction: r.thenAction,
+        cooldownMin: r.cooldownMinutes
+      }))
+    });
+    sendCommand("RULES_SYNC", payload);
+  };
+
   loadStorage();
   renderMacros();
+  renderSmartRules();
+  refreshAlertConfigUi();
+  renderFleetGrid();
   renderNotifications();
   refreshGuardUi();
+  refreshIntruderUi();
+  renderRemoteApps();
+  renderDropEntries();
+  refreshScreenDisplayUi();
+  renderLocationAndGeofence(getActiveDevice()?.displayName || "Target");
+  syncGeofenceAutoPollTimer();
   renderView();
+  drawTelemetryChart();
 })();
 </script>
 </body>

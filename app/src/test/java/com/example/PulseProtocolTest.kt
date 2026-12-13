@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.data.BackupCrypto
 import com.example.data.PairingStore
 import com.example.model.CameraLensOption
 import com.example.model.ConnectionEventType
@@ -15,8 +16,10 @@ import com.example.mqtt.MqttTopicSubscription
 import com.example.mqtt.MqttWebSocketClient
 import com.example.mqtt.MqttWillConfig
 import com.example.mqtt.PulseTopics
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -434,8 +437,294 @@ class PulseProtocolTest {
         val zoomSig = CryptoAuth.signCommand(pin, "cmd-z-1", RemoteAction.STREAM_ZOOM.name, zoomPayload, ts)
         assertTrue(CryptoAuth.verifyCommandSignature(pin, "cmd-z-1", RemoteAction.STREAM_ZOOM.name, zoomPayload, ts, zoomSig))
 
-        val guardPayload = "{\"enabled\":true,\"lens\":\"BACK\",\"sensitivity\":\"HIGH\",\"siren\":true}"
+        val guardPayload = "{\"enabled\":true,\"lens\":\"BACK\",\"sensitivity\":\"HIGH\",\"siren\":true,\"nightFlash\":true}"
         val guardSig = CryptoAuth.signCommand(pin, "cmd-g-1", RemoteAction.GUARD_MODE.name, guardPayload, ts)
         assertTrue(CryptoAuth.verifyCommandSignature(pin, "cmd-g-1", RemoteAction.GUARD_MODE.name, guardPayload, ts, guardSig))
+    }
+
+    @Test
+    fun encryptedBackup_roundTripsAndRejectsWrongPassphrase() {
+        val sampleJson = "{\"v\":1,\"targets\":[{\"deviceId\":\"PL-BKUP12\",\"secretPin\":\"A9K2M7P4R8T3\"}]}"
+        val enc = BackupCrypto.encryptJsonPayload(sampleJson, "StrongPass#2026")
+        assertTrue(enc.isSuccess)
+        val envelope = enc.getOrThrow()
+        assertTrue(envelope.startsWith(BackupCrypto.BACKUP_PREFIX))
+
+        val dec = BackupCrypto.decryptJsonPayload(envelope, "StrongPass#2026")
+        assertTrue(dec.isSuccess)
+        assertEquals(sampleJson, dec.getOrThrow())
+
+        // Wrong passphrase must fail GCM authentication
+        assertTrue(BackupCrypto.decryptJsonPayload(envelope, "WrongPass#2026").isFailure)
+
+        // Short passphrase rejected
+        assertTrue(BackupCrypto.encryptJsonPayload(sampleJson, "short").isFailure)
+
+        // Tampered envelope rejected
+        val tampered = envelope.dropLast(4) + "AAAA"
+        assertTrue(BackupCrypto.decryptJsonPayload(tampered, "StrongPass#2026").isFailure)
+    }
+
+    @Test
+    fun haversineAndNightSchedule_computeExpectedBounds() {
+        // Same point = 0m
+        assertEquals(0.0, BackupCrypto.haversineMeters(24.8607, 67.0011, 24.8607, 67.0011), 0.1)
+        // ~1 degree latitude ~= 111.19 km
+        val dist = BackupCrypto.haversineMeters(0.0, 0.0, 1.0, 0.0)
+        assertTrue("Expected ~111km, got $dist", dist in 110_000.0..112_500.0)
+
+        // Overnight window 23:00 -> 07:00
+        assertTrue(BackupCrypto.isInNightWindow(23, 30, 23, 0, 7, 0))
+        assertTrue(BackupCrypto.isInNightWindow(2, 15, 23, 0, 7, 0))
+        assertFalse(BackupCrypto.isInNightWindow(7, 0, 23, 0, 7, 0))
+        assertFalse(BackupCrypto.isInNightWindow(14, 0, 23, 0, 7, 0))
+
+        // Same-day window 09:00 -> 17:00
+        assertTrue(BackupCrypto.isInNightWindow(12, 0, 9, 0, 17, 0))
+        assertFalse(BackupCrypto.isInNightWindow(18, 0, 9, 0, 17, 0))
+    }
+
+    @Test
+    fun guardNightFlashAndNewTimelineEvents_parseCleanly() {
+        assertEquals(ConnectionEventType.LOW_BATTERY_PANIC, ConnectionEventType.fromRaw("LOW_BATTERY_PANIC"))
+        assertEquals(ConnectionEventType.GEOFENCE_ALERT, ConnectionEventType.fromRaw("GEOFENCE_ALERT"))
+        val pin = "A9K2M7P4R8T3"
+        val ts = 1_700_000_000_000L
+        val payload = "{\"enabled\":true,\"lens\":\"BACK\",\"sensitivity\":\"MEDIUM\",\"siren\":false,\"nightFlash\":true}"
+        val sig = CryptoAuth.signCommand(pin, "cmd-nf-1", RemoteAction.GUARD_MODE.name, payload, ts)
+        assertTrue(CryptoAuth.verifyCommandSignature(pin, "cmd-nf-1", RemoteAction.GUARD_MODE.name, payload, ts, sig))
+    }
+
+    @Test
+    fun pinGcmFileDrop_roundTripsBinaryAndTextAndRejectsWrongPin() {
+        val pin = "A9K2M7P4R8T3"
+        val secretPayload = byteArrayOf(0x01, 0x02, 0x7F, -1, 0x42, 0x55) + "Confidential Note".encodeToByteArray()
+        val enc = BackupCrypto.encryptPinGcm(secretPayload, pin)
+        assertTrue(enc.isSuccess)
+        val env = enc.getOrThrow()
+        assertTrue(env.startsWith(BackupCrypto.DROP_PREFIX))
+
+        val dec = BackupCrypto.decryptPinGcm(env, pin)
+        assertTrue(dec.isSuccess)
+        assertArrayEquals(secretPayload, dec.getOrThrow())
+
+        // Wrong PIN and tampered ciphertext must fail GCM authentication
+        assertTrue(BackupCrypto.decryptPinGcm(env, "WRONGPIN9999").isFailure)
+        val midIdx = env.length - 16
+        val flippedChar = if (env[midIdx] == 'A') 'B' else 'A'
+        val tampered = env.substring(0, midIdx) + flippedChar + env.substring(midIdx + 1)
+        assertTrue(BackupCrypto.decryptPinGcm(tampered, pin).isFailure)
+        assertTrue(BackupCrypto.encryptPinGcm(secretPayload, "12").isFailure)
+    }
+
+    @Test
+    fun appLockPasscodeHash_verifiesConstantTimeAndRejectsWrongPin() {
+        val saltA = BackupCrypto.generateSaltHex(16)
+        val saltB = BackupCrypto.generateSaltHex(16)
+        assertEquals(32, saltA.length)
+        assertNotEquals(saltA, saltB)
+
+        val digest = BackupCrypto.hashPasscode("4829", saltA)
+        assertEquals(64, digest.length)
+        assertTrue(BackupCrypto.verifyPasscode("4829", saltA, digest))
+        assertFalse(BackupCrypto.verifyPasscode("4820", saltA, digest))
+        assertFalse(BackupCrypto.verifyPasscode("4829", saltB, digest))
+        assertFalse(BackupCrypto.verifyPasscode("", saltA, digest))
+    }
+
+    @Test
+    fun proActionsEventsAndDropFileNameSanitizer_behaveSafely() {
+        assertEquals(RemoteAction.INTRUDER_WATCH, RemoteAction.fromRaw("intruder_watch"))
+        assertEquals(RemoteAction.APP_LIST, RemoteAction.fromRaw("APP_LIST"))
+        assertEquals(RemoteAction.APP_LAUNCH, RemoteAction.fromRaw("app_launch"))
+        assertEquals(RemoteAction.FILE_DROP, RemoteAction.fromRaw("FILE_DROP"))
+        assertEquals(RemoteAction.PIN_ROTATE, RemoteAction.fromRaw("pin_rotate"))
+
+        assertEquals(ConnectionEventType.INTRUDER_ALERT, ConnectionEventType.fromRaw("INTRUDER_ALERT"))
+        assertEquals(ConnectionEventType.PIN_ROTATED, ConnectionEventType.fromRaw("PIN_ROTATED"))
+        assertEquals(ConnectionEventType.FILE_DROP, ConnectionEventType.fromRaw("FILE_DROP"))
+
+        assertEquals("passwd", PulseTopics.sanitizeDropFileName("../../etc/passwd"))
+        assertEquals("my_report.pdf", PulseTopics.sanitizeDropFileName("C:\\temp\\my:report.pdf"))
+        assertEquals("drop_file.bin", PulseTopics.sanitizeDropFileName(".."))
+        assertEquals("drop_file.bin", PulseTopics.sanitizeDropFileName("   "))
+
+        val pin = "A9K2M7P4R8T3"
+        val ts = System.currentTimeMillis()
+        val rotatePayload = "{\"newPin\":\"NEWPIN998877\"}"
+        val rotSig = CryptoAuth.signCommand(pin, "cmd-rot-1", RemoteAction.PIN_ROTATE.name, rotatePayload, ts)
+        assertTrue(CryptoAuth.verifyCommandSignature(pin, "cmd-rot-1", RemoteAction.PIN_ROTATE.name, rotatePayload, ts, rotSig))
+    }
+
+    @Test
+    fun remoteScreenCastAndGestures_parseAndSignMediaBodiesCleanly() {
+        assertEquals(RemoteAction.SCREEN_START, RemoteAction.fromRaw("SCREEN_START"))
+        assertEquals(RemoteAction.SCREEN_STOP, RemoteAction.fromRaw("screen_stop"))
+        assertEquals(RemoteAction.SCREEN_TOUCH, RemoteAction.fromRaw("screen_touch"))
+        assertEquals(RemoteAction.SCREEN_SWIPE, RemoteAction.fromRaw("SCREEN_SWIPE"))
+        assertEquals(ConnectionEventType.SCREEN_CAST, ConnectionEventType.fromRaw("SCREEN_CAST"))
+
+        val pin = "A9K2M7P4R8T3"
+        val ts = System.currentTimeMillis()
+        val touchPayload = "{\"x\":0.52,\"y\":0.34,\"longPress\":false}"
+        val touchSig = CryptoAuth.signCommand(pin, "cmd-touch-1", RemoteAction.SCREEN_TOUCH.name, touchPayload, ts)
+        assertTrue(CryptoAuth.verifyCommandSignature(pin, "cmd-touch-1", RemoteAction.SCREEN_TOUCH.name, touchPayload, ts, touchSig))
+
+        val swipePayload = "{\"x1\":0.5,\"y1\":0.75,\"x2\":0.5,\"y2\":0.25,\"durationMs\":280}"
+        val swipeSig = CryptoAuth.signCommand(pin, "cmd-swipe-1", RemoteAction.SCREEN_SWIPE.name, swipePayload, ts)
+        assertTrue(CryptoAuth.verifyCommandSignature(pin, "cmd-swipe-1", RemoteAction.SCREEN_SWIPE.name, swipePayload, ts, swipeSig))
+        assertFalse(CryptoAuth.verifyCommandSignature("WRONGPIN9999", "cmd-swipe-1", RemoteAction.SCREEN_SWIPE.name, swipePayload, ts, swipeSig))
+
+        val sfSig = CryptoAuth.signBody(pin, "sf_100|SCREEN_FRAME|$ts")
+        val ssSig = CryptoAuth.signBody(pin, "ss_100|SCREEN_STATUS|$ts")
+        assertTrue(CryptoAuth.verifyBody(pin, "sf_100|SCREEN_FRAME|$ts", sfSig))
+        assertTrue(CryptoAuth.verifyBody(pin, "ss_100|SCREEN_STATUS|$ts", ssSig))
+        assertFalse(CryptoAuth.verifyBody("WRONGPIN9999", "sf_100|SCREEN_FRAME|$ts", sfSig))
+
+        val frame = com.example.model.RemoteScreenFrame(
+            seq = 12L,
+            quality = StreamQuality.MEDIUM,
+            width = 450,
+            height = 920,
+            jpegBytes = byteArrayOf(1, 2, 3),
+            capturedAtMs = ts
+        )
+        assertEquals(12L, frame.seq)
+        assertEquals(StreamQuality.MEDIUM, frame.quality)
+        assertEquals(450, frame.width)
+        assertEquals(920, frame.height)
+        assertArrayEquals(byteArrayOf(1, 2, 3), frame.jpegBytes)
+
+        val status = com.example.model.RemoteScreenStatus(
+            videoState = StreamVideoState.STARTING,
+            quality = StreamQuality.LOW,
+            needsConsent = true,
+            message = "Tap Allow on Target phone",
+            updatedAtMs = ts
+        )
+        assertEquals(StreamVideoState.STARTING, status.videoState)
+        assertEquals(StreamQuality.LOW, status.quality)
+        assertTrue(status.needsConsent)
+        assertEquals("Tap Allow on Target phone", status.message)
+    }
+
+    @Test
+    fun remoteKeyboardAndSmartRuleModels_parseAndEvaluateCleanly() {
+        assertEquals(RemoteAction.SCREEN_TYPE, RemoteAction.fromRaw("SCREEN_TYPE"))
+        assertEquals(RemoteAction.SCREEN_KEY, RemoteAction.fromRaw("screen_key"))
+        assertEquals(RemoteAction.RULES_SYNC, RemoteAction.fromRaw("RULES_SYNC"))
+        assertEquals(ConnectionEventType.AUTOMATION_TRIGGERED, ConnectionEventType.fromRaw("AUTOMATION_TRIGGERED"))
+
+        assertEquals(com.example.model.RemoteKeyboardKey.ENTER, com.example.model.RemoteKeyboardKey.fromRaw("enter"))
+        assertEquals(com.example.model.RemoteKeyboardKey.BACKSPACE, com.example.model.RemoteKeyboardKey.fromRaw("BACKSPACE"))
+        assertEquals(com.example.model.RemoteKeyboardKey.SELECT_ALL, com.example.model.RemoteKeyboardKey.fromRaw("select_all"))
+        assertEquals(com.example.model.RemoteKeyboardKey.CLEAR, com.example.model.RemoteKeyboardKey.fromRaw("CLEAR"))
+        assertEquals(com.example.model.RemoteKeyboardKey.PASTE, com.example.model.RemoteKeyboardKey.fromRaw("paste"))
+
+        assertEquals(com.example.model.AutomationTrigger.TEMP_ABOVE, com.example.model.AutomationTrigger.fromRaw("temp_above"))
+        assertEquals(com.example.model.AutomationTrigger.SCHEDULE_WINDOW, com.example.model.AutomationTrigger.fromRaw("SCHEDULE_WINDOW"))
+        assertEquals(com.example.model.AutomationThenAction.ARM_ANTI_THEFT, com.example.model.AutomationThenAction.fromRaw("arm_anti_theft"))
+
+        // Schedule windows including overnight midnight wraparound and invalid strings
+        assertTrue(PulseTopics.isScheduleWindowActive("23:00-07:00", 23, 30))
+        assertTrue(PulseTopics.isScheduleWindowActive("23:00-07:00", 4, 15))
+        assertFalse(PulseTopics.isScheduleWindowActive("23:00-07:00", 12, 0))
+        assertTrue(PulseTopics.isScheduleWindowActive("09:00-17:30", 10, 45))
+        assertFalse(PulseTopics.isScheduleWindowActive("invalid", 10, 45))
+        assertFalse(PulseTopics.isScheduleWindowActive("25:00-07:00", 2, 0))
+
+        val nowMs = 1_700_000_000_000L
+        val batRule = com.example.model.SmartAutomationRule(
+            id = "r1",
+            name = "Low Bat",
+            enabled = true,
+            trigger = com.example.model.AutomationTrigger.BATTERY_BELOW,
+            thresholdValue = 18,
+            thenAction = com.example.model.AutomationThenAction.LOCATE_PING,
+            cooldownMinutes = 5
+        )
+        assertTrue(
+            PulseTopics.shouldTriggerAutomationRule(
+                rule = batRule,
+                batteryPct = 15,
+                charging = false,
+                wasCharging = false,
+                tempC = 32f,
+                nowHour = 12,
+                nowMinute = 0,
+                nowMs = nowMs,
+                lastFiredMs = 0L
+            )
+        )
+        // Blocked while charging
+        assertFalse(
+            PulseTopics.shouldTriggerAutomationRule(
+                rule = batRule,
+                batteryPct = 15,
+                charging = true,
+                wasCharging = true,
+                tempC = 32f,
+                nowHour = 12,
+                nowMinute = 0,
+                nowMs = nowMs,
+                lastFiredMs = 0L
+            )
+        )
+        // Blocked within 5m cooldown window
+        assertFalse(
+            PulseTopics.shouldTriggerAutomationRule(
+                rule = batRule,
+                batteryPct = 15,
+                charging = false,
+                wasCharging = false,
+                tempC = 32f,
+                nowHour = 12,
+                nowMinute = 0,
+                nowMs = nowMs,
+                lastFiredMs = nowMs - 60_000L
+            )
+        )
+
+        val unplugRule = com.example.model.SmartAutomationRule(
+            id = "r2",
+            name = "Unplug Watch",
+            enabled = true,
+            trigger = com.example.model.AutomationTrigger.CHARGER_UNPLUGGED,
+            thenAction = com.example.model.AutomationThenAction.ARM_ANTI_THEFT
+        )
+        assertTrue(PulseTopics.shouldTriggerAutomationRule(unplugRule, 80, false, true, 30f, 10, 0, nowMs, 0L))
+        assertFalse(PulseTopics.shouldTriggerAutomationRule(unplugRule, 80, false, false, 30f, 10, 0, nowMs, 0L))
+
+        val thermalRule = com.example.model.SmartAutomationRule(
+            id = "r3",
+            name = "Heat Alert",
+            enabled = true,
+            trigger = com.example.model.AutomationTrigger.TEMP_ABOVE,
+            thresholdValue = 42,
+            thenAction = com.example.model.AutomationThenAction.SILENCE_RINGER
+        )
+        assertTrue(PulseTopics.shouldTriggerAutomationRule(thermalRule, 50, true, true, 43.2f, 10, 0, nowMs, 0L))
+        assertFalse(PulseTopics.shouldTriggerAutomationRule(thermalRule, 50, true, true, 38.0f, 10, 0, nowMs, 0L))
+
+        // Disabled rule must never trigger
+        assertFalse(PulseTopics.shouldTriggerAutomationRule(thermalRule.copy(enabled = false), 50, true, true, 49.0f, 10, 0, nowMs, 0L))
+    }
+
+    @Test
+    fun telemetryAlertsAndMultiTargetStatus_validateThresholdsAndDefaults() {
+        val cfg = com.example.model.TelemetryAlertConfig(enabled = true, thermalThresholdC = 42.0f, lowBatteryThresholdPct = 15)
+        val hotSample = com.example.model.TelemetrySample(1000L, batteryPct = 70, tempC = 43.5f, ramFreePct = 35)
+        val lowSample = com.example.model.TelemetrySample(1000L, batteryPct = 12, tempC = 33.0f, ramFreePct = 45)
+        val okSample = com.example.model.TelemetrySample(1000L, batteryPct = 75, tempC = 34.0f, ramFreePct = 50)
+
+        assertTrue(PulseTopics.validateTelemetryAlert(hotSample, cfg)?.contains("Thermal Alert") == true)
+        assertTrue(PulseTopics.validateTelemetryAlert(lowSample, cfg)?.contains("Low Battery Alert") == true)
+        assertNull(PulseTopics.validateTelemetryAlert(okSample, cfg))
+        assertNull(PulseTopics.validateTelemetryAlert(hotSample, cfg.copy(enabled = false)))
+
+        val fleet = com.example.model.MultiTargetStatus(deviceId = "PL-MULTI1", displayName = "Desk")
+        assertFalse(fleet.online)
+        assertNull(fleet.batteryPct)
+        assertEquals("UNKNOWN", fleet.presenceSource)
     }
 }

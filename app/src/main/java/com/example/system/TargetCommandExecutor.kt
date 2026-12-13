@@ -40,14 +40,21 @@ import android.speech.tts.TextToSpeech
 import android.util.Base64
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
+import com.example.data.BackupCrypto
 import com.example.model.CameraLensOption
+import com.example.model.EncryptedDropEntry
 import com.example.model.GuardSensitivity
+import com.example.model.IntruderWatchConfig
 import com.example.model.RemoteAction
+import com.example.model.RemoteAppInfo
+import com.example.model.RemoteKeyboardKey
 import com.example.model.RemoteLocationFix
 import com.example.model.RemoteStreamStatus
 import com.example.model.RingerModeOption
+import com.example.model.SmartAutomationRule
 import com.example.model.StreamQuality
 import com.example.model.StreamVideoState
+import com.example.mqtt.PulseTopics
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -55,7 +62,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.roundToInt
 
 interface LiveStreamController {
@@ -78,10 +88,28 @@ interface MotionGuardController {
     fun startGuard(
         lens: CameraLensOption,
         sensitivity: GuardSensitivity = GuardSensitivity.MEDIUM,
-        sirenEnabled: Boolean = false
+        sirenEnabled: Boolean = false,
+        nightFlash: Boolean = false
     ): Pair<Boolean, String>
     fun stopGuard(reason: String): Pair<Boolean, String>
     fun setGuardTorch(enabled: Boolean): Boolean
+}
+
+interface IntruderWatchController {
+    fun getConfig(): IntruderWatchConfig
+    fun armWatch(config: IntruderWatchConfig): Pair<Boolean, String>
+    fun disarmWatch(reason: String): Pair<Boolean, String>
+}
+
+interface ScreenCastController {
+    fun isCasting(): Boolean
+    fun startMirror(quality: StreamQuality): Pair<Boolean, String>
+    fun stopMirror(reason: String): Pair<Boolean, String>
+}
+
+interface SmartRulesController {
+    fun getRules(): List<SmartAutomationRule>
+    fun syncRules(rules: List<SmartAutomationRule>): Pair<Boolean, String>
 }
 
 data class CommandExecutionResult(
@@ -94,14 +122,20 @@ data class CommandExecutionResult(
     val mediaPhotoLens: String? = null,
     val mediaPhotoBase64: String? = null,
     val mediaShellOutput: String? = null,
-    val mediaLocationFix: RemoteLocationFix? = null
+    val mediaLocationFix: RemoteLocationFix? = null,
+    val mediaAppList: List<RemoteAppInfo>? = null,
+    val receivedDrop: EncryptedDropEntry? = null,
+    val rotatedNewPin: String? = null
 )
 
 class TargetCommandExecutor(
     private val context: Context,
     private val inspector: TargetDeviceInspector,
     private val liveStreamController: LiveStreamController? = null,
-    private val motionGuardController: MotionGuardController? = null
+    private val motionGuardController: MotionGuardController? = null,
+    private val intruderWatchController: IntruderWatchController? = null,
+    private val screenCastController: ScreenCastController? = null,
+    private val smartRulesController: SmartRulesController? = null
 ) {
     @Volatile
     var torchOn: Boolean = false
@@ -127,12 +161,19 @@ class TargetCommandExecutor(
         }
     }
 
-    suspend fun execute(action: RemoteAction, payload: String?): CommandExecutionResult {
+    suspend fun execute(
+        action: RemoteAction,
+        payload: String?,
+        activeSecretPin: String = ""
+    ): CommandExecutionResult {
         var extra = ""
         var photoLens: String? = null
         var photoB64: String? = null
         var shellOut: String? = null
         var locationFix: RemoteLocationFix? = null
+        var appList: List<RemoteAppInfo>? = null
+        var receivedDrop: EncryptedDropEntry? = null
+        var rotatedNewPin: String? = null
 
         val resultPair: Pair<Boolean, String> = when (action) {
             RemoteAction.CAMERA_SNAP -> {
@@ -227,13 +268,14 @@ class TargetCommandExecutor(
                     }
                     val sensitivity = GuardSensitivity.fromRaw(obj?.optString("sensitivity"))
                     val siren = obj?.optBoolean("siren", false) ?: false
+                    val nightFlash = obj?.optBoolean("nightFlash", false) ?: false
                     if (enabled) {
                         if (liveStreamController?.isStreaming() == true) {
                             liveStreamController.stopStream("Live stream stopped for Motion Guard")
                             torchOn = false
                             delay(180L)
                         }
-                        guard.startGuard(lens, sensitivity, siren)
+                        guard.startGuard(lens, sensitivity, siren, nightFlash)
                     } else {
                         guard.stopGuard("Motion Guard disarmed by controller")
                     }
@@ -252,6 +294,136 @@ class TargetCommandExecutor(
                 val (ok, msg, fix) = captureCoarseLocation()
                 locationFix = fix
                 ok to msg
+            }
+            RemoteAction.APP_LIST -> {
+                val (ok, msg, apps) = queryInstalledLaunchableApps()
+                appList = apps
+                ok to msg
+            }
+            RemoteAction.APP_LAUNCH -> withContext(Dispatchers.Main.immediate) {
+                launchInstalledApp(payload)
+            }
+            RemoteAction.FILE_DROP -> {
+                val (ok, msg, entry) = receiveEncryptedDrop(payload, activeSecretPin)
+                receivedDrop = entry
+                ok to msg
+            }
+            RemoteAction.INTRUDER_WATCH -> {
+                val controller = intruderWatchController
+                if (controller == null) {
+                    false to "Anti-Theft Watch controller unavailable"
+                } else {
+                    val cur = controller.getConfig()
+                    val raw = payload?.trim().orEmpty()
+                    val obj = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
+                    val armed = obj?.optBoolean("armed", !cur.armed)
+                        ?: when {
+                            raw.equals("ON", ignoreCase = true) || raw.equals("TRUE", ignoreCase = true) -> true
+                            raw.equals("OFF", ignoreCase = true) || raw.equals("FALSE", ignoreCase = true) -> false
+                            else -> !cur.armed
+                        }
+                    if (armed) {
+                        val next = IntruderWatchConfig(
+                            armed = true,
+                            watchCharger = obj?.optBoolean("charger", cur.watchCharger) ?: cur.watchCharger,
+                            watchPickup = obj?.optBoolean("pickup", cur.watchPickup) ?: cur.watchPickup,
+                            captureFrontSnap = obj?.optBoolean("snap", cur.captureFrontSnap) ?: cur.captureFrontSnap,
+                            soundAlarm = obj?.optBoolean("alarm", cur.soundAlarm) ?: cur.soundAlarm
+                        )
+                        controller.armWatch(next)
+                    } else {
+                        controller.disarmWatch("Anti-Theft Watch disarmed by controller")
+                    }
+                }
+            }
+            RemoteAction.PIN_ROTATE -> {
+                val raw = payload?.trim().orEmpty()
+                val obj = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
+                val candidate = (obj?.optString("newPin") ?: raw).trim()
+                if (candidate.length < 8 || candidate.length > 64 || candidate.any { it.isISOControl() }) {
+                    false to "Rotated PIN must be 8–64 valid characters"
+                } else {
+                    rotatedNewPin = candidate
+                    true to "Secret PIN rotated cleanly"
+                }
+            }
+            RemoteAction.SCREEN_START -> {
+                val controller = screenCastController
+                if (controller == null) {
+                    false to "Display mirror controller unavailable"
+                } else {
+                    val raw = payload?.trim().orEmpty()
+                    val obj = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
+                    val quality = StreamQuality.fromRaw(obj?.optString("quality") ?: raw)
+                    controller.startMirror(quality)
+                }
+            }
+            RemoteAction.SCREEN_STOP -> {
+                val controller = screenCastController
+                controller?.stopMirror("Display mirror stopped by controller")
+                    ?: (true to "Display mirror stopped")
+            }
+            RemoteAction.SCREEN_TOUCH -> withContext(Dispatchers.Main.immediate) {
+                val acc = PulseAccessibilityService.instance
+                if (acc == null) {
+                    false to "Enable PulseLink Accessibility in Target Settings for remote touch"
+                } else {
+                    val obj = runCatching { JSONObject(payload.orEmpty()) }.getOrNull()
+                    val nx = obj?.optDouble("x", Double.NaN)?.toFloat() ?: Float.NaN
+                    val ny = obj?.optDouble("y", Double.NaN)?.toFloat() ?: Float.NaN
+                    val longPress = obj?.optBoolean("longPress", false) ?: false
+                    acc.dispatchNormalizedTap(nx, ny, longPress)
+                }
+            }
+            RemoteAction.SCREEN_SWIPE -> withContext(Dispatchers.Main.immediate) {
+                val acc = PulseAccessibilityService.instance
+                if (acc == null) {
+                    false to "Enable PulseLink Accessibility in Target Settings for remote swipe"
+                } else {
+                    val obj = runCatching { JSONObject(payload.orEmpty()) }.getOrNull()
+                    val nx1 = obj?.optDouble("x1", Double.NaN)?.toFloat() ?: Float.NaN
+                    val ny1 = obj?.optDouble("y1", Double.NaN)?.toFloat() ?: Float.NaN
+                    val nx2 = obj?.optDouble("x2", Double.NaN)?.toFloat() ?: Float.NaN
+                    val ny2 = obj?.optDouble("y2", Double.NaN)?.toFloat() ?: Float.NaN
+                    val durationMs = obj?.optLong("durationMs", 280L) ?: 280L
+                    acc.dispatchNormalizedSwipe(nx1, ny1, nx2, ny2, durationMs)
+                }
+            }
+            RemoteAction.SCREEN_TYPE -> withContext(Dispatchers.Main.immediate) {
+                val acc = PulseAccessibilityService.instance
+                if (acc == null) {
+                    false to "Enable PulseLink Accessibility in Target Settings for remote typing"
+                } else {
+                    val raw = payload.orEmpty()
+                    val obj = if (raw.trim().startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
+                    val text = (obj?.optString("text") ?: raw).take(1000)
+                    val append = obj?.optBoolean("append", false) ?: false
+                    acc.typeTextIntoFocusedField(text, append)
+                }
+            }
+            RemoteAction.SCREEN_KEY -> withContext(Dispatchers.Main.immediate) {
+                val acc = PulseAccessibilityService.instance
+                if (acc == null) {
+                    false to "Enable PulseLink Accessibility in Target Settings for keyboard keys"
+                } else {
+                    val raw = payload.orEmpty().trim()
+                    val obj = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
+                    val key = RemoteKeyboardKey.fromRaw(obj?.optString("key") ?: raw)
+                    acc.performInputKey(key)
+                }
+            }
+            RemoteAction.RULES_SYNC -> {
+                val controller = smartRulesController
+                if (controller == null) {
+                    false to "Smart Rules controller unavailable"
+                } else {
+                    val parsed = PulseTopics.parseRulesSyncPayload(payload)
+                    if (parsed == null) {
+                        false to "Invalid Smart Rules payload"
+                    } else {
+                        controller.syncRules(parsed)
+                    }
+                }
             }
             else -> withContext(Dispatchers.Main.immediate) {
                 when (action) {
@@ -291,7 +463,19 @@ class TargetCommandExecutor(
                     RemoteAction.GUARD_MODE,
                     RemoteAction.NOTIF_DISMISS,
                     RemoteAction.SHELL_EXEC,
-                    RemoteAction.LOCATE_PING -> false to "Handled out-of-band"
+                    RemoteAction.LOCATE_PING,
+                    RemoteAction.APP_LIST,
+                    RemoteAction.APP_LAUNCH,
+                    RemoteAction.FILE_DROP,
+                    RemoteAction.INTRUDER_WATCH,
+                    RemoteAction.PIN_ROTATE,
+                    RemoteAction.SCREEN_START,
+                    RemoteAction.SCREEN_STOP,
+                    RemoteAction.SCREEN_TOUCH,
+                    RemoteAction.SCREEN_SWIPE,
+                    RemoteAction.SCREEN_TYPE,
+                    RemoteAction.SCREEN_KEY,
+                    RemoteAction.RULES_SYNC -> false to "Handled out-of-band"
                 }
             }
         }
@@ -306,7 +490,10 @@ class TargetCommandExecutor(
             mediaPhotoLens = photoLens,
             mediaPhotoBase64 = photoB64,
             mediaShellOutput = shellOut,
-            mediaLocationFix = locationFix
+            mediaLocationFix = locationFix,
+            mediaAppList = appList,
+            receivedDrop = receivedDrop,
+            rotatedNewPin = rotatedNewPin
         )
     }
 
@@ -922,7 +1109,112 @@ class TargetCommandExecutor(
             Triple(true, summary, fix)
         }
 
+    suspend fun captureFrontSnapBase64(): String? {
+        val (ok, _, b64) = captureCameraSnapshot("FRONT")
+        return if (ok) b64 else null
+    }
+
+    private suspend fun queryInstalledLaunchableApps(): Triple<Boolean, String, List<RemoteAppInfo>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val pm = context.packageManager
+                val queryIntent = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                }
+                val resolveList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.queryIntentActivities(queryIntent, PackageManager.ResolveInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.queryIntentActivities(queryIntent, 0)
+                }
+                val seen = LinkedHashMap<String, RemoteAppInfo>()
+                for (ri in resolveList) {
+                    val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
+                    if (pkg.isBlank() || pkg == context.packageName || !PACKAGE_REGEX.matches(pkg)) continue
+                    if (!seen.containsKey(pkg)) {
+                        val label = runCatching { ri.loadLabel(pm).toString().trim() }
+                            .getOrDefault(pkg)
+                            .take(48)
+                            .ifBlank { pkg }
+                        seen[pkg] = RemoteAppInfo(label = label, packageName = pkg)
+                    }
+                }
+                val sorted = seen.values.sortedBy { it.label.lowercase(Locale.US) }.take(80)
+                Triple(true, "Loaded ${sorted.size} launchable apps", sorted)
+            }.getOrElse { err ->
+                Triple(false, err.localizedMessage ?: "Failed to query apps", emptyList())
+            }
+        }
+
+    private fun launchInstalledApp(rawPayload: String?): Pair<Boolean, String> {
+        val raw = rawPayload?.trim().orEmpty()
+        val obj = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
+        val pkg = (obj?.optString("pkg") ?: raw).trim()
+        if (!PACKAGE_REGEX.matches(pkg)) {
+            return false to "Invalid package name"
+        }
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        } ?: return false to "App $pkg is not installed or has no launcher activity"
+        return try {
+            val accService = PulseAccessibilityService.instance
+            if (accService != null) {
+                accService.startActivity(launchIntent)
+            } else {
+                context.startActivity(launchIntent)
+            }
+            true to "Launched $pkg"
+        } catch (e: Exception) {
+            false to (e.localizedMessage ?: "Unable to launch $pkg")
+        }
+    }
+
+    private suspend fun receiveEncryptedDrop(
+        rawPayload: String?,
+        secretPin: String
+    ): Triple<Boolean, String, EncryptedDropEntry?> = withContext(Dispatchers.IO) {
+        val raw = rawPayload?.trim().orEmpty()
+        if (!raw.startsWith("{")) {
+            return@withContext Triple(false, "Invalid drop payload", null)
+        }
+        val obj = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return@withContext Triple(false, "Malformed JSON drop payload", null)
+        val safeName = PulseTopics.sanitizeDropFileName(obj.optString("name", "drop.bin"))
+        val mime = obj.optString("mime", "application/octet-stream").take(80)
+        val isNote = obj.optBoolean("isNote", false)
+        val envelope = obj.optString("envelope", "").trim()
+        val decrypted = BackupCrypto.decryptPinGcm(envelope, secretPin)
+            .getOrElse { return@withContext Triple(false, it.localizedMessage ?: "Drop decryption failed", null) }
+
+        if (decrypted.size > MAX_DROP_BYTES) {
+            return@withContext Triple(false, "Drop exceeds 220 KB limit", null)
+        }
+        val dropsDir = File(context.filesDir, "drops").apply { mkdirs() }
+        val uniqueFileName = "${System.currentTimeMillis()}_$safeName"
+        val outFile = File(dropsDir, uniqueFileName)
+        val dirCanonical = dropsDir.canonicalPath + File.separator
+        if (!outFile.canonicalPath.startsWith(dirCanonical)) {
+            return@withContext Triple(false, "Unsafe drop file path rejected", null)
+        }
+        outFile.writeBytes(decrypted)
+        val noteText = if (isNote) String(decrypted, StandardCharsets.UTF_8).take(8000) else null
+        val entry = EncryptedDropEntry(
+            id = "drop_${UUID.randomUUID().toString().take(8)}",
+            name = safeName,
+            mimeType = mime,
+            isNote = isNote,
+            textContent = noteText,
+            sizeBytes = decrypted.size,
+            direction = "INBOUND",
+            savedLocalPath = outFile.absolutePath
+        )
+        val label = if (isNote) "Encrypted note received (${decrypted.size} B)" else "Saved $safeName (${(decrypted.size / 1024).coerceAtLeast(1)} KB)"
+        Triple(true, label, entry)
+    }
+
     private companion object {
         val PHONE_REGEX = Regex("^[+0-9#*()][+0-9#*\\-() ]{2,19}$")
+        val PACKAGE_REGEX = Regex("^[a-zA-Z0-9_.]{3,120}$")
+        const val MAX_DROP_BYTES = 225_000
     }
 }

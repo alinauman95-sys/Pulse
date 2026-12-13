@@ -26,6 +26,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from datetime import datetime
 from urllib.parse import urlparse
 import wave
 
@@ -39,8 +40,17 @@ MIN_PIN_LENGTH = 8
 HEARTBEAT_SECONDS = 5
 REPLAY_WINDOW_MS = 300_000
 MAX_REPLAY_CACHE = 500
-MAX_CMD_BYTES = 65_536
+MAX_CMD_BYTES = 390_000
+MAX_DROP_BYTES = 260_000
+DROP_PREFIX = "PLGCM1:"
+DROPS_DIR = os.path.join(os.path.expanduser("~"), "pulselink_drops")
 PHONE_RE = re.compile(r"^[+0-9#*()][+0-9#*\-() ]{2,19}$")
+PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
+except Exception:
+    _AESGCM = None
 
 
 def sanitize_device_id(raw: str) -> str:
@@ -78,6 +88,10 @@ def load_or_create_config():
         cfg["broker_ws_path"] = ws_path
         if "allow_shell" not in cfg:
             cfg["allow_shell"] = True
+        cfg.setdefault("low_battery_panic_enabled", True)
+        cfg.setdefault("low_battery_panic_pct", 15)
+        if not isinstance(cfg.get("smart_rules"), list):
+            cfg["smart_rules"] = []
         return cfg
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     device_id = "PL-" + "".join(secrets.choice(alphabet) for _ in range(8))
@@ -91,6 +105,9 @@ def load_or_create_config():
         "broker_ws_path": BROKER_WS_PATH,
         "clean_session": False,
         "allow_shell": True,
+        "low_battery_panic_enabled": True,
+        "low_battery_panic_pct": 15,
+        "smart_rules": [],
     }
     fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -105,6 +122,65 @@ def load_or_create_config():
 
 def hmac_hex(secret: str, body: str) -> str:
     return hmac.new(secret.encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def save_config_atomic(cfg: dict):
+    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    try:
+        os.chmod(CONFIG_PATH, 0o600)
+    except Exception:
+        pass
+
+
+def sanitize_drop_filename(raw_name: str) -> str:
+    base = os.path.basename(str(raw_name or "drop.bin").strip())
+    cleaned = re.sub(r"[^A-Za-z0-9._\-]", "_", base).strip("._")
+    if not cleaned:
+        cleaned = "drop.bin"
+    return cleaned[:64]
+
+
+def _derive_pin_gcm_key(salt_bytes: bytes, secret_pin: str) -> bytes:
+    return hashlib.sha256(salt_bytes + secret_pin.encode("utf-8")).digest()
+
+
+def decrypt_pin_gcm(raw_envelope: str, secret_pin: str) -> bytes:
+    if _AESGCM is None:
+        raise RuntimeError("Install python cryptography (pkg install python-cryptography) to decrypt File Drops")
+    trimmed = str(raw_envelope or "").strip()
+    if not trimmed.startswith(DROP_PREFIX):
+        raise ValueError("Unsupported drop envelope prefix")
+    env_json = base64.b64decode(trimmed[len(DROP_PREFIX):]).decode("utf-8")
+    env = json.loads(env_json)
+    if env.get("v") != 1 or env.get("kdf") != "SHA256-SALT":
+        raise ValueError("Unsupported drop KDF")
+    salt = base64.b64decode(env["salt"])
+    iv = base64.b64decode(env["iv"])
+    ct = base64.b64decode(env["ct"])
+    if len(salt) != 16 or len(iv) != 12 or len(ct) <= 16:
+        raise ValueError("Malformed drop payload")
+    key = _derive_pin_gcm_key(salt, secret_pin)
+    return _AESGCM(key).decrypt(iv, ct, None)
+
+
+def encrypt_pin_gcm(plain_bytes: bytes, secret_pin: str) -> str:
+    if _AESGCM is None:
+        raise RuntimeError("Install python cryptography (pkg install python-cryptography) to encrypt File Drops")
+    salt = secrets.token_bytes(16)
+    iv = secrets.token_bytes(12)
+    key = _derive_pin_gcm_key(salt, secret_pin)
+    ct = _AESGCM(key).encrypt(iv, plain_bytes, None)
+    env = {
+        "v": 1,
+        "kdf": "SHA256-SALT",
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "iv": base64.b64encode(iv).decode("ascii"),
+        "ct": base64.b64encode(ct).decode("ascii"),
+    }
+    raw_json = json.dumps(env, separators=(",", ":")).encode("utf-8")
+    return DROP_PREFIX + base64.b64encode(raw_json).decode("ascii")
 
 
 def run_termux(cmd_list, timeout=10):
@@ -187,6 +263,16 @@ class TargetState:
         self.guard_lens = "BACK"
         self.guard_sensitivity = "MEDIUM"
         self.guard_siren = False
+        self.guard_night_flash = False
+        self.low_battery_panic_sent = False
+        self.intruder_armed = False
+        self.intruder_charger = True
+        self.intruder_pickup = True
+        self.intruder_snap = True
+        self.intruder_alarm = False
+        self.last_charging_state = None
+        self.last_intruder_alert_ts = 0.0
+        self.rule_last_fired = {}
         self.intercom_queue = queue.Queue(maxsize=24)
         self.cmd_queue = queue.Queue(maxsize=32)
 
@@ -258,6 +344,30 @@ def read_network_type():
         except Exception:
             pass
     return "CELLULAR"
+
+
+def fetch_termux_location():
+    if not shutil.which("termux-location"):
+        return False, "termux-location unavailable (install Termux:API)", None
+    for provider in ("gps", "network", "passive"):
+        req_mode = "once" if provider != "gps" else "last"
+        ok, out = run_termux(["termux-location", "-p", provider, "-r", req_mode], timeout=10)
+        if ok and out.startswith("{"):
+            try:
+                loc = json.loads(out)
+                lat = float(loc.get("latitude", 0.0))
+                lon = float(loc.get("longitude", 0.0))
+                if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0 and not (lat == 0.0 and lon == 0.0):
+                    acc = float(loc.get("accuracy", 0.0) or 0.0)
+                    return True, f"{lat:.5f}, {lon:.5f} (±{round(acc)}m)", {
+                        "latitude": lat,
+                        "longitude": lon,
+                        "accuracyMeters": max(0.0, acc),
+                        "provider": str(loc.get("provider") or provider),
+                    }
+            except Exception:
+                pass
+    return False, "No GPS/Network fix available", None
 
 
 def start_alarm_loop(state: TargetState):
@@ -364,6 +474,9 @@ SENSITIVITY_THRESHOLDS = {
 }
 
 
+DARK_LUMA_THRESHOLD = 48.0
+
+
 def start_motion_guard(
     client,
     cfg,
@@ -371,6 +484,7 @@ def start_motion_guard(
     lens: str = "BACK",
     sensitivity: str = "MEDIUM",
     siren: bool = False,
+    night_flash: bool = False,
 ):
     stop_live_stream(client, cfg, state, reason="Live stream stopped for Motion Guard")
     stop_motion_guard(client, cfg, state, reason="Restarting Motion Guard")
@@ -379,6 +493,7 @@ def start_motion_guard(
         sens = "MEDIUM"
     px_thresh, pct_thresh = SENSITIVITY_THRESHOLDS[sens]
     siren_enabled = bool(siren)
+    night_flash_enabled = bool(night_flash)
 
     if not shutil.which("termux-camera-photo"):
         msg = "termux-camera-photo unavailable (install Termux:API)"
@@ -393,9 +508,11 @@ def start_motion_guard(
         state.guard_lens = lens
         state.guard_sensitivity = sens
         state.guard_siren = siren_enabled
+        state.guard_night_flash = night_flash_enabled
 
     siren_note = " + Siren" if siren_enabled else ""
-    msg = f"Motion Guard armed ({lens} • {sens}{siren_note})"
+    flash_note = " + Flash" if (night_flash_enabled and lens.upper() == "BACK") else ""
+    msg = f"Motion Guard armed ({lens} • {sens}{siren_note}{flash_note})"
     publish_media_packet(
         client, cfg, {"kind": "GUARD_STATUS", "armed": True, "lens": lens, "message": msg}, qos=1
     )
@@ -412,6 +529,34 @@ def start_motion_guard(
             "--priority", "max",
             "--sound",
         ], timeout=4)
+
+    def _capture_flash_alert_b64(cam_id: str):
+        if not night_flash_enabled or lens.upper() != "BACK" or not shutil.which("termux-torch"):
+            return None
+        fd_f, flash_path = tempfile.mkstemp(prefix="pulselink_flash_", suffix=".jpg")
+        os.close(fd_f)
+        try:
+            run_termux(["termux-torch", "on"], timeout=3)
+            time.sleep(0.28)
+            ok_f, _ = run_termux(["termux-camera-photo", "-c", cam_id, flash_path], timeout=12)
+            if ok_f and os.path.exists(flash_path):
+                from PIL import Image
+                import io
+                with Image.open(flash_path) as fim:
+                    fim.thumbnail((320, 240))
+                    fbuf = io.BytesIO()
+                    fim.convert("RGB").save(fbuf, format="JPEG", quality=62)
+                    return base64.b64encode(fbuf.getvalue()).decode("ascii")
+        except Exception:
+            return None
+        finally:
+            run_termux(["termux-torch", "on" if state.torch_on else "off"], timeout=3)
+            if os.path.exists(flash_path):
+                try:
+                    os.remove(flash_path)
+                except Exception:
+                    pass
+        return None
 
     def _guard_loop():
         prev_samples = None
@@ -430,6 +575,7 @@ def start_motion_guard(
                         with Image.open(tmp_path) as im:
                             small = im.convert("L").resize((32, 24))
                             grid = list(small.getdata())
+                            avg_luma = sum(grid) / max(1, len(grid))
                             if prev_samples is not None and warmup >= 2:
                                 diffs = [abs(a - b) for a, b in zip(prev_samples, grid)]
                                 changed = sum(1 for d in diffs if d >= px_thresh)
@@ -438,10 +584,12 @@ def start_motion_guard(
                                 now_s = time.time()
                                 if score_pct >= pct_thresh and now_s - last_alert_ts >= 20.0:
                                     last_alert_ts = now_s
-                                    im.thumbnail((320, 240))
-                                    buf = io.BytesIO()
-                                    im.convert("RGB").save(buf, format="JPEG", quality=62)
-                                    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                                    b64 = _capture_flash_alert_b64(cam_id) if avg_luma < DARK_LUMA_THRESHOLD else None
+                                    if not b64:
+                                        im.thumbnail((320, 240))
+                                        buf = io.BytesIO()
+                                        im.convert("RGB").save(buf, format="JPEG", quality=62)
+                                        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
                                     publish_media_packet(
                                         client,
                                         cfg,
@@ -872,6 +1020,7 @@ def execute_action(action: str, payload: str, state: TargetState, cfg: dict, cli
         lens = "BACK"
         sensitivity = state.guard_sensitivity
         siren = state.guard_siren
+        night_flash = state.guard_night_flash
         raw = (payload or "").strip()
         if raw.startswith("{"):
             try:
@@ -880,6 +1029,7 @@ def execute_action(action: str, payload: str, state: TargetState, cfg: dict, cli
                 lens = "FRONT" if str(obj.get("lens", "")).upper() == "FRONT" else "BACK"
                 sensitivity = str(obj.get("sensitivity", sensitivity)).upper()
                 siren = bool(obj.get("siren", siren))
+                night_flash = bool(obj.get("nightFlash", night_flash))
             except Exception:
                 pass
         elif raw.upper() in ("ON", "TRUE"):
@@ -887,9 +1037,23 @@ def execute_action(action: str, payload: str, state: TargetState, cfg: dict, cli
         elif raw.upper() in ("OFF", "FALSE"):
             enabled = False
         if enabled:
-            ok, msg = start_motion_guard(client, cfg, state, lens, sensitivity=sensitivity, siren=siren)
+            ok, msg = start_motion_guard(
+                client,
+                cfg,
+                state,
+                lens,
+                sensitivity=sensitivity,
+                siren=siren,
+                night_flash=night_flash,
+            )
         else:
             ok, msg = stop_motion_guard(client, cfg, state, reason="Motion Guard disarmed by controller")
+        return ok, msg, extra, media_event
+
+    if norm == "LOCATE_PING":
+        ok, msg, fix = fetch_termux_location()
+        if ok and fix:
+            media_event = {"kind": "LOCATION", **fix}
         return ok, msg, extra, media_event
 
     if norm == "NOTIF_DISMISS":
@@ -897,6 +1061,99 @@ def execute_action(action: str, payload: str, state: TargetState, cfg: dict, cli
 
     if norm == "WAKE_SCREEN":
         return False, "Screen wake/unlock requires native PulseLink Android APK", extra, media_event
+
+    if norm == "SCREEN_START":
+        msg = "Live display mirroring requires native PulseLink Android APK"
+        media_event = {
+            "kind": "SCREEN_STATUS",
+            "videoState": "ERROR",
+            "quality": "LOW",
+            "needsConsent": False,
+            "message": msg,
+        }
+        return False, msg, extra, media_event
+
+    if norm == "SCREEN_STOP":
+        return True, "No Termux display mirror active", extra, media_event
+
+    if norm in {"SCREEN_TOUCH", "SCREEN_SWIPE"}:
+        return False, "Remote touch/swipe requires native PulseLink Android APK with Accessibility enabled", extra, media_event
+
+    if norm == "SCREEN_TYPE":
+        raw = (payload or "").strip()
+        txt = raw
+        if raw.startswith("{"):
+            try:
+                txt = str(json.loads(raw).get("text", ""))
+            except Exception:
+                txt = raw
+        txt = txt[:1000]
+        if txt and shutil.which("termux-clipboard-set"):
+            run_termux(["termux-clipboard-set", txt], timeout=4)
+            return True, f"Copied {len(txt)} chars to clipboard (UI injection requires native Android APK)", extra, media_event
+        return False, "Remote typing injection requires native PulseLink Android APK with Accessibility enabled", extra, media_event
+
+    if norm == "SCREEN_KEY":
+        raw = (payload or "").strip()
+        key = raw.upper()
+        if raw.startswith("{"):
+            try:
+                key = str(json.loads(raw).get("key", "ENTER")).strip().upper()
+            except Exception:
+                key = "ENTER"
+        if key == "PASTE" and shutil.which("termux-clipboard-get"):
+            ok_c, out_c = run_termux(["termux-clipboard-get"], timeout=4)
+            extra = out_c[:1000] if ok_c else ""
+            return ok_c, "Read clipboard (UI paste requires native Android APK)" if ok_c else "Clipboard empty", extra, media_event
+        return False, f"Remote key {key} requires native PulseLink Android APK with Accessibility enabled", extra, media_event
+
+    if norm == "RULES_SYNC":
+        raw = (payload or "").strip()
+        try:
+            parsed = json.loads(raw) if raw else {}
+            arr = parsed if isinstance(parsed, list) else parsed.get("rules", [])
+            if not isinstance(arr, list):
+                return False, "Invalid Smart Rules payload", extra, media_event
+        except Exception as exc:
+            return False, f"Invalid Smart Rules JSON: {exc}", extra, media_event
+        valid_triggers = {"BATTERY_BELOW", "CHARGER_UNPLUGGED", "CHARGER_PLUGGED", "TEMP_ABOVE", "SCHEDULE_WINDOW"}
+        valid_actions = {"LOCATE_PING", "ARM_GUARD", "ARM_ANTI_THEFT", "SILENCE_RINGER", "SOUND_ALARM", "STOP_ALARM"}
+        clean_rules = []
+        for idx, item in enumerate(arr[:20]):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name", "")).strip()[:40]
+            if len(name) < 2:
+                continue
+            trig = str(item.get("trigger", "BATTERY_BELOW")).strip().upper()
+            if trig not in valid_triggers:
+                trig = "BATTERY_BELOW"
+            then_act = str(item.get("thenAction", "LOCATE_PING")).strip().upper()
+            if then_act not in valid_actions:
+                then_act = "LOCATE_PING"
+            try:
+                threshold = max(1, min(95, int(item.get("threshold", item.get("thresholdValue", 15)))))
+            except Exception:
+                threshold = 15
+            window = str(item.get("window", item.get("scheduleWindow", "23:00-07:00"))).strip()[:16] or "23:00-07:00"
+            try:
+                cooldown_min = max(1, min(180, int(item.get("cooldownMin", item.get("cooldownMinutes", 5)))))
+            except Exception:
+                cooldown_min = 5
+            clean_rules.append({
+                "id": sanitize_device_id(item.get("id", "")) or f"rule_{idx + 1}",
+                "name": name,
+                "enabled": bool(item.get("enabled", True)),
+                "trigger": trig,
+                "threshold": threshold,
+                "window": window,
+                "thenAction": then_act,
+                "cooldownMin": cooldown_min,
+            })
+        cfg["smart_rules"] = clean_rules
+        save_config_atomic(cfg)
+        state.rule_last_fired = {}
+        return True, f"Synced {len(clean_rules)} Smart Rule(s)", extra, media_event
 
     if norm == "SHELL_EXEC":
         if not cfg.get("allow_shell", True):
@@ -919,10 +1176,223 @@ def execute_action(action: str, payload: str, state: TargetState, cfg: dict, cli
         ok, _ = run_termux(["termux-media-player", "play"])
         return ok, "Toggled media playback" if ok else "termux-media-player unavailable", extra, media_event
 
+    if norm == "INTRUDER_WATCH":
+        raw = (payload or "").strip()
+        if raw.startswith("{"):
+            try:
+                obj = json.loads(raw)
+                state.intruder_armed = bool(obj.get("armed", not state.intruder_armed))
+                state.intruder_charger = bool(obj.get("charger", state.intruder_charger))
+                state.intruder_pickup = bool(obj.get("pickup", state.intruder_pickup))
+                state.intruder_snap = bool(obj.get("snap", state.intruder_snap))
+                state.intruder_alarm = bool(obj.get("alarm", state.intruder_alarm))
+            except Exception:
+                return False, "Invalid INTRUDER_WATCH payload", extra, media_event
+        else:
+            state.intruder_armed = not state.intruder_armed
+        if state.intruder_armed:
+            _, charging_now, _ = read_battery_status()
+            state.last_charging_state = charging_now
+        status_msg = (
+            f"Anti-Theft Watch ARMED (Charger={'ON' if state.intruder_charger else 'OFF'})"
+            if state.intruder_armed
+            else "Anti-Theft Watch standby"
+        )
+        media_event = {
+            "kind": "INTRUDER_STATUS",
+            "armed": state.intruder_armed,
+            "charger": state.intruder_charger,
+            "pickup": state.intruder_pickup,
+            "snap": state.intruder_snap,
+            "alarm": state.intruder_alarm,
+            "message": status_msg,
+        }
+        return True, status_msg, extra, media_event
+
+    if norm == "APP_LIST":
+        ok_p, out_p = run_termux(["cmd", "package", "list", "packages", "-3"], timeout=8)
+        if not ok_p or not out_p:
+            ok_p, out_p = run_termux(["pm", "list", "packages", "-3"], timeout=8)
+        if not ok_p:
+            return False, f"Package listing failed: {out_p[:120]}", extra, media_event
+        apps = []
+        for line in out_p.splitlines():
+            pkg = line.replace("package:", "").strip()
+            if PKG_RE.fullmatch(pkg):
+                short = pkg.split(".")[-1].replace("_", " ").title()
+                apps.append({"label": short, "pkg": pkg})
+                if len(apps) >= 80:
+                    break
+        apps.sort(key=lambda x: x["label"].lower())
+        media_event = {"kind": "APP_LIST", "apps": apps}
+        return True, f"Synced {len(apps)} third-party apps", extra, media_event
+
+    if norm == "APP_LAUNCH":
+        raw = (payload or "").strip()
+        pkg = raw
+        if raw.startswith("{"):
+            try:
+                pkg = str(json.loads(raw).get("pkg", "")).strip()
+            except Exception:
+                pkg = ""
+        if not PKG_RE.fullmatch(pkg):
+            return False, "Invalid Android package name", extra, media_event
+        ok_l, out_l = run_termux(
+            ["monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"],
+            timeout=6,
+        )
+        return ok_l, f"Launched {pkg}" if ok_l else f"Launch failed: {out_l[:120]}", extra, media_event
+
+    if norm == "FILE_DROP":
+        try:
+            obj = json.loads(payload or "{}")
+            name = sanitize_drop_filename(obj.get("name", "drop.bin"))
+            is_note = bool(obj.get("isNote", False))
+            envelope = str(obj.get("envelope", "")).strip()
+            raw_bytes = decrypt_pin_gcm(envelope, cfg["secret_pin"])
+            if len(raw_bytes) == 0 or len(raw_bytes) > MAX_DROP_BYTES:
+                return False, "Decrypted drop empty or exceeds 260 KB limit", extra, media_event
+            os.makedirs(DROPS_DIR, exist_ok=True)
+            out_path = os.path.join(DROPS_DIR, f"{int(time.time() * 1000)}_{name}")
+            if not os.path.realpath(out_path).startswith(os.path.realpath(DROPS_DIR) + os.sep):
+                return False, "Invalid drop destination path", extra, media_event
+            fd_d = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd_d, "wb") as df:
+                df.write(raw_bytes)
+            if is_note:
+                preview = raw_bytes.decode("utf-8", errors="replace")[:160]
+                run_termux(["termux-clipboard-set", raw_bytes.decode("utf-8", errors="replace")[:8000]], timeout=4)
+                return True, f"Saved & copied note ({len(raw_bytes)} B): {preview}", out_path, media_event
+            return True, f"Saved decrypted file {name} ({len(raw_bytes)} B) to ~/pulselink_drops", out_path, media_event
+        except Exception as exc:
+            return False, f"Drop failed: {exc}", extra, media_event
+
+    if norm == "PIN_ROTATE":
+        try:
+            obj = json.loads(payload or "{}")
+            next_pin = str(obj.get("newPin", "")).strip()
+        except Exception:
+            next_pin = (payload or "").strip()
+        if len(next_pin) < MIN_PIN_LENGTH or len(next_pin) > 64 or any(ord(c) < 32 for c in next_pin):
+            return False, f"New PIN must be {MIN_PIN_LENGTH}-64 printable chars", extra, media_event
+        cfg["secret_pin"] = next_pin
+        save_config_atomic(cfg)
+        return True, "Target Secret PIN rotated & saved", extra, media_event
+
     if norm == "PING":
         return True, "Pong from Termux persistent agent", extra, media_event
 
     return False, f"Action {action} requires native Android APK mode", extra, media_event
+
+
+def is_schedule_window_active(window_str: str, now_dt: datetime) -> bool:
+    try:
+        parts = str(window_str or "").strip().split("-")
+        if len(parts) != 2:
+            return False
+        sh, sm = [int(x) for x in parts[0].strip().split(":")]
+        eh, em = [int(x) for x in parts[1].strip().split(":")]
+        if not (0 <= sh <= 23 and 0 <= eh <= 23 and 0 <= sm <= 59 and 0 <= em <= 59):
+            return False
+        now_m = now_dt.hour * 60 + now_dt.minute
+        start_m = sh * 60 + sm
+        end_m = eh * 60 + em
+        if start_m <= end_m:
+            return start_m <= now_m < end_m
+        return now_m >= start_m or now_m < end_m
+    except Exception:
+        return False
+
+
+def evaluate_termux_smart_rules(
+    client,
+    cfg,
+    state: TargetState,
+    battery_pct: int,
+    charging: bool,
+    prev_charging,
+    battery_temp_tenths: int,
+):
+    rules = cfg.get("smart_rules") or []
+    if not rules:
+        return
+    now_s = time.time()
+    now_dt = datetime.now()
+    temp_c = battery_temp_tenths / 10.0
+    for rule in rules:
+        if not isinstance(rule, dict) or not rule.get("enabled", True):
+            continue
+        r_id = str(rule.get("id", ""))
+        cooldown_s = max(1, min(180, int(rule.get("cooldownMin", 5)))) * 60.0
+        last_s = state.rule_last_fired.get(r_id, 0.0)
+        if last_s > 0.0 and (now_s - last_s) < cooldown_s:
+            continue
+        trig = str(rule.get("trigger", "")).upper()
+        threshold = int(rule.get("threshold", 15))
+        fired = False
+        if trig == "BATTERY_BELOW":
+            fired = (not charging) and (1 <= battery_pct <= max(5, min(95, threshold)))
+        elif trig == "CHARGER_UNPLUGGED":
+            fired = (prev_charging is True) and (not charging)
+        elif trig == "CHARGER_PLUGGED":
+            fired = (prev_charging is False) and charging
+        elif trig == "TEMP_ABOVE":
+            fired = temp_c > 0.0 and temp_c >= float(max(30, min(80, threshold)))
+        elif trig == "SCHEDULE_WINDOW":
+            fired = is_schedule_window_active(rule.get("window", "23:00-07:00"), now_dt)
+        if not fired:
+            continue
+
+        state.rule_last_fired[r_id] = now_s
+        then_act = str(rule.get("thenAction", "LOCATE_PING")).upper()
+        rule_name = str(rule.get("name", "Rule"))
+
+        def _dispatch_rule_action(act=then_act, label=rule_name):
+            if act == "LOCATE_PING":
+                ok_loc, _, fix = fetch_termux_location()
+                if ok_loc and fix and client.is_connected():
+                    publish_media_packet(
+                        client,
+                        cfg,
+                        {
+                            "kind": "LOCATION",
+                            "latitude": fix["latitude"],
+                            "longitude": fix["longitude"],
+                            "accuracyMeters": fix["accuracyMeters"],
+                            "provider": f"rule_{fix['provider']}",
+                        },
+                        qos=1,
+                    )
+            elif act == "ARM_GUARD":
+                if not state.guard_armed:
+                    start_motion_guard(client, cfg, state, lens="BACK")
+            elif act == "ARM_ANTI_THEFT":
+                if not state.intruder_armed:
+                    state.intruder_armed = True
+                    publish_media_packet(
+                        client,
+                        cfg,
+                        {
+                            "kind": "INTRUDER_STATUS",
+                            "armed": True,
+                            "charger": state.intruder_charger,
+                            "pickup": state.intruder_pickup,
+                            "snap": state.intruder_snap,
+                            "alarm": state.intruder_alarm,
+                            "message": f"Armed by Smart Rule: {label}",
+                        },
+                        qos=1,
+                    )
+            elif act == "SILENCE_RINGER":
+                execute_action("RINGER_MODE", "VIBRATE", state, cfg, client=client)
+            elif act == "SOUND_ALARM":
+                if not state.ringing:
+                    start_alarm_loop(state)
+            elif act == "STOP_ALARM":
+                state.ring_stop_event.set()
+                state.ringing = False
+
+        threading.Thread(target=_dispatch_rule_action, daemon=True).start()
 
 
 def publish_telemetry(client, cfg, state: TargetState):
@@ -930,6 +1400,39 @@ def publish_telemetry(client, cfg, state: TargetState):
     secret_pin = cfg["secret_pin"]
     display_name = cfg.get("display_name", "Termux Target")
     battery_pct, charging, battery_temp_tenths = read_battery_status()
+    prev_charging = state.last_charging_state
+    state.last_charging_state = charging
+    evaluate_termux_smart_rules(
+        client, cfg, state, battery_pct, charging, prev_charging, battery_temp_tenths
+    )
+    if state.intruder_armed and state.intruder_charger and prev_charging is True and not charging:
+        now_s = time.time()
+        if now_s - state.last_intruder_alert_ts >= 25.0:
+            state.last_intruder_alert_ts = now_s
+
+            def _trigger_charger_intruder():
+                b64 = ""
+                if state.intruder_snap:
+                    ok_cam, _, snap_b64 = capture_camera_frame_bytes("FRONT", size=(480, 480), quality=60)
+                    if ok_cam and snap_b64:
+                        b64 = snap_b64
+                if state.intruder_alarm:
+                    start_alarm_loop(state)
+                if client.is_connected():
+                    publish_media_packet(
+                        client,
+                        cfg,
+                        {
+                            "kind": "INTRUDER_ALERT",
+                            "reason": "CHARGER_UNPLUGGED",
+                            "message": "Charger unplugged while Anti-Theft Watch armed!",
+                            "base64": b64,
+                        },
+                        qos=1,
+                    )
+
+            threading.Thread(target=_trigger_charger_intruder, daemon=True).start()
+
     storage_free_mb = read_storage_free_mb()
     ram_free_pct = read_ram_free_pct()
     network = read_network_type()
@@ -959,12 +1462,35 @@ def publish_telemetry(client, cfg, state: TargetState):
         "sig": sig,
     })
     client.publish(f"pulselink/v1/{device_id}/telemetry", payload, qos=1, retain=True)
+    if cfg.get("low_battery_panic_enabled", True):
+        threshold = max(5, min(30, int(cfg.get("low_battery_panic_pct", 15))))
+        if charging or battery_pct >= min(95, threshold + 8):
+            state.low_battery_panic_sent = False
+        elif not state.low_battery_panic_sent and client.is_connected():
+            state.low_battery_panic_sent = True
+
+            def _send_panic_fix():
+                ok_loc, _, fix = fetch_termux_location()
+                if ok_loc and fix and client.is_connected():
+                    publish_media_packet(
+                        client,
+                        cfg,
+                        {
+                            "kind": "LOCATION",
+                            "latitude": fix["latitude"],
+                            "longitude": fix["longitude"],
+                            "accuracyMeters": fix["accuracyMeters"],
+                            "provider": f"low_battery_panic_{fix['provider']}",
+                        },
+                        qos=1,
+                    )
+
+            threading.Thread(target=_send_panic_fix, daemon=True).start()
 
 
 def main():
     cfg = load_or_create_config()
     device_id = cfg["device_id"]
-    secret_pin = cfg["secret_pin"]
     broker_host = cfg["broker_host"]
     broker_port = int(cfg["broker_port"])
     broker_ws_path = cfg["broker_ws_path"]
@@ -1012,13 +1538,14 @@ def main():
             if item is None:
                 break
             c, cmd_id, action, payload = item
+            ack_pin = cfg["secret_pin"]
             try:
                 ok, message, extra, media_event = execute_action(action, payload, state, cfg, client=c)
             except Exception as exc:
                 ok, message, extra, media_event = False, str(exc), "", None
             status = "ACKED" if ok else "FAILED"
             ack_ts = int(time.time() * 1000)
-            ack_sig = hmac_hex(secret_pin, f"{cmd_id}|{action}|{status}|{message}|{ack_ts}")
+            ack_sig = hmac_hex(ack_pin, f"{cmd_id}|{action}|{status}|{message}|{ack_ts}")
             c.publish(
                 f"{prefix}/ack",
                 json.dumps({
@@ -1035,12 +1562,25 @@ def main():
             )
             if media_event:
                 m_ts = int(time.time() * 1000)
-                m_sig = hmac_hex(secret_pin, f"{cmd_id}|{media_event['kind']}|{m_ts}")
+                m_sig = hmac_hex(cfg["secret_pin"], f"{cmd_id}|{media_event['kind']}|{m_ts}")
                 c.publish(
                     f"{prefix}/media",
                     json.dumps({**media_event, "id": cmd_id, "ts": m_ts, "sig": m_sig}),
                     qos=1,
                     retain=False,
+                )
+            if action.strip().upper() == "PIN_ROTATE" and ok:
+                c.will_set(
+                    f"{prefix}/presence",
+                    build_signed_presence(device_id, cfg["secret_pin"], "OFFLINE", "LWT"),
+                    qos=1,
+                    retain=True,
+                )
+                c.publish(
+                    f"{prefix}/presence",
+                    build_signed_presence(device_id, cfg["secret_pin"], "ONLINE", "TERMUX"),
+                    qos=1,
+                    retain=True,
                 )
             publish_telemetry(c, cfg, state)
 
@@ -1056,7 +1596,7 @@ def main():
     client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
     client.will_set(
         f"{prefix}/presence",
-        build_signed_presence(device_id, secret_pin, "OFFLINE", "LWT"),
+        build_signed_presence(device_id, cfg["secret_pin"], "OFFLINE", "LWT"),
         qos=1,
         retain=True,
     )
@@ -1067,7 +1607,7 @@ def main():
             c.subscribe([(f"{prefix}/cmd", 1), (f"{prefix}/intercom", 0)])
             c.publish(
                 f"{prefix}/presence",
-                build_signed_presence(device_id, secret_pin, "ONLINE", "TERMUX"),
+                build_signed_presence(device_id, cfg["secret_pin"], "ONLINE", "TERMUX"),
                 qos=1,
                 retain=True,
             )
@@ -1081,6 +1621,7 @@ def main():
         except Exception:
             return
 
+        active_pin = cfg["secret_pin"]
         if msg.topic == f"{prefix}/intercom":
             c_id = str(data.get("id", "")).strip()
             kind = str(data.get("kind", ""))
@@ -1088,7 +1629,7 @@ def main():
             sig = str(data.get("sig", ""))
             if not c_id or kind != "INTERCOM_CHUNK" or str(data.get("codec", "")) != "ULAW8":
                 return
-            expected = hmac_hex(secret_pin, f"{c_id}|INTERCOM_CHUNK|{ts}")
+            expected = hmac_hex(active_pin, f"{c_id}|INTERCOM_CHUNK|{ts}")
             if not hmac.compare_digest(expected.lower(), sig.lower()):
                 return
             if not isinstance(ts, (int, float)) or abs(time.time() * 1000 - float(ts)) > REPLAY_WINDOW_MS:
@@ -1123,7 +1664,7 @@ def main():
         payload = str(data.get("payload", ""))
         ts = data.get("ts", 0)
         sig = str(data.get("sig", ""))
-        expected = hmac_hex(secret_pin, f"{cmd_id}|{action}|{payload}|{ts}")
+        expected = hmac_hex(active_pin, f"{cmd_id}|{action}|{payload}|{ts}")
         if not hmac.compare_digest(expected.lower(), sig.lower()):
             return
         if not isinstance(ts, (int, float)) or abs(time.time() * 1000 - float(ts)) > REPLAY_WINDOW_MS:
@@ -1141,7 +1682,7 @@ def main():
         except queue.Full:
             ack_ts = int(time.time() * 1000)
             busy_msg = "Agent command queue busy"
-            ack_sig = hmac_hex(secret_pin, f"{cmd_id}|{action}|FAILED|{busy_msg}|{ack_ts}")
+            ack_sig = hmac_hex(active_pin, f"{cmd_id}|{action}|FAILED|{busy_msg}|{ack_ts}")
             c.publish(
                 f"{prefix}/ack",
                 json.dumps({
@@ -1200,7 +1741,7 @@ def main():
             if client.is_connected():
                 client.publish(
                     f"{prefix}/presence",
-                    build_signed_presence(device_id, secret_pin, "OFFLINE", "STOPPED"),
+                    build_signed_presence(device_id, cfg["secret_pin"], "OFFLINE", "STOPPED"),
                     qos=1,
                     retain=True,
                 )

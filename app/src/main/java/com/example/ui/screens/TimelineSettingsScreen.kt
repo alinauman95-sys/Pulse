@@ -19,11 +19,19 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ScreenShare
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Autorenew
+import androidx.compose.material.icons.rounded.BatteryAlert
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.GpsFixed
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PhonelinkLock
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SignalWifiOff
@@ -54,14 +62,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
+import com.example.data.CloudUserProfile
+import com.example.data.VaultSnapshotDocument
 import com.example.model.ConnectionEventRecord
 import com.example.model.ConnectionEventType
+import com.example.model.ControllerSecurityConfig
 import com.example.model.DeviceRole
 import com.example.model.MqttLinkStatus
 import com.example.model.PersistentStoreSnapshot
+import com.example.ui.components.CloudVaultSyncCard
 import com.example.ui.components.formatTimestampShort
 import com.example.ui.theme.AmberReconnect
 import com.example.ui.theme.CrimsonAlert
@@ -75,14 +88,33 @@ fun TimelineSettingsScreen(
     onToggleAutoReconnect: (Boolean) -> Unit,
     onForceReconnect: () -> Unit,
     onUpdateCustomBrokerUrl: (String) -> Boolean,
+    onUpdateControllerSecurity: (ControllerSecurityConfig) -> Unit,
+    onSetControllerPasscode: (String) -> Result<ControllerSecurityConfig>,
+    onClearControllerPasscode: () -> Unit,
+    onRotateTargetPin: (String?) -> Unit,
+    onOpenEncryptedBackup: () -> Unit,
     onOpenTermuxGuide: () -> Unit,
     onResetOrUnpair: () -> Unit,
+    cloudUser: CloudUserProfile? = null,
+    cloudVaultMeta: VaultSnapshotDocument? = null,
+    cloudBusy: Boolean = false,
+    onCloudSignIn: () -> Unit = {},
+    onCloudSignOut: () -> Unit = {},
+    onUploadCloudVault: (String) -> Unit = {},
+    onRestoreCloudVault: (String) -> Unit = {},
+    onDeleteCloudVault: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var showUnpairConfirm by remember { mutableStateOf(false) }
     var showBrokerDialog by remember { mutableStateOf(false) }
+    var showPasscodeDialog by remember { mutableStateOf(false) }
+    var showRotatePinDialog by remember { mutableStateOf(false) }
+    var passcodeDraft by remember { mutableStateOf("") }
+    var passcodeError by remember { mutableStateOf<String?>(null) }
+    var customNewPinDraft by remember { mutableStateOf("") }
     var brokerDraft by remember(snapshot.customBrokerUrl) { mutableStateOf(snapshot.customBrokerUrl) }
+    val security = snapshot.controllerSecurity
 
     Box(
         modifier = modifier
@@ -175,6 +207,19 @@ fun TimelineSettingsScreen(
                     }
 
                     OutlinedButton(
+                        onClick = onOpenEncryptedBackup,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_timeline_encrypted_backup")
+                    ) {
+                        Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text("Encrypted Backup / Transfer")
+                    }
+
+                    OutlinedButton(
                         onClick = {
                             runCatching {
                                 context.startActivity(
@@ -195,6 +240,145 @@ fun TimelineSettingsScreen(
                     }
                 }
             }
+
+            // Security, Biometric Lock & PIN Rotation Card
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AdminPanelSettings,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Text("Security, App Lock & PIN Rotation", style = MaterialTheme.typography.titleLarge)
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Controller App Lock", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = if (security.hasCustomPasscode) {
+                                    "Requires Biometric, device lock, or custom App Lock PIN on launch."
+                                } else {
+                                    "Requires Biometric or device lock on Controller dashboard."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Switch(
+                            checked = security.appLockEnabled,
+                            onCheckedChange = { enabled ->
+                                onUpdateControllerSecurity(security.copy(appLockEnabled = enabled))
+                            },
+                            modifier = Modifier.testTag("switch_app_lock")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                passcodeDraft = ""
+                                passcodeError = null
+                                showPasscodeDialog = true
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_set_app_lock_pin")
+                        ) {
+                            Icon(Icons.Rounded.PhonelinkLock, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(if (security.hasCustomPasscode) "Change App PIN" else "Set App PIN")
+                        }
+                        if (security.hasCustomPasscode) {
+                            OutlinedButton(
+                                onClick = onClearControllerPasscode,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("btn_clear_app_lock_pin")
+                            ) {
+                                Text("Clear PIN")
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Confirm High-Risk Commands", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Require confirmation before Shell, Call, SMS, Wake/Unlock, or PIN Rotation.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Switch(
+                            checked = security.confirmSensitiveCommands,
+                            onCheckedChange = { enabled ->
+                                onUpdateControllerSecurity(security.copy(confirmSensitiveCommands = enabled))
+                            },
+                            modifier = Modifier.testTag("switch_confirm_sensitive")
+                        )
+                    }
+
+                    if (snapshot.role == DeviceRole.CONTROLLER && snapshot.activeTarget != null) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                        OutlinedButton(
+                            onClick = {
+                                customNewPinDraft = ""
+                                showRotatePinDialog = true
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_rotate_target_pin")
+                        ) {
+                            Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.size(8.dp))
+                            Text("Rotate Active Target Secret PIN")
+                        }
+                    }
+                }
+            }
+
+            CloudVaultSyncCard(
+                cloudUser = cloudUser,
+                vaultMeta = cloudVaultMeta,
+                cloudBusy = cloudBusy,
+                onSignIn = onCloudSignIn,
+                onSignOut = onCloudSignOut,
+                onUploadVault = onUploadCloudVault,
+                onRestoreVault = onRestoreCloudVault,
+                onDeleteVault = onDeleteCloudVault
+            )
 
             // Timeline
             Card(
@@ -253,6 +437,117 @@ fun TimelineSettingsScreen(
                 }
             }
         }
+    }
+
+    if (showPasscodeDialog) {
+        AlertDialog(
+            onDismissRequest = { showPasscodeDialog = false },
+            title = { Text("Set App Lock PIN") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Enter 4–16 digits or characters for fallback unlock on the Controller dashboard.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = passcodeDraft,
+                        onValueChange = {
+                            passcodeDraft = it.take(16)
+                            passcodeError = null
+                        },
+                        label = { Text("App Lock PIN (4+ chars)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_app_lock_pin")
+                    )
+                    passcodeError?.let { err ->
+                        Text(err, style = MaterialTheme.typography.bodySmall, color = CrimsonAlert)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSetControllerPasscode(passcodeDraft).fold(
+                            onSuccess = {
+                                onUpdateControllerSecurity(
+                                    snapshot.controllerSecurity.copy(appLockEnabled = true)
+                                )
+                                showPasscodeDialog = false
+                            },
+                            onFailure = { err ->
+                                passcodeError = err.localizedMessage ?: "Invalid PIN"
+                            }
+                        )
+                    },
+                    enabled = passcodeDraft.trim().length >= 4,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_save_app_lock_pin")
+                ) {
+                    Text("Save & Enable Lock")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showPasscodeDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showRotatePinDialog) {
+        val targetName = snapshot.activeTarget?.displayName ?: "Target"
+        AlertDialog(
+            onDismissRequest = { showRotatePinDialog = false },
+            title = { Text("Rotate Secret PIN ($targetName)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Sends a signed PIN_ROTATE command to $targetName. Both devices switch cleanly once Target ACKs.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = customNewPinDraft,
+                        onValueChange = { customNewPinDraft = it.take(32) },
+                        label = { Text("Optional Custom PIN (blank = auto 12-char)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_rotate_target_pin")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRotatePinDialog = false
+                        onRotateTargetPin(customNewPinDraft.trim().ifBlank { null })
+                    },
+                    enabled = customNewPinDraft.isBlank() || customNewPinDraft.trim().length >= 8,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_confirm_rotate_pin")
+                ) {
+                    Text(if (customNewPinDraft.isBlank()) "Auto-Generate & Rotate" else "Rotate PIN")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showRotatePinDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     if (showBrokerDialog) {
@@ -372,6 +667,13 @@ private fun TimelineEventRow(event: ConnectionEventRecord) {
         ConnectionEventType.COMMAND_EXECUTED -> Icons.Rounded.CheckCircle to Color(0xFF00E5FF)
         ConnectionEventType.COMMAND_FAILED -> Icons.Rounded.LinkOff to CrimsonAlert
         ConnectionEventType.MOTION_DETECTED -> Icons.Rounded.Security to AmberReconnect
+        ConnectionEventType.LOW_BATTERY_PANIC -> Icons.Rounded.BatteryAlert to CrimsonAlert
+        ConnectionEventType.GEOFENCE_ALERT -> Icons.Rounded.GpsFixed to CrimsonAlert
+        ConnectionEventType.INTRUDER_ALERT -> Icons.Rounded.Security to CrimsonAlert
+        ConnectionEventType.PIN_ROTATED -> Icons.Rounded.Key to EmeraldSignal
+        ConnectionEventType.FILE_DROP -> Icons.Rounded.Description to Color(0xFF00E5FF)
+        ConnectionEventType.SCREEN_CAST -> Icons.AutoMirrored.Rounded.ScreenShare to Color(0xFF00E5FF)
+        ConnectionEventType.AUTOMATION_TRIGGERED -> Icons.Rounded.Bolt to EmeraldSignal
     }
 
     Row(

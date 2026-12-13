@@ -1,10 +1,13 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.Activity
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -31,6 +34,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
@@ -56,6 +61,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,15 +74,26 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.PairingStore
+import com.example.model.AutomationThenAction
+import com.example.model.AutomationTrigger
+import com.example.model.IntruderWatchConfig
 import com.example.model.MqttConnectionPhase
+import com.example.model.SmartAutomationRule
+import com.example.model.StreamQuality
+import com.example.model.TargetAutomationRules
 import com.example.model.TargetLocalIdentity
 import com.example.system.PulseAccessibilityService
 import com.example.system.PulseNotificationListenerService
+import com.example.system.ScreenCastService
 import com.example.system.TargetServiceRuntimeState
+import java.util.Locale
 import com.example.ui.components.AnimatedPulseBeacon
 import com.example.ui.components.CommandStatusBadge
+import com.example.ui.components.EncryptedDropCard
 import com.example.ui.components.QrCodeMatrixCard
+import com.example.ui.components.SmartRulesCard
 import com.example.ui.components.TelemetryChip
 import com.example.ui.components.formatTimestampShort
 import com.example.ui.theme.AmberReconnect
@@ -87,18 +104,33 @@ import com.example.ui.theme.EmeraldSignal
 @Composable
 fun TargetDashboardScreen(
     identity: TargetLocalIdentity,
+    automationRules: TargetAutomationRules,
+    intruderWatch: IntruderWatchConfig,
     serviceRuntime: TargetServiceRuntimeState,
     onForceReconnect: () -> Unit,
     onUpdateTargetIdentity: (deviceId: String, secretPin: String, displayName: String) -> Unit,
     onRegenerateIdentity: () -> Unit,
     onToggleNotifOtpOnly: (Boolean) -> Unit,
+    onUpdateAutomationRules: (TargetAutomationRules) -> Unit,
+    onToggleIntruderWatch: (IntruderWatchConfig) -> Unit,
+    onSendTargetNoteDrop: (String) -> Unit,
+    onSendTargetFileDrop: (Uri) -> Unit,
     onOpenTermuxGuide: () -> Unit,
+    smartRules: List<SmartAutomationRule> = emptyList(),
+    onSaveSmartRule: (String, AutomationTrigger, Int, String, AutomationThenAction, Int) -> Unit = { _, _, _, _, _, _ -> },
+    onToggleSmartRule: (String) -> Unit = {},
+    onDeleteSmartRule: (String) -> Unit = {},
+    onApplySmartRulesLocally: () -> Unit = {},
+    pendingScreenCastQuality: StreamQuality? = null,
+    onConsumeScreenCastRequest: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var copiedText by remember { mutableStateOf(false) }
     var showCustomizeDialog by remember { mutableStateOf(false) }
+    val screenCastState by ScreenCastService.runtimeState.collectAsStateWithLifecycle()
+    var requestedCastQuality by remember { mutableStateOf(StreamQuality.LOW) }
 
     var hasNotificationPermission by remember {
         mutableStateOf(
@@ -164,6 +196,39 @@ fun TargetDashboardScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasLocationPermission = granted
+    }
+
+    val screenCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            ContextCompat.startForegroundService(
+                context,
+                ScreenCastService.createStartIntent(
+                    context = context,
+                    resultCode = result.resultCode,
+                    data = data,
+                    quality = requestedCastQuality
+                )
+            )
+        }
+    }
+
+    val launchScreenShareConsent: (StreamQuality) -> Unit = { quality ->
+        requestedCastQuality = quality
+        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        if (mpm != null) {
+            runCatching { screenCaptureLauncher.launch(mpm.createScreenCaptureIntent()) }
+        }
+    }
+
+    LaunchedEffect(pendingScreenCastQuality) {
+        if (pendingScreenCastQuality != null) {
+            val q = pendingScreenCastQuality
+            onConsumeScreenCastRequest()
+            launchScreenShareConsent(q)
+        }
     }
 
     val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -350,6 +415,20 @@ fun TargetDashboardScreen(
                                 accentColor = AmberReconnect
                             )
                         }
+                        if (serviceRuntime.intruderWatchArmed) {
+                            TelemetryChip(
+                                icon = Icons.Rounded.Security,
+                                label = "ANTI-THEFT ARMED",
+                                accentColor = CrimsonAlert
+                            )
+                        }
+                        if (screenCastState.active || serviceRuntime.screenCasting) {
+                            TelemetryChip(
+                                icon = Icons.Rounded.CastConnected,
+                                label = "DISPLAY SHARED",
+                                accentColor = EmeraldSignal
+                            )
+                        }
                     }
                 }
             }
@@ -425,11 +504,29 @@ fun TargetDashboardScreen(
                     }
 
                     PermissionActionRow(
-                        title = "Remote System Navigation",
-                        subtitle = if (accessibilityEnabled) {
-                            "Enabled • Back, Home, Recents & Lock ready."
+                        title = "Live Display Share (Screen Mirror)",
+                        subtitle = if (screenCastState.active) {
+                            screenCastState.statusMessage
                         } else {
-                            "Optional • Enable in Accessibility Settings for Back/Home/Lock."
+                            "Grant one-time screen-share consent so your Controller can view this display."
+                        },
+                        buttonText = if (screenCastState.active) "Stop Share" else "Share Display",
+                        icon = if (screenCastState.active) Icons.Rounded.CastConnected else Icons.Rounded.Cast,
+                        onClick = {
+                            if (screenCastState.active) {
+                                ScreenCastService.stopCastIfRunning("Display share stopped on Target phone")
+                            } else {
+                                launchScreenShareConsent(StreamQuality.LOW)
+                            }
+                        }
+                    )
+
+                    PermissionActionRow(
+                        title = "Remote Navigation & Touch Control",
+                        subtitle = if (accessibilityEnabled) {
+                            "Enabled • Back, Home, Recents, Lock & Touch/Swipe ready."
+                        } else {
+                            "Optional • Enable in Accessibility Settings for Back/Home/Lock and remote touch."
                         },
                         buttonText = if (accessibilityEnabled) "Manage" else "Enable",
                         icon = Icons.Rounded.AccessibilityNew,
@@ -483,6 +580,201 @@ fun TargetDashboardScreen(
                         )
                     }
 
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Low-Battery Panic Auto-Locate", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Automatically capture & push a signed location fix once battery drops to ≤${automationRules.lowBatteryThresholdPct}% while unplugged.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Switch(
+                            checked = automationRules.lowBatteryPanicEnabled,
+                            onCheckedChange = {
+                                onUpdateAutomationRules(automationRules.copy(lowBatteryPanicEnabled = it))
+                            },
+                            modifier = Modifier.testTag("target_low_batt_panic_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Night Watch Schedule", style = MaterialTheme.typography.titleMedium)
+                            val winLabel = String.format(
+                                Locale.US,
+                                "%02d:%02d – %02d:%02d",
+                                automationRules.nightStartHour,
+                                automationRules.nightStartMinute,
+                                automationRules.nightEndHour,
+                                automationRules.nightEndMinute
+                            )
+                            Text(
+                                text = "During $winLabel: auto-arm Motion Guard (with Night Flash) & set Vibrate ringer.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Switch(
+                            checked = automationRules.nightScheduleEnabled,
+                            onCheckedChange = {
+                                onUpdateAutomationRules(automationRules.copy(nightScheduleEnabled = it))
+                            },
+                            modifier = Modifier.testTag("target_night_schedule_switch")
+                        )
+                    }
+
+                    if (automationRules.nightScheduleEnabled) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val nextStart = when (automationRules.nightStartHour) {
+                                        23 -> 22
+                                        22 -> 0
+                                        else -> 23
+                                    }
+                                    val nextEnd = if (nextStart == 23) 7 else 6
+                                    onUpdateAutomationRules(
+                                        automationRules.copy(nightStartHour = nextStart, nightEndHour = nextEnd)
+                                    )
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("btn_cycle_night_window")
+                            ) {
+                                Text(
+                                    String.format(
+                                        Locale.US,
+                                        "Window: %02d:00–%02d:00",
+                                        automationRules.nightStartHour,
+                                        automationRules.nightEndHour
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onUpdateAutomationRules(
+                                        automationRules.copy(nightArmGuard = !automationRules.nightArmGuard)
+                                    )
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text(
+                                    if (automationRules.nightArmGuard) "Auto-Guard: ON" else "Auto-Guard: OFF",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onUpdateAutomationRules(
+                                        automationRules.copy(nightSilenceRinger = !automationRules.nightSilenceRinger)
+                                    )
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text(
+                                    if (automationRules.nightSilenceRinger) "Auto-Vibrate: ON" else "Auto-Vibrate: OFF",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Anti-Theft Intruder Watch", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = serviceRuntime.intruderStatusMessage.ifBlank {
+                                    "Alerts Controller with front snap if charger unplugs or phone is picked up."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Switch(
+                            checked = intruderWatch.armed,
+                            onCheckedChange = {
+                                onToggleIntruderWatch(intruderWatch.copy(armed = it))
+                            },
+                            modifier = Modifier.testTag("target_intruder_watch_switch")
+                        )
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onToggleIntruderWatch(intruderWatch.copy(watchCharger = !intruderWatch.watchCharger))
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text(
+                                if (intruderWatch.watchCharger) "Charger: ON" else "Charger: Off",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onToggleIntruderWatch(intruderWatch.copy(watchPickup = !intruderWatch.watchPickup))
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text(
+                                if (intruderWatch.watchPickup) "Pickup: ON" else "Pickup: Off",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onToggleIntruderWatch(intruderWatch.copy(captureFrontSnap = !intruderWatch.captureFrontSnap))
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text(
+                                if (intruderWatch.captureFrontSnap) "Snap: ON" else "Snap: Off",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onToggleIntruderWatch(intruderWatch.copy(soundAlarm = !intruderWatch.soundAlarm))
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text(
+                                if (intruderWatch.soundAlarm) "Alarm: ON" else "Alarm: Off",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+
                     OutlinedButton(
                         onClick = onOpenTermuxGuide,
                         modifier = Modifier
@@ -495,6 +787,25 @@ fun TargetDashboardScreen(
                     }
                 }
             }
+
+            // 2.4 Custom Smart "If -> Then" Rules on Target
+            SmartRulesCard(
+                rules = smartRules,
+                showSyncToTargetButton = false,
+                onSaveRule = onSaveSmartRule,
+                onToggleRule = onToggleSmartRule,
+                onDeleteRule = onDeleteSmartRule,
+                onSyncRulesToTarget = onApplySmartRulesLocally
+            )
+
+            // 2.5 Two-Way Encrypted Drop (Target <-> Controller)
+            EncryptedDropCard(
+                title = "Encrypted File & Note Drop",
+                subtitle = "AES-256-GCM encrypted using your Secret PIN. Send notes/files directly to Controller.",
+                drops = serviceRuntime.receivedDrops,
+                onSendNote = onSendTargetNoteDrop,
+                onSendFileUri = onSendTargetFileDrop
+            )
 
             // 3. Incoming Command Feed
             Card(

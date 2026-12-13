@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.FlipCameraAndroid
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Timer
@@ -86,7 +87,8 @@ fun LiveCameraStreamCard(
     onCycleAutoStop: () -> Unit,
     onCycleZoom: () -> Unit,
     onSendCommand: (RemoteAction, String?) -> Unit,
-    onSavePhoto: (Context, ByteArray, String) -> Unit
+    onSavePhoto: (Context, ByteArray, String) -> Unit,
+    onEnterPip: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val streamStatus = liveState.streamStatus
@@ -391,6 +393,19 @@ fun LiveCameraStreamCard(
                         if (liveState.intercomActive) "Stop Intercom" else "Talk (Intercom)",
                         style = MaterialTheme.typography.labelMedium
                     )
+                }
+
+                if (isLive && onEnterPip != null) {
+                    OutlinedButton(
+                        onClick = onEnterPip,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_camera_pip")
+                    ) {
+                        Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text("PiP", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
 

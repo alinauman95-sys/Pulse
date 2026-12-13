@@ -1,23 +1,36 @@
 package com.example.mqtt
 
 import android.util.Base64
+import com.example.data.BackupCrypto
+import com.example.model.AutomationThenAction
+import com.example.model.AutomationTrigger
 import com.example.model.CameraLensOption
 import com.example.model.CommandStatus
+import com.example.model.IntruderAlertEvent
+import com.example.model.IntruderWatchConfig
 import com.example.model.MirroredNotification
 import com.example.model.MotionAlertEvent
 import com.example.model.NetworkTransport
 import com.example.model.RemoteAction
+import com.example.model.RemoteAppInfo
 import com.example.model.RemoteAudioChunk
 import com.example.model.RemoteCapturedPhoto
 import com.example.model.RemoteLocationFix
+import com.example.model.RemoteScreenFrame
+import com.example.model.RemoteScreenStatus
 import com.example.model.RemoteStreamStatus
 import com.example.model.RemoteVideoFrame
 import com.example.model.RingerModeOption
+import com.example.model.SmartAutomationRule
 import com.example.model.StreamAudioState
 import com.example.model.StreamQuality
 import com.example.model.StreamVideoState
 import com.example.model.TargetTelemetrySnapshot
+import com.example.model.TelemetryAlertConfig
+import com.example.model.TelemetrySample
+import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 object PulseTopics {
     private const val PREFIX = "pulselink/v1"
@@ -272,6 +285,49 @@ object PulseTopics {
         }.toString()
     }
 
+    fun buildSignedScreenFrameJson(
+        frameId: String,
+        seq: Long,
+        quality: StreamQuality,
+        width: Int,
+        height: Int,
+        base64Jpeg: String,
+        secretPin: String
+    ): String {
+        val ts = System.currentTimeMillis()
+        val sig = CryptoAuth.signBody(secretPin, "$frameId|SCREEN_FRAME|$ts")
+        return JSONObject().apply {
+            put("id", frameId)
+            put("kind", "SCREEN_FRAME")
+            put("seq", seq)
+            put("quality", quality.name)
+            put("w", width.coerceIn(64, 2160))
+            put("h", height.coerceIn(64, 2160))
+            put("base64", base64Jpeg)
+            put("ts", ts)
+            put("sig", sig)
+        }.toString()
+    }
+
+    fun buildSignedScreenStatusJson(
+        statusId: String,
+        status: RemoteScreenStatus,
+        secretPin: String
+    ): String {
+        val ts = System.currentTimeMillis()
+        val sig = CryptoAuth.signBody(secretPin, "$statusId|SCREEN_STATUS|$ts")
+        return JSONObject().apply {
+            put("id", statusId)
+            put("kind", "SCREEN_STATUS")
+            put("videoState", status.videoState.name)
+            put("quality", status.quality.name)
+            put("needsConsent", status.needsConsent)
+            put("message", status.message.take(220))
+            put("ts", ts)
+            put("sig", sig)
+        }.toString()
+    }
+
     fun buildSignedIntercomChunkJson(
         chunkId: String,
         seq: Long,
@@ -358,6 +414,103 @@ object PulseTopics {
             put("ts", ts)
             put("sig", sig)
         }.toString()
+    }
+
+    fun buildSignedIntruderAlertJson(
+        alertId: String,
+        reason: String,
+        message: String,
+        base64Jpeg: String?,
+        secretPin: String
+    ): String {
+        val ts = System.currentTimeMillis()
+        val sig = CryptoAuth.signBody(secretPin, "$alertId|INTRUDER_ALERT|$ts")
+        return JSONObject().apply {
+            put("id", alertId)
+            put("kind", "INTRUDER_ALERT")
+            put("reason", reason.take(64))
+            put("message", message.take(220))
+            if (!base64Jpeg.isNullOrBlank()) put("base64", base64Jpeg)
+            put("ts", ts)
+            put("sig", sig)
+        }.toString()
+    }
+
+    fun buildSignedIntruderStatusJson(
+        statusId: String,
+        config: IntruderWatchConfig,
+        message: String,
+        secretPin: String
+    ): String {
+        val ts = System.currentTimeMillis()
+        val sig = CryptoAuth.signBody(secretPin, "$statusId|INTRUDER_STATUS|$ts")
+        return JSONObject().apply {
+            put("id", statusId)
+            put("kind", "INTRUDER_STATUS")
+            put("armed", config.armed)
+            put("charger", config.watchCharger)
+            put("pickup", config.watchPickup)
+            put("snap", config.captureFrontSnap)
+            put("alarm", config.soundAlarm)
+            put("message", message.take(200))
+            put("ts", ts)
+            put("sig", sig)
+        }.toString()
+    }
+
+    fun buildSignedAppListJson(
+        listId: String,
+        apps: List<RemoteAppInfo>,
+        secretPin: String
+    ): String {
+        val ts = System.currentTimeMillis()
+        val sig = CryptoAuth.signBody(secretPin, "$listId|APP_LIST|$ts")
+        val arr = JSONArray()
+        apps.take(80).forEach { app ->
+            arr.put(
+                JSONObject().apply {
+                    put("label", app.label.take(48))
+                    put("pkg", app.packageName.take(120))
+                }
+            )
+        }
+        return JSONObject().apply {
+            put("id", listId)
+            put("kind", "APP_LIST")
+            put("apps", arr)
+            put("ts", ts)
+            put("sig", sig)
+        }.toString()
+    }
+
+    fun buildSignedFileDropJson(
+        dropId: String,
+        encryptedEnvelope: String,
+        name: String,
+        mimeType: String,
+        isNote: Boolean,
+        sizeBytes: Int,
+        secretPin: String
+    ): String {
+        val ts = System.currentTimeMillis()
+        val sig = CryptoAuth.signBody(secretPin, "$dropId|FILE_DROP|$ts")
+        return JSONObject().apply {
+            put("id", dropId)
+            put("kind", "FILE_DROP")
+            put("name", sanitizeDropFileName(name))
+            put("mime", mimeType.take(80).ifBlank { "application/octet-stream" })
+            put("isNote", isNote)
+            put("size", sizeBytes.coerceAtLeast(0))
+            put("envelope", encryptedEnvelope)
+            put("ts", ts)
+            put("sig", sig)
+        }.toString()
+    }
+
+    fun sanitizeDropFileName(raw: String): String {
+        val leaf = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+        val cleaned = leaf.replace(Regex("[^A-Za-z0-9._\\- ]"), "_").take(80).trim()
+        return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") "drop_file.bin" else cleaned
     }
 
     fun buildSignedTelemetryJson(
@@ -481,12 +634,26 @@ object PulseTopics {
         data class VideoFrame(val frame: RemoteVideoFrame) : ParsedMedia()
         data class AudioChunk(val chunk: RemoteAudioChunk) : ParsedMedia()
         data class StreamStatus(val status: RemoteStreamStatus) : ParsedMedia()
+        data class ScreenFrame(val frame: RemoteScreenFrame) : ParsedMedia()
+        data class ScreenStatus(val status: RemoteScreenStatus) : ParsedMedia()
         data class Notification(val notification: MirroredNotification) : ParsedMedia()
         data class MotionAlert(val alert: MotionAlertEvent) : ParsedMedia()
         data class GuardStatus(
             val armed: Boolean,
             val lens: CameraLensOption,
             val message: String
+        ) : ParsedMedia()
+        data class IntruderAlert(val alert: IntruderAlertEvent) : ParsedMedia()
+        data class IntruderStatus(val config: IntruderWatchConfig, val message: String) : ParsedMedia()
+        data class AppList(val apps: List<RemoteAppInfo>) : ParsedMedia()
+        data class FileDrop(
+            val dropId: String,
+            val name: String,
+            val mimeType: String,
+            val isNote: Boolean,
+            val sizeBytes: Int,
+            val encryptedEnvelope: String,
+            val timestampMs: Long
         ) : ParsedMedia()
     }
 
@@ -607,6 +774,30 @@ object PulseTopics {
                     zoomRatio = obj.optDouble("zoom", 1.0).toFloat().coerceIn(1.0f, 3.0f)
                 )
             )
+            "SCREEN_FRAME" -> {
+                val b64 = obj.optString("base64")
+                if (b64.isBlank() || b64.length > 620_000) return null
+                val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return null
+                ParsedMedia.ScreenFrame(
+                    RemoteScreenFrame(
+                        seq = obj.optLong("seq", 0L),
+                        quality = StreamQuality.fromRaw(obj.optString("quality", "LOW")),
+                        width = obj.optInt("w", 360).coerceIn(64, 2160),
+                        height = obj.optInt("h", 720).coerceIn(64, 2160),
+                        jpegBytes = bytes,
+                        capturedAtMs = ts
+                    )
+                )
+            }
+            "SCREEN_STATUS" -> ParsedMedia.ScreenStatus(
+                RemoteScreenStatus(
+                    videoState = StreamVideoState.fromRaw(obj.optString("videoState")),
+                    quality = StreamQuality.fromRaw(obj.optString("quality", "LOW")),
+                    needsConsent = obj.optBoolean("needsConsent", false),
+                    message = obj.optString("message", "").take(220),
+                    updatedAtMs = ts
+                )
+            )
             "NOTIFICATION_EVENT" -> {
                 val title = obj.optString("title", "").take(120)
                 val text = obj.optString("text", "").take(260)
@@ -646,7 +837,174 @@ object PulseTopics {
                 lens = CameraLensOption.fromRaw(obj.optString("lens", "BACK")),
                 message = obj.optString("message", "").take(200)
             )
+            "INTRUDER_ALERT" -> {
+                val b64 = obj.optString("base64")
+                val bytes = if (b64.isNotBlank() && b64.length <= 600_000) {
+                    runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                } else null
+                ParsedMedia.IntruderAlert(
+                    IntruderAlertEvent(
+                        id = id,
+                        reason = obj.optString("reason", "INTRUDER").take(64),
+                        message = obj.optString("message", "Anti-Theft Watch triggered!").take(220),
+                        jpegBytes = bytes,
+                        capturedAtMs = ts
+                    )
+                )
+            }
+            "INTRUDER_STATUS" -> ParsedMedia.IntruderStatus(
+                config = IntruderWatchConfig(
+                    armed = obj.optBoolean("armed", false),
+                    watchCharger = obj.optBoolean("charger", true),
+                    watchPickup = obj.optBoolean("pickup", true),
+                    captureFrontSnap = obj.optBoolean("snap", true),
+                    soundAlarm = obj.optBoolean("alarm", false)
+                ),
+                message = obj.optString("message", "").take(200)
+            )
+            "APP_LIST" -> {
+                val arr = obj.optJSONArray("apps") ?: return null
+                val pkgRegex = Regex("^[a-zA-Z0-9_.]{3,120}$")
+                val list = buildList {
+                    for (i in 0 until minOf(arr.length(), 80)) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val pkg = item.optString("pkg").trim()
+                        if (!pkgRegex.matches(pkg)) continue
+                        val label = item.optString("label", pkg).trim().take(48).ifBlank { pkg }
+                        add(RemoteAppInfo(label = label, packageName = pkg))
+                    }
+                }
+                ParsedMedia.AppList(list)
+            }
+            "FILE_DROP" -> {
+                val env = obj.optString("envelope", "").trim()
+                if (env.isBlank() || env.length > 524_288) return null
+                ParsedMedia.FileDrop(
+                    dropId = id,
+                    name = sanitizeDropFileName(obj.optString("name", "drop.bin")),
+                    mimeType = obj.optString("mime", "application/octet-stream").take(80),
+                    isNote = obj.optBoolean("isNote", false),
+                    sizeBytes = obj.optInt("size", 0).coerceAtLeast(0),
+                    encryptedEnvelope = env,
+                    timestampMs = ts
+                )
+            }
             else -> null
         }
+    }
+
+    fun buildRulesSyncPayload(rules: List<SmartAutomationRule>): String {
+        val arr = JSONArray()
+        rules.take(20).forEach { r ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", r.id)
+                    put("name", r.name.take(40))
+                    put("enabled", r.enabled)
+                    put("trigger", r.trigger.name)
+                    put("threshold", r.thresholdValue)
+                    put("window", r.scheduleWindow.take(16))
+                    put("thenAction", r.thenAction.name)
+                    put("cooldownMin", r.cooldownMinutes.coerceIn(1, 180))
+                }
+            )
+        }
+        return JSONObject().apply {
+            put("rules", arr)
+        }.toString()
+    }
+
+    fun parseRulesSyncPayload(raw: String?): List<SmartAutomationRule>? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isBlank()) return null
+        val arr = runCatching {
+            if (trimmed.startsWith("[")) {
+                JSONArray(trimmed)
+            } else {
+                JSONObject(trimmed).optJSONArray("rules")
+            }
+        }.getOrNull() ?: return null
+        return buildList {
+            for (i in 0 until minOf(arr.length(), 20)) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("name").trim().take(40)
+                if (name.length < 2) continue
+                val id = obj.optString("id").trim().take(32).ifBlank { "rule_${i + 1}" }
+                val trigger = AutomationTrigger.fromRaw(obj.optString("trigger"))
+                val thenAction = AutomationThenAction.fromRaw(obj.optString("thenAction"))
+                val threshold = obj.optInt("threshold", 15).coerceIn(1, 95)
+                val window = obj.optString("window", "23:00-07:00").trim().take(16)
+                    .ifBlank { "23:00-07:00" }
+                val cooldown = obj.optInt("cooldownMin", 5).coerceIn(1, 180)
+                add(
+                    SmartAutomationRule(
+                        id = id,
+                        name = name,
+                        enabled = obj.optBoolean("enabled", true),
+                        trigger = trigger,
+                        thresholdValue = threshold,
+                        scheduleWindow = window,
+                        thenAction = thenAction,
+                        cooldownMinutes = cooldown
+                    )
+                )
+            }
+        }
+    }
+
+    internal fun isScheduleWindowActive(window: String, nowHour: Int, nowMinute: Int): Boolean {
+        val parts = window.trim().split("-")
+        if (parts.size != 2) return false
+        val start = parts[0].trim().split(":")
+        val end = parts[1].trim().split(":")
+        if (start.size != 2 || end.size != 2) return false
+        val sh = start[0].toIntOrNull() ?: return false
+        val sm = start[1].toIntOrNull() ?: return false
+        val eh = end[0].toIntOrNull() ?: return false
+        val em = end[1].toIntOrNull() ?: return false
+        if (sh !in 0..23 || eh !in 0..23 || sm !in 0..59 || em !in 0..59) return false
+        return BackupCrypto.isInNightWindow(nowHour, nowMinute, sh, sm, eh, em)
+    }
+
+    internal fun shouldTriggerAutomationRule(
+        rule: SmartAutomationRule,
+        batteryPct: Int,
+        charging: Boolean,
+        wasCharging: Boolean?,
+        tempC: Float,
+        nowHour: Int,
+        nowMinute: Int,
+        nowMs: Long,
+        lastFiredMs: Long
+    ): Boolean {
+        if (!rule.enabled) return false
+        val cooldownMs = rule.cooldownMinutes.coerceIn(1, 180) * 60_000L
+        if (lastFiredMs > 0L && (nowMs - lastFiredMs) < cooldownMs) return false
+        return when (rule.trigger) {
+            AutomationTrigger.BATTERY_BELOW -> !charging && batteryPct in 1..rule.thresholdValue.coerceIn(5, 95)
+            AutomationTrigger.CHARGER_UNPLUGGED -> wasCharging == true && !charging
+            AutomationTrigger.CHARGER_PLUGGED -> wasCharging == false && charging
+            AutomationTrigger.TEMP_ABOVE -> tempC > 0f && tempC >= rule.thresholdValue.coerceIn(30, 80).toFloat()
+            AutomationTrigger.SCHEDULE_WINDOW -> isScheduleWindowActive(rule.scheduleWindow, nowHour, nowMinute)
+        }
+    }
+
+    internal fun validateTelemetryAlert(
+        sample: TelemetrySample,
+        config: TelemetryAlertConfig
+    ): String? {
+        if (!config.enabled) return null
+        if (sample.tempC > 0f && sample.tempC >= config.thermalThresholdC) {
+            return String.format(
+                Locale.US,
+                "Thermal Alert: %.1f°C (≥ %.1f°C threshold)",
+                sample.tempC,
+                config.thermalThresholdC
+            )
+        }
+        if (sample.batteryPct in 1..config.lowBatteryThresholdPct.coerceIn(5, 50)) {
+            return "Low Battery Alert: ${sample.batteryPct}% (≤ ${config.lowBatteryThresholdPct}% threshold)"
+        }
+        return null
     }
 }
