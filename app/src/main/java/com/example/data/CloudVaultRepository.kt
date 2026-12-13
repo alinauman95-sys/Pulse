@@ -54,7 +54,7 @@ fun handleFirestoreError(exception: Throwable, operationType: OperationType, pat
         ?: causes.firstOrNull { it !is CancellationException }
         ?: exception
 
-    val currentUser = Firebase.auth.currentUser
+    val currentUser = runCatching { Firebase.auth.currentUser }.getOrNull()
     val providerInfoList = currentUser?.providerData?.map { provider ->
         JSONObject().apply {
             put("providerId", provider.providerId)
@@ -82,22 +82,39 @@ fun handleFirestoreError(exception: Throwable, operationType: OperationType, pat
     return jsonString
 }
 
-class CloudVaultRepository(private val db: FirebaseFirestore) {
+class CloudVaultRepository private constructor(
+    private val dbProvider: () -> FirebaseFirestore?
+) {
 
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
-    )
+    constructor(db: FirebaseFirestore) : this({ db })
 
-    private val auth = Firebase.auth
+    constructor(context: Context) : this({
+        runCatching {
+            FirebaseFirestore.getInstance(
+                context.applicationContext.getString(R.string.firestore_database_id)
+            )
+        }.getOrNull()
+    })
+
+    private fun authOrNull() = runCatching { Firebase.auth }.getOrNull()
+
+    private fun dbOrThrow(): FirebaseFirestore {
+        return dbProvider()
+            ?: throw IllegalStateException("Firebase is not configured in this build.")
+    }
 
     private fun requireUserId(): String {
-        return auth.currentUser?.uid
+        return authOrNull()?.currentUser?.uid
             ?: throw IllegalStateException("Sign in with Google before accessing Cloud Vault.")
     }
 
     fun observeDefaultVault(uid: String): Flow<VaultSnapshotDocument?> = flow {
+        val auth = authOrNull()
+        val db = dbProvider()
+        if (auth == null || db == null) {
+            emit(null)
+            return@flow
+        }
         require(uid.isNotBlank() && auth.currentUser?.uid == uid) {
             "Cloud Vault listener requires an authenticated Google user."
         }
@@ -118,7 +135,7 @@ class CloudVaultRepository(private val db: FirebaseFirestore) {
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
                     val exceptionToLog = firestoreError ?: (error as? Exception)
-                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                    if (exceptionToLog != null && authOrNull()?.currentUser?.uid == uid) {
                         handleFirestoreError(exceptionToLog, OperationType.GET, path)
                     }
                     throw error
@@ -133,8 +150,9 @@ class CloudVaultRepository(private val db: FirebaseFirestore) {
         ruleCount: Int,
         updatedLabel: String
     ): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/vault/$DEFAULT_VAULT_ID"
+        var docPath = "users/${authOrNull()?.currentUser?.uid ?: "unauthenticated"}/vault/$DEFAULT_VAULT_ID"
         return try {
+            val db = dbOrThrow()
             val uid = requireUserId()
             val trimmedEnv = encryptedEnvelope.trim()
             require(trimmedEnv.length in 16..262_144) {
@@ -185,8 +203,9 @@ class CloudVaultRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun fetchDefaultVault(): Result<VaultSnapshotDocument?> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/vault/$DEFAULT_VAULT_ID"
+        var docPath = "users/${authOrNull()?.currentUser?.uid ?: "unauthenticated"}/vault/$DEFAULT_VAULT_ID"
         return try {
+            val db = dbOrThrow()
             val uid = requireUserId()
             val docRef = db.collection("users").document(uid)
                 .collection("vault").document(DEFAULT_VAULT_ID)
@@ -206,8 +225,9 @@ class CloudVaultRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun deleteDefaultVault(): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/vault/$DEFAULT_VAULT_ID"
+        var docPath = "users/${authOrNull()?.currentUser?.uid ?: "unauthenticated"}/vault/$DEFAULT_VAULT_ID"
         return try {
+            val db = dbOrThrow()
             val uid = requireUserId()
             val docRef = db.collection("users").document(uid)
                 .collection("vault").document(DEFAULT_VAULT_ID)
