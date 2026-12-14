@@ -1077,26 +1077,48 @@ class PairingStore(context: Context) {
             }
         }
 
-        fun buildQrPayload(deviceId: String, secretPin: String, displayName: String): String {
-            return Uri.Builder()
+        data class ParsedQrPairing(
+            val deviceId: String,
+            val secretPin: String,
+            val displayName: String,
+            val brokerUrl: String? = null
+        )
+
+        val PUBLIC_BROKER_PRESETS: List<Pair<String, String>> = listOf(
+            "HiveMQ WSS (:8884)" to "wss://broker.hivemq.com:8884/mqtt",
+            "EMQX WSS (:8084)" to "wss://broker.emqx.io:8084/mqtt",
+            "Mosquitto WSS (:8081)" to "wss://test.mosquitto.org:8081/mqtt"
+        )
+
+        fun buildQrPayload(
+            deviceId: String,
+            secretPin: String,
+            displayName: String,
+            customBrokerUrl: String = ""
+        ): String {
+            val builder = Uri.Builder()
                 .scheme("pulselink")
                 .authority("pair")
                 .appendQueryParameter("id", deviceId)
                 .appendQueryParameter("pin", secretPin)
                 .appendQueryParameter("name", displayName.take(40))
-                .build()
-                .toString()
+            val normalizedBroker = normalizeWssBrokerUrl(customBrokerUrl)
+            if (normalizedBroker != null && normalizedBroker != PUBLIC_BROKER_PRESETS.first().second) {
+                builder.appendQueryParameter("broker", normalizedBroker)
+            }
+            return builder.build().toString()
         }
 
-        fun parseQrPayload(raw: String): Triple<String, String, String>? {
+        fun parseQrPayloadWithBroker(raw: String): ParsedQrPairing? {
             val trimmed = raw.trim()
             if (trimmed.startsWith("pulselink://", ignoreCase = true)) {
                 val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
                 val id = sanitizeDeviceId(uri.getQueryParameter("id").orEmpty())
                 val pin = uri.getQueryParameter("pin").orEmpty().trim()
                 val name = uri.getQueryParameter("name").orEmpty().trim().ifBlank { id }
+                val broker = normalizeWssBrokerUrl(uri.getQueryParameter("broker").orEmpty())
                 if (id.length >= 4 && pin.length >= MIN_PIN_LENGTH) {
-                    return Triple(id, pin, name)
+                    return ParsedQrPairing(id, pin, name, broker)
                 }
             }
             if (trimmed.startsWith("{")) {
@@ -1104,11 +1126,18 @@ class PairingStore(context: Context) {
                 val id = sanitizeDeviceId(obj.optString("deviceId", obj.optString("id")))
                 val pin = obj.optString("secretPin", obj.optString("pin")).trim()
                 val name = obj.optString("name", id).trim().ifBlank { id }
+                val broker = normalizeWssBrokerUrl(obj.optString("broker", obj.optString("brokerUrl")))
                 if (id.length >= 4 && pin.length >= MIN_PIN_LENGTH) {
-                    return Triple(id, pin, name)
+                    return ParsedQrPairing(id, pin, name, broker)
                 }
             }
             return null
+        }
+
+        fun parseQrPayload(raw: String): Triple<String, String, String>? {
+            return parseQrPayloadWithBroker(raw)?.let {
+                Triple(it.deviceId, it.secretPin, it.displayName)
+            }
         }
     }
 }

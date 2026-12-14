@@ -55,11 +55,13 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -121,6 +123,7 @@ fun TargetDashboardScreen(
     onToggleSmartRule: (String) -> Unit = {},
     onDeleteSmartRule: (String) -> Unit = {},
     onApplySmartRulesLocally: () -> Unit = {},
+    customBrokerUrl: String = "",
     pendingScreenCastQuality: StreamQuality? = null,
     onConsumeScreenCastRequest: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -236,8 +239,8 @@ fun TargetDashboardScreen(
     val accessibilityEnabled = PulseAccessibilityService.isServiceEnabled(context)
     val notificationMirrorEnabled = PulseNotificationListenerService.isListenerEnabled(context)
     val mqttConnected = serviceRuntime.mqttStatus.phase == MqttConnectionPhase.CONNECTED
-    val qrPayload = remember(identity.deviceId, identity.secretPin, identity.displayName) {
-        PairingStore.buildQrPayload(identity.deviceId, identity.secretPin, identity.displayName)
+    val qrPayload = remember(identity.deviceId, identity.secretPin, identity.displayName, customBrokerUrl) {
+        PairingStore.buildQrPayload(identity.deviceId, identity.secretPin, identity.displayName, customBrokerUrl)
     }
 
     Box(
@@ -353,7 +356,7 @@ fun TargetDashboardScreen(
                             },
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                         ) {
                             Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.size(6.dp))
@@ -363,7 +366,7 @@ fun TargetDashboardScreen(
                             onClick = { showCustomizeDialog = true },
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                         ) {
                             Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.size(6.dp))
@@ -371,7 +374,7 @@ fun TargetDashboardScreen(
                         }
                         OutlinedButton(
                             onClick = onRegenerateIdentity,
-                            modifier = Modifier.height(48.dp)
+                            modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = "Regenerate ID and PIN", modifier = Modifier.size(18.dp))
                         }
@@ -434,6 +437,17 @@ fun TargetDashboardScreen(
             }
 
             // 2. Readiness, Permissions & Termux Card
+            var showConfiguredItems by remember { mutableStateOf(true) }
+            val readyCount = listOf(
+                hasNotificationPermission,
+                hasCameraPermission,
+                hasMicPermission,
+                hasLocationPermission,
+                dndGranted,
+                accessibilityEnabled,
+                notificationMirrorEnabled
+            ).count { it }
+            val totalCapabilities = 7
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -445,7 +459,36 @@ fun TargetDashboardScreen(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("Target Capabilities & Survival", style = MaterialTheme.typography.titleLarge)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Target Capabilities & Survival", style = MaterialTheme.typography.titleLarge)
+                            Text(
+                                text = "$readyCount of $totalCapabilities permissions & services ready",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (readyCount == totalCapabilities) EmeraldSignal else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (accessibilityEnabled || notificationMirrorEnabled) {
+                            TextButton(
+                                onClick = { showConfiguredItems = !showConfiguredItems },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text(if (showConfiguredItems) "Compact" else "Show All")
+                            }
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = { readyCount.toFloat() / totalCapabilities.toFloat() },
+                        color = if (readyCount == totalCapabilities) EmeraldSignal else MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                    )
 
                     if (!hasNotificationPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         PermissionActionRow(
@@ -521,41 +564,45 @@ fun TargetDashboardScreen(
                         }
                     )
 
-                    PermissionActionRow(
-                        title = "Remote Navigation & Touch Control",
-                        subtitle = if (accessibilityEnabled) {
-                            "Enabled • Back, Home, Recents, Lock & Touch/Swipe ready."
-                        } else {
-                            "Optional • Enable in Accessibility Settings for Back/Home/Lock and remote touch."
-                        },
-                        buttonText = if (accessibilityEnabled) "Manage" else "Enable",
-                        icon = Icons.Rounded.AccessibilityNew,
-                        onClick = {
-                            context.startActivity(
-                                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                            )
-                        }
-                    )
+                    if (!accessibilityEnabled || showConfiguredItems) {
+                        PermissionActionRow(
+                            title = "Remote Navigation & Touch Control",
+                            subtitle = if (accessibilityEnabled) {
+                                "Enabled • Back, Home, Recents, Lock & Touch/Swipe ready."
+                            } else {
+                                "Optional • Enable in Accessibility Settings for Back/Home/Lock and remote touch."
+                            },
+                            buttonText = if (accessibilityEnabled) "Manage" else "Enable",
+                            icon = Icons.Rounded.AccessibilityNew,
+                            onClick = {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                )
+                            }
+                        )
+                    }
 
-                    PermissionActionRow(
-                        title = "Notification Mirroring & OTP",
-                        subtitle = if (notificationMirrorEnabled) {
-                            "Enabled • Notifications & OTP codes mirror to Controller."
-                        } else {
-                            "Optional • Grant Notification Access to mirror alerts & OTP codes."
-                        },
-                        buttonText = if (notificationMirrorEnabled) "Manage" else "Enable",
-                        icon = Icons.Rounded.NotificationsActive,
-                        onClick = {
-                            context.startActivity(
-                                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                            )
-                        }
-                    )
+                    if (!notificationMirrorEnabled || showConfiguredItems) {
+                        PermissionActionRow(
+                            title = "Notification Mirroring & OTP",
+                            subtitle = if (notificationMirrorEnabled) {
+                                "Enabled • Notifications & OTP codes mirror to Controller."
+                            } else {
+                                "Optional • Grant Notification Access to mirror alerts & OTP codes."
+                            },
+                            buttonText = if (notificationMirrorEnabled) "Manage" else "Enable",
+                            icon = Icons.Rounded.NotificationsActive,
+                            onClick = {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                )
+                            }
+                        )
+                    }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
@@ -779,7 +826,7 @@ fun TargetDashboardScreen(
                         onClick = onOpenTermuxGuide,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(48.dp)
+                            .heightIn(min = 48.dp)
                     ) {
                         Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.size(8.dp))

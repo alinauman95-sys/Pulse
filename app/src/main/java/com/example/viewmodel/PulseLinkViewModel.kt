@@ -233,7 +233,7 @@ class PulseLinkViewModel(
         }
         viewModelScope.launch {
             controllerMqtt.incomingMessages.collect { msg ->
-                handleControllerIncoming(msg.topic, msg.payload)
+                handleControllerIncoming(msg.topic, msg.payload, msg.retained)
             }
         }
         viewModelScope.launch {
@@ -296,7 +296,6 @@ class PulseLinkViewModel(
                     return
                 }
                 val brokerUrl = snap.effectiveBrokerUrl
-                controllerMqtt.setBrokerUrl(brokerUrl)
                 val targetCredKey = snap.savedTargets.joinToString("|") { "${it.deviceId}:${it.secretPin}" }
                 val newKey = "${snap.controllerClientId}:${target.deviceId}:${target.secretPin}:$brokerUrl|$targetCredKey"
                 val seededGrid = snap.savedTargets.associate { saved ->
@@ -352,6 +351,7 @@ class PulseLinkViewModel(
                         clientId = snap.controllerClientId,
                         subscriptions = subs,
                         will = null,
+                        brokerUrl = brokerUrl,
                         onConnected = { sessionPresent ->
                             if (sessionPresent) {
                                 appendControllerEvent(
@@ -401,7 +401,7 @@ class PulseLinkViewModel(
         }
     }
 
-    private fun handleControllerIncoming(topic: String, payload: String) {
+    private fun handleControllerIncoming(topic: String, payload: String, retained: Boolean = false) {
         val snap = storeSnapshot.value
         val target = snap.activeTarget ?: return
 
@@ -494,10 +494,15 @@ class PulseLinkViewModel(
             val updatedGrid = curLive.multiTargetStatuses.toMutableMap()
             val prevEntry = updatedGrid[telemetryTarget.deviceId]
                 ?: MultiTargetStatus(deviceId = telemetryTarget.deviceId, displayName = telemetryTarget.displayName)
+            val staleRetainedAfterOffline = retained &&
+                !prevEntry.online &&
+                (prevEntry.presenceSource.equals("LWT", ignoreCase = true) ||
+                    prevEntry.presenceSource.equals("STOPPED", ignoreCase = true))
+            val onlineFromTelemetry = !staleRetainedAfterOffline
             updatedGrid[telemetryTarget.deviceId] = prevEntry.copy(
                 displayName = parsed.first?.ifBlank { null } ?: prevEntry.displayName,
-                online = true,
-                presenceSource = "TELEMETRY",
+                online = onlineFromTelemetry,
+                presenceSource = if (onlineFromTelemetry) "TELEMETRY" else prevEntry.presenceSource,
                 batteryPct = telemetry.batteryPct,
                 charging = telemetry.charging,
                 tempC = tempC,
@@ -514,7 +519,9 @@ class PulseLinkViewModel(
                     return
                 }
                 lastTelemetryTs = telemetry.updatedAtMs
-                wasOnlineBeforeDrop = true
+                if (onlineFromTelemetry) {
+                    wasOnlineBeforeDrop = true
+                }
                 if (!telemetry.charging && telemetry.batteryPct <= 15 && !lowBatteryAlertedForTarget) {
                     lowBatteryAlertedForTarget = true
                     postControllerAlert(
@@ -542,7 +549,7 @@ class PulseLinkViewModel(
                 _controllerLive.value = curLive.copy(
                     telemetry = telemetry,
                     targetDisplayNameOverride = parsed.first,
-                    targetOnline = true,
+                    targetOnline = onlineFromTelemetry,
                     pulledClipboard = telemetry.clipboardText.ifBlank { curLive.pulledClipboard },
                     telemetryHistory = nextHistory,
                     activeTelemetryAlert = alertMsg,
@@ -805,7 +812,7 @@ class PulseLinkViewModel(
                             val entry = EncryptedDropEntry(
                                 id = parsedMedia.dropId,
                                 name = safeName,
-                                mimeType = parsedMedia.mimeType,
+                                mimeType = PulseTopics.sanitizeDropMimeType(parsedMedia.mimeType),
                                 isNote = parsedMedia.isNote,
                                 textContent = noteText,
                                 sizeBytes = decrypted.size,
@@ -850,12 +857,15 @@ class PulseLinkViewModel(
     }
 
     fun pairFromQrPayload(rawQr: String): Boolean {
-        val parsed = PairingStore.parseQrPayload(rawQr)
+        val parsed = PairingStore.parseQrPayloadWithBroker(rawQr)
         if (parsed == null) {
             _uiMessages.tryEmit("Unrecognized PulseLink QR code")
             return false
         }
-        return pairNewTarget(parsed.first, parsed.second, parsed.third)
+        parsed.brokerUrl?.let { broker ->
+            store.setCustomBrokerUrl(broker)
+        }
+        return pairNewTarget(parsed.deviceId, parsed.secretPin, parsed.displayName)
     }
 
     fun selectSavedTarget(deviceId: String) {
@@ -1259,8 +1269,7 @@ class PulseLinkViewModel(
             _uiMessages.tryEmit("Sign in with Google first")
             return
         }
-        val cleanPass = passphrase.trim()
-        val exportRes = store.exportEncryptedBackup(cleanPass)
+        val exportRes = store.exportEncryptedBackup(passphrase)
         val encryptedEnvelope = exportRes.getOrElse { err ->
             _uiMessages.tryEmit(err.localizedMessage ?: "Enter a valid backup passphrase")
             return
@@ -1290,8 +1299,7 @@ class PulseLinkViewModel(
             _uiMessages.tryEmit("Sign in with Google first")
             return
         }
-        val cleanPass = passphrase.trim()
-        if (cleanPass.length < BackupCrypto.MIN_PASSPHRASE_LENGTH) {
+        if (passphrase.length < BackupCrypto.MIN_PASSPHRASE_LENGTH) {
             _uiMessages.tryEmit("Passphrase must be at least ${BackupCrypto.MIN_PASSPHRASE_LENGTH} characters")
             return
         }
@@ -1308,7 +1316,7 @@ class PulseLinkViewModel(
                 _uiMessages.tryEmit("No encrypted vault found in Google Cloud")
                 return@launch
             }
-            store.importEncryptedBackup(doc.encryptedEnvelope, cleanPass)
+            store.importEncryptedBackup(doc.encryptedEnvelope, passphrase)
                 .onSuccess { summary ->
                     _uiMessages.tryEmit(
                         "Restored ${summary.importedTargets} target(s), ${summary.importedMacros} macro(s), ${summary.importedRules} rule(s)"
@@ -1974,8 +1982,15 @@ class PulseLinkViewModel(
     fun forceReconnect() {
         val role = storeSnapshot.value.role
         if (role == DeviceRole.TARGET) {
-            startTargetServiceSafely(fromBoot = false)
-            _uiMessages.tryEmit("Re-arming Target MQTT session...")
+            runCatching {
+                ContextCompat.startForegroundService(
+                    appContext,
+                    RemoteTargetService.createForceReconnectIntent(appContext)
+                )
+            }.onFailure { err ->
+                Log.w(TAG, "Unable to force-reconnect RemoteTargetService", err)
+            }
+            _uiMessages.tryEmit("Reconnecting Target MQTT session...")
         } else if (role == DeviceRole.CONTROLLER) {
             controllerMqtt.triggerImmediateReconnect()
             _uiMessages.tryEmit("Triggering immediate MQTT reconnect...")

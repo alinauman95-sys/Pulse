@@ -73,6 +73,7 @@ import com.example.model.RemoteAction
 import com.example.model.RemoteKeyboardKey
 import com.example.model.StreamVideoState
 import com.example.ui.theme.AmberReconnect
+import com.example.ui.theme.TerminalSurfaceDark
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.EmeraldSignal
 import com.example.viewmodel.ControllerLiveState
@@ -282,7 +283,7 @@ fun RemoteDisplayCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xFF06090F))
+                        .background(TerminalSurfaceDark)
                         .padding(6.dp),
                     contentAlignment = Alignment.Center
                 ) {

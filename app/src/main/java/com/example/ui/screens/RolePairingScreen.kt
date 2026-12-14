@@ -8,7 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PhonelinkSetup
@@ -75,6 +76,8 @@ fun RolePairingScreen(
     var nicknameInput by remember { mutableStateOf("") }
     var pinVisible by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
+    var showPasteUriDialog by remember { mutableStateOf(false) }
+    var pasteUriDraft by remember { mutableStateOf("") }
     var showCustomizeTargetDialog by remember { mutableStateOf(false) }
 
     Box(
@@ -139,17 +142,37 @@ fun RolePairingScreen(
                         }
                     }
 
-                    OutlinedButton(
-                        onClick = { showQrScanner = true },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                            .testTag("scan_qr_button")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
-                        Spacer(modifier = Modifier.size(8.dp))
-                        Text("Scan Target QR Code")
+                        OutlinedButton(
+                            onClick = { showQrScanner = true },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1.25f)
+                                .heightIn(min = 50.dp)
+                                .testTag("scan_qr_button")
+                        ) {
+                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text("Scan QR")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                pasteUriDraft = ""
+                                showPasteUriDialog = true
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 50.dp)
+                                .testTag("paste_qr_uri_button")
+                        ) {
+                            Icon(Icons.Rounded.ContentPasteGo, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text("Paste URI")
+                        }
                     }
 
                     OutlinedTextField(
@@ -212,7 +235,7 @@ fun RolePairingScreen(
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(52.dp)
+                            .heightIn(min = 52.dp)
                             .testTag("pair_submit_button")
                     ) {
                         Icon(Icons.Rounded.Link, contentDescription = null)
@@ -286,7 +309,10 @@ fun RolePairingScreen(
                                     color = MaterialTheme.colorScheme.secondary
                                 )
                             }
-                            TextButton(onClick = { showCustomizeTargetDialog = true }) {
+                            TextButton(
+                                onClick = { showCustomizeTargetDialog = true },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
                                 Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.size(4.dp))
                                 Text("Customize")
@@ -307,7 +333,7 @@ fun RolePairingScreen(
                             ),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(52.dp)
+                                .heightIn(min = 52.dp)
                                 .testTag("start_target_button")
                         ) {
                             Icon(Icons.Rounded.Radar, contentDescription = null)
@@ -319,7 +345,7 @@ fun RolePairingScreen(
                             onClick = onOpenTermuxGuide,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
-                                .height(52.dp)
+                                .heightIn(min = 52.dp)
                                 .testTag("open_termux_setup_button")
                         ) {
                             Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -343,7 +369,7 @@ fun RolePairingScreen(
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(50.dp)
+                            .heightIn(min = 50.dp)
                     ) {
                         Text("Open Dashboard: ${device.displayName} (${device.deviceId})")
                     }
@@ -359,6 +385,47 @@ fun RolePairingScreen(
                 onPairFromQr(raw)
             },
             onDismiss = { showQrScanner = false }
+        )
+    }
+
+    if (showPasteUriDialog) {
+        AlertDialog(
+            onDismissRequest = { showPasteUriDialog = false },
+            title = { Text("Paste Pairing URI") },
+            text = {
+                OutlinedTextField(
+                    value = pasteUriDraft,
+                    onValueChange = { pasteUriDraft = it.take(400) },
+                    label = { Text("pulselink://pair?id=...&pin=...") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("input_paste_qr_uri")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (onPairFromQr(pasteUriDraft.trim())) {
+                            showPasteUriDialog = false
+                        }
+                    },
+                    enabled = pasteUriDraft.trim().isNotEmpty(),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("confirm_paste_qr_uri_button")
+                ) {
+                    Text("Pair Device")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showPasteUriDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel")
+                }
+            }
         )
     }
 
@@ -416,13 +483,17 @@ fun CustomizeTargetCredentialsDialog(
         confirmButton = {
             Button(
                 onClick = { onSave(draftId, draftPin, draftName) },
-                enabled = draftId.trim().length >= 4 && draftPin.trim().length >= PairingStore.MIN_PIN_LENGTH
+                enabled = draftId.trim().length >= 4 && draftPin.trim().length >= PairingStore.MIN_PIN_LENGTH,
+                modifier = Modifier.heightIn(min = 48.dp)
             ) {
                 Text("Save Permanently")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
                 Text("Cancel")
             }
         }

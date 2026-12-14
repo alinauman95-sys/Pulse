@@ -498,7 +498,7 @@ object PulseTopics {
             put("id", dropId)
             put("kind", "FILE_DROP")
             put("name", sanitizeDropFileName(name))
-            put("mime", mimeType.take(80).ifBlank { "application/octet-stream" })
+            put("mime", sanitizeDropMimeType(mimeType))
             put("isNote", isNote)
             put("size", sizeBytes.coerceAtLeast(0))
             put("envelope", encryptedEnvelope)
@@ -511,6 +511,35 @@ object PulseTopics {
         val leaf = raw.substringAfterLast('/').substringAfterLast('\\').trim()
         val cleaned = leaf.replace(Regex("[^A-Za-z0-9._\\- ]"), "_").take(80).trim()
         return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") "drop_file.bin" else cleaned
+    }
+
+    fun sanitizeDropMimeType(raw: String?): String {
+        val base = raw.orEmpty()
+            .substringBefore(';')
+            .trim()
+            .lowercase(Locale.US)
+            .take(80)
+        if (base.isBlank() || !base.contains('/')) return "application/octet-stream"
+        return when (base) {
+            "text/html",
+            "application/xhtml+xml",
+            "application/javascript",
+            "text/javascript",
+            "image/svg+xml" -> "text/plain"
+            "application/vnd.android.package-archive",
+            "application/x-msdownload",
+            "application/x-sh",
+            "application/x-shellscript",
+            "application/x-executable",
+            "application/java-archive" -> "application/octet-stream"
+            else -> base
+        }
+    }
+
+    private val PACKAGE_NAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
+
+    fun isValidPackageName(pkg: String): Boolean {
+        return pkg.length in 3..120 && PACKAGE_NAME_REGEX.matches(pkg)
     }
 
     fun buildSignedTelemetryJson(
@@ -690,8 +719,9 @@ object PulseTopics {
 
     fun parseMedia(jsonRaw: String, secretPin: String): ParsedMedia? {
         val obj = runCatching { JSONObject(jsonRaw) }.getOrNull() ?: return null
-        val id = obj.optString("id")
-        val kind = obj.optString("kind")
+        val id = obj.optString("id").trim()
+        val kind = obj.optString("kind").trim()
+        if (id.isBlank() || kind.isBlank()) return null
         val ts = obj.optLong("ts", 0L)
         val sig = obj.optString("sig", "")
         if (!CryptoAuth.isTimestampFresh(ts)) return null
@@ -864,12 +894,11 @@ object PulseTopics {
             )
             "APP_LIST" -> {
                 val arr = obj.optJSONArray("apps") ?: return null
-                val pkgRegex = Regex("^[a-zA-Z0-9_.]{3,120}$")
                 val list = buildList {
                     for (i in 0 until minOf(arr.length(), 80)) {
                         val item = arr.optJSONObject(i) ?: continue
                         val pkg = item.optString("pkg").trim()
-                        if (!pkgRegex.matches(pkg)) continue
+                        if (!isValidPackageName(pkg)) continue
                         val label = item.optString("label", pkg).trim().take(48).ifBlank { pkg }
                         add(RemoteAppInfo(label = label, packageName = pkg))
                     }
@@ -882,7 +911,7 @@ object PulseTopics {
                 ParsedMedia.FileDrop(
                     dropId = id,
                     name = sanitizeDropFileName(obj.optString("name", "drop.bin")),
-                    mimeType = obj.optString("mime", "application/octet-stream").take(80),
+                    mimeType = sanitizeDropMimeType(obj.optString("mime", "application/octet-stream")),
                     isNote = obj.optBoolean("isNote", false),
                     sizeBytes = obj.optInt("size", 0).coerceAtLeast(0),
                     encryptedEnvelope = env,

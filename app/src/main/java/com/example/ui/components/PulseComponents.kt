@@ -39,11 +39,22 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.ui.text.style.TextAlign
 import com.example.R
 import com.example.model.CommandStatus
 import com.example.ui.theme.AmberReconnect
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.EmeraldSignal
+import com.example.ui.theme.HeroScrimBottom
+import com.example.ui.theme.HeroScrimMid
+import com.example.ui.theme.HeroScrimTop
+import com.example.ui.theme.HeroSubtitleLight
+import com.example.ui.theme.HeroTitleLight
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -156,9 +167,9 @@ fun HeroTelemetryBanner(
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
-                            Color(0x660B0F17),
-                            Color(0xCC0B0F17),
-                            Color(0xF20B0F17)
+                            HeroScrimTop,
+                            HeroScrimMid,
+                            HeroScrimBottom
                         )
                     )
                 )
@@ -171,16 +182,17 @@ fun HeroTelemetryBanner(
         ) {
             Surface(
                 shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
-                border = androidx.compose.foundation.BorderStroke(
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+                border = BorderStroke(
                     1.dp,
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
                 )
             ) {
                 Text(
                     text = badgeText,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = HeroTitleLight,
+                    fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                 )
             }
@@ -188,18 +200,93 @@ fun HeroTelemetryBanner(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.headlineMedium,
-                    color = Color(0xFFF8FAFC),
+                    color = HeroTitleLight,
                     fontWeight = FontWeight.Bold
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = Color(0xFFCBD5E1),
+                    color = HeroSubtitleLight,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
+        }
+    }
+}
+
+@Composable
+fun DashboardCategoryChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        shape = RoundedCornerShape(999.dp),
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+            selectedLabelColor = MaterialTheme.colorScheme.primary
+        ),
+        border = FilterChipDefaults.filterChipBorder(
+            enabled = true,
+            selected = selected,
+            borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
+            selectedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+        ),
+        modifier = modifier.heightIn(min = 48.dp)
+    )
+}
+
+@Composable
+fun QuickActionDockTile(
+    icon: ImageVector,
+    label: String,
+    active: Boolean = false,
+    accentColor: Color = MaterialTheme.colorScheme.primary,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val container = if (active) accentColor.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+    val content = if (active) accentColor else MaterialTheme.colorScheme.onSurface
+    val borderColor = if (active) accentColor.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = container,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = modifier.heightIn(min = 54.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (active) accentColor else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = content,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
         }
     }
 }

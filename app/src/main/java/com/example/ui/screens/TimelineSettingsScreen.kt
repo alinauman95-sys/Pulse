@@ -58,7 +58,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -78,6 +77,7 @@ import com.example.ui.components.CloudVaultSyncCard
 import com.example.ui.components.formatTimestampShort
 import com.example.ui.theme.AmberReconnect
 import com.example.ui.theme.CrimsonAlert
+import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.EmeraldSignal
 
 @Composable
@@ -553,14 +553,24 @@ fun TimelineSettingsScreen(
     if (showBrokerDialog) {
         AlertDialog(
             onDismissRequest = { showBrokerDialog = false },
-            title = { Text("Custom Private WSS Broker") },
+            title = { Text("WSS Broker & Presets") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Enter an encrypted wss:// endpoint (leave blank to use HiveMQ default). Both Controller & Target must share the same broker.",
+                        text = "Both Controller & Target must use the same broker. If HiveMQ :8884 is blocked on your network, switch both to EMQX or Mosquitto (or re-scan Target's QR).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    com.example.data.PairingStore.PUBLIC_BROKER_PRESETS.forEach { (label, url) ->
+                        OutlinedButton(
+                            onClick = { brokerDraft = url },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                        ) {
+                            Text(label, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
                     OutlinedTextField(
                         value = brokerDraft,
                         onValueChange = { brokerDraft = it.take(180) },
@@ -620,13 +630,17 @@ fun TimelineSettingsScreen(
                         showUnpairConfirm = false
                         onResetOrUnpair()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonAlert)
+                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonAlert),
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) {
                     Text("Reset Pairing")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showUnpairConfirm = false }) {
+                TextButton(
+                    onClick = { showUnpairConfirm = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
                     Text("Keep Paired")
                 }
             }
@@ -660,19 +674,19 @@ private fun TimelineEventRow(event: ConnectionEventRecord) {
         ConnectionEventType.TARGET_ONLINE -> Icons.Rounded.CheckCircle to EmeraldSignal
         ConnectionEventType.RECONNECTED -> Icons.Rounded.Autorenew to EmeraldSignal
         ConnectionEventType.NETWORK_RESTORED -> Icons.Rounded.Wifi to EmeraldSignal
-        ConnectionEventType.BOOT_RECOVERY -> Icons.Rounded.PowerSettingsNew to Color(0xFF00E5FF)
+        ConnectionEventType.BOOT_RECOVERY -> Icons.Rounded.PowerSettingsNew to ElectricCyan
         ConnectionEventType.LWT_OFFLINE -> Icons.Rounded.LinkOff to CrimsonAlert
         ConnectionEventType.NETWORK_DROP -> Icons.Rounded.SignalWifiOff to AmberReconnect
-        ConnectionEventType.SERVICE_STARTED -> Icons.Rounded.Bolt to Color(0xFF00E5FF)
-        ConnectionEventType.COMMAND_EXECUTED -> Icons.Rounded.CheckCircle to Color(0xFF00E5FF)
+        ConnectionEventType.SERVICE_STARTED -> Icons.Rounded.Bolt to ElectricCyan
+        ConnectionEventType.COMMAND_EXECUTED -> Icons.Rounded.CheckCircle to ElectricCyan
         ConnectionEventType.COMMAND_FAILED -> Icons.Rounded.LinkOff to CrimsonAlert
         ConnectionEventType.MOTION_DETECTED -> Icons.Rounded.Security to AmberReconnect
         ConnectionEventType.LOW_BATTERY_PANIC -> Icons.Rounded.BatteryAlert to CrimsonAlert
         ConnectionEventType.GEOFENCE_ALERT -> Icons.Rounded.GpsFixed to CrimsonAlert
         ConnectionEventType.INTRUDER_ALERT -> Icons.Rounded.Security to CrimsonAlert
         ConnectionEventType.PIN_ROTATED -> Icons.Rounded.Key to EmeraldSignal
-        ConnectionEventType.FILE_DROP -> Icons.Rounded.Description to Color(0xFF00E5FF)
-        ConnectionEventType.SCREEN_CAST -> Icons.AutoMirrored.Rounded.ScreenShare to Color(0xFF00E5FF)
+        ConnectionEventType.FILE_DROP -> Icons.Rounded.Description to ElectricCyan
+        ConnectionEventType.SCREEN_CAST -> Icons.AutoMirrored.Rounded.ScreenShare to ElectricCyan
         ConnectionEventType.AUTOMATION_TRIGGERED -> Icons.Rounded.Bolt to EmeraldSignal
     }
 

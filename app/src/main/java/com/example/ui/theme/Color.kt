@@ -37,3 +37,13 @@ val EmeraldSecondaryLight = Color(0xFF0A7D52)
 val EmeraldContainerLight = Color(0xFFCFFAEA)
 val TextPrimaryLight = Color(0xFF0F172A)
 val TextSecondaryLight = Color(0xFF475569)
+
+// Semantic Component & Scrim Tokens
+val TerminalSurfaceDark = Color(0xFF06090F)
+val TerminalTextCyan = Color(0xFFA5F3FC)
+val ChartCyan = Color(0xFF22D3EE)
+val HeroScrimTop = Color(0x660B0F17)
+val HeroScrimMid = Color(0xCC0B0F17)
+val HeroScrimBottom = Color(0xF20B0F17)
+val HeroTitleLight = Color(0xFFF8FAFC)
+val HeroSubtitleLight = Color(0xFFCBD5E1)

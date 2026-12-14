@@ -419,6 +419,11 @@ class PulseProtocolTest {
         assertNull(PairingStore.normalizeWssBrokerUrl("wss://user:pass@broker.example.org/mqtt"))
         assertNull(PairingStore.normalizeWssBrokerUrl("wss://bad host.org/mqtt"))
         assertNull(PairingStore.normalizeWssBrokerUrl(""))
+
+        assertEquals(3, PairingStore.PUBLIC_BROKER_PRESETS.size)
+        PairingStore.PUBLIC_BROKER_PRESETS.forEach { (_, url) ->
+            assertEquals(url, PairingStore.normalizeWssBrokerUrl(url))
+        }
     }
 
     @Test
@@ -726,5 +731,34 @@ class PulseProtocolTest {
         assertFalse(fleet.online)
         assertNull(fleet.batteryPct)
         assertEquals("UNKNOWN", fleet.presenceSource)
+    }
+
+    @Test
+    fun dropMimeSanitizerAndPackageValidator_neutralizeActiveAndMalformedInputs() {
+        // Active web/script MIME types downgraded to text/plain
+        assertEquals("text/plain", PulseTopics.sanitizeDropMimeType("text/html; charset=utf-8"))
+        assertEquals("text/plain", PulseTopics.sanitizeDropMimeType("image/svg+xml"))
+        assertEquals("text/plain", PulseTopics.sanitizeDropMimeType("APPLICATION/JAVASCRIPT"))
+        assertEquals("text/plain", PulseTopics.sanitizeDropMimeType("application/xhtml+xml"))
+
+        // Executable/APK MIME types downgraded to application/octet-stream
+        assertEquals("application/octet-stream", PulseTopics.sanitizeDropMimeType("application/vnd.android.package-archive"))
+        assertEquals("application/octet-stream", PulseTopics.sanitizeDropMimeType("application/x-sh"))
+        assertEquals("application/octet-stream", PulseTopics.sanitizeDropMimeType(""))
+        assertEquals("application/octet-stream", PulseTopics.sanitizeDropMimeType("invalidmime"))
+
+        // Safe document/image MIME types preserved cleanly without parameters
+        assertEquals("application/pdf", PulseTopics.sanitizeDropMimeType("application/pdf; name=doc.pdf"))
+        assertEquals("image/png", PulseTopics.sanitizeDropMimeType("image/png"))
+
+        // Strict package name validation rejects dot-only or underscore-only spoofing
+        assertTrue(PulseTopics.isValidPackageName("com.whatsapp"))
+        assertTrue(PulseTopics.isValidPackageName("com.aistudio.pulselink.kxmvrt"))
+        assertTrue(PulseTopics.isValidPackageName("org.termux_1.app"))
+        assertFalse(PulseTopics.isValidPackageName("..."))
+        assertFalse(PulseTopics.isValidPackageName("___.___"))
+        assertFalse(PulseTopics.isValidPackageName("singleword"))
+        assertFalse(PulseTopics.isValidPackageName("com..double"))
+        assertFalse(PulseTopics.isValidPackageName("123.invalid.pkg"))
     }
 }

@@ -546,6 +546,7 @@ fun PulseLinkApp(
                                         onToggleSmartRule = viewModel::toggleSmartRule,
                                         onDeleteSmartRule = viewModel::deleteSmartRule,
                                         onApplySmartRulesLocally = viewModel::syncSmartRulesToTarget,
+                                        customBrokerUrl = snapshot.customBrokerUrl,
                                         pendingScreenCastQuality = pendingScreenCastQuality,
                                         onConsumeScreenCastRequest = onConsumeScreenCastRequest
                                     )

@@ -54,11 +54,10 @@ import androidx.compose.ui.unit.dp
 import com.example.model.TelemetryAlertConfig
 import com.example.model.TelemetrySample
 import com.example.ui.theme.AmberReconnect
+import com.example.ui.theme.ChartCyan
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.EmeraldSignal
 import java.util.Locale
-
-private val CyanTelemetry = Color(0xFF22D3EE)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -231,7 +230,7 @@ fun TelemetryChartsCard(
 
                         drawSeries(telemetryHistory.map { it.batteryPct / 100f }, EmeraldSignal)
                         drawSeries(telemetryHistory.map { ((it.tempC - 20f) / 45f) }, AmberReconnect)
-                        drawSeries(telemetryHistory.map { it.ramFreePct / 100f }, CyanTelemetry)
+                        drawSeries(telemetryHistory.map { it.ramFreePct / 100f }, ChartCyan)
                     }
                 }
 
@@ -241,7 +240,7 @@ fun TelemetryChartsCard(
                 ) {
                     LegendDot("Battery %", EmeraldSignal)
                     LegendDot("Thermal (${String.format(Locale.US, "%.0f°C", alertConfig.thermalThresholdC)} limit)", AmberReconnect)
-                    LegendDot("Free RAM %", CyanTelemetry)
+                    LegendDot("Free RAM %", ChartCyan)
                 }
             } else {
                 Surface(

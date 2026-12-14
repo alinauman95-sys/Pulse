@@ -1588,7 +1588,7 @@ def main():
     threading.Thread(target=cmd_worker, daemon=True).start()
 
     client = mqtt.Client(
-        client_id=f"pl_tgt_{device_id}",
+        client_id=f"pl_trm_{device_id}",
         clean_session=False,
         transport="websockets",
     )
@@ -1668,6 +1668,28 @@ def main():
         if not hmac.compare_digest(expected.lower(), sig.lower()):
             return
         if not isinstance(ts, (int, float)) or abs(time.time() * 1000 - float(ts)) > REPLAY_WINDOW_MS:
+            if cmd_id not in seen_ids:
+                seen_ids.add(cmd_id)
+                seen_order.append(cmd_id)
+                if len(seen_order) > MAX_REPLAY_CACHE:
+                    seen_ids.discard(seen_order.popleft())
+                skew_min = int(abs(time.time() * 1000 - float(ts)) // 60000) if isinstance(ts, (int, float)) else 0
+                skew_msg = f"Clock skew ({skew_min}m) or expired command — sync Date & Time"
+                ack_ts = int(time.time() * 1000)
+                ack_sig = hmac_hex(active_pin, f"{cmd_id}|{action}|FAILED|{skew_msg}|{ack_ts}")
+                c.publish(
+                    f"{prefix}/ack",
+                    json.dumps({
+                        "id": cmd_id,
+                        "action": action,
+                        "status": "FAILED",
+                        "message": skew_msg,
+                        "ts": ack_ts,
+                        "sig": ack_sig,
+                    }),
+                    qos=1,
+                    retain=False,
+                )
             return
         if cmd_id in seen_ids:
             return
@@ -1701,10 +1723,19 @@ def main():
     client.on_message = on_message
 
     def heartbeat_worker():
+        tick = 0
         while True:
             time.sleep(HEARTBEAT_SECONDS)
+            tick += 1
             if client.is_connected():
                 try:
+                    if tick % 12 == 0:
+                        client.publish(
+                            f"{prefix}/presence",
+                            build_signed_presence(device_id, cfg["secret_pin"], "ONLINE", "TERMUX"),
+                            qos=1,
+                            retain=True,
+                        )
                     publish_telemetry(client, cfg, state)
                 except Exception:
                     pass

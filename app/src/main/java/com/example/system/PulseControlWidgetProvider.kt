@@ -37,10 +37,14 @@ class PulseControlWidgetProvider : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         val actionName = intent.action ?: return
+        if (actionName !in WIDGET_COMMAND_ACTIONS) return
+        val appContext = context.applicationContext
+        if (!isValidWidgetToken(appContext, intent)) return
+
         val remoteAction = when (actionName) {
             ACTION_WIDGET_RING -> RemoteAction.FIND_RING_START
             ACTION_WIDGET_TORCH -> {
-                val prefs = context.applicationContext.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
+                val prefs = appContext.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
                 val nextOn = !prefs.getBoolean(KEY_TORCH_ON, false)
                 prefs.edit().putBoolean(KEY_TORCH_ON, nextOn).apply()
                 if (nextOn) RemoteAction.TORCH_ON else RemoteAction.TORCH_OFF
@@ -50,7 +54,6 @@ class PulseControlWidgetProvider : AppWidgetProvider() {
             else -> null
         } ?: return
 
-        val appContext = context.applicationContext
         val store = PairingStore(appContext)
         val snap = store.currentSnapshot()
         val target = snap.activeTarget
@@ -109,6 +112,38 @@ class PulseControlWidgetProvider : AppWidgetProvider() {
         const val ACTION_WIDGET_LOCK = "com.example.action.WIDGET_LOCK"
         private const val WIDGET_PREFS = "pulselink_widget_prefs"
         private const val KEY_TORCH_ON = "torch_on"
+        private const val KEY_WIDGET_TOKEN = "widget_auth_token"
+        internal const val EXTRA_WIDGET_TOKEN = "extra_widget_token"
+
+        private val WIDGET_COMMAND_ACTIONS = setOf(
+            ACTION_WIDGET_RING,
+            ACTION_WIDGET_TORCH,
+            ACTION_WIDGET_LOCATE,
+            ACTION_WIDGET_LOCK
+        )
+
+        internal fun getOrCreateWidgetToken(context: Context): String {
+            val prefs = context.applicationContext.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
+            val existing = prefs.getString(KEY_WIDGET_TOKEN, null)
+            if (!existing.isNullOrBlank() && existing.length >= 32) {
+                return existing
+            }
+            val bytes = ByteArray(24)
+            java.security.SecureRandom().nextBytes(bytes)
+            val created = bytes.joinToString("") { "%02x".format(it) }
+            prefs.edit().putString(KEY_WIDGET_TOKEN, created).apply()
+            return created
+        }
+
+        internal fun isValidWidgetToken(context: Context, intent: Intent?): Boolean {
+            val provided = intent?.getStringExtra(EXTRA_WIDGET_TOKEN).orEmpty()
+            if (provided.isBlank()) return false
+            val expected = getOrCreateWidgetToken(context)
+            return java.security.MessageDigest.isEqual(
+                expected.toByteArray(java.nio.charset.StandardCharsets.UTF_8),
+                provided.toByteArray(java.nio.charset.StandardCharsets.UTF_8)
+            )
+        }
 
         fun refreshAllWidgets(context: Context, statusOverride: String? = null) {
             val appContext = context.applicationContext
@@ -172,8 +207,10 @@ class PulseControlWidgetProvider : AppWidgetProvider() {
         }
 
         private fun buildActionIntent(context: Context, action: String, reqCode: Int): PendingIntent {
+            val token = getOrCreateWidgetToken(context)
             val intent = Intent(context, PulseControlWidgetProvider::class.java).apply {
                 this.action = action
+                putExtra(EXTRA_WIDGET_TOKEN, token)
             }
             return PendingIntent.getBroadcast(
                 context,

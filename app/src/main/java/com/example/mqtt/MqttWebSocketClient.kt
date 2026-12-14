@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -25,10 +27,14 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.io.ByteArrayOutputStream
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLException
 
 data class MqttTopicSubscription(
     val topic: String,
@@ -65,6 +71,7 @@ class MqttWebSocketClient(
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(12, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     private val _linkStatus = MutableStateFlow(MqttLinkStatus())
@@ -74,14 +81,21 @@ class MqttWebSocketClient(
     val incomingMessages: SharedFlow<MqttIncomingMessage> = _incomingMessages.asSharedFlow()
 
     private val packetIdGen = AtomicInteger(1)
+    private val connectionGen = AtomicLong(0L)
     private val running = AtomicBoolean(false)
     private val cleanDisconnectRequested = AtomicBoolean(false)
+
+    @Volatile
+    private var connectingWebSocket: WebSocket? = null
 
     @Volatile
     private var activeWebSocket: WebSocket? = null
 
     @Volatile
     private var connAckReceived = false
+
+    @Volatile
+    private var lastFailureReason: String? = null
 
     @Volatile
     private var lastPingSentAtMs = 0L
@@ -128,8 +142,12 @@ class MqttWebSocketClient(
         clientId: String,
         subscriptions: List<MqttTopicSubscription>,
         will: MqttWillConfig? = null,
+        brokerUrl: String? = null,
         onConnected: suspend (sessionPresent: Boolean) -> Unit = {}
     ) {
+        if (!brokerUrl.isNullOrBlank()) {
+            currentBrokerUrl = brokerUrl.trim()
+        }
         activeClientId = clientId.take(64)
         activeSubscriptions = subscriptions
         activeWill = will
@@ -145,13 +163,18 @@ class MqttWebSocketClient(
 
     fun triggerImmediateReconnect() {
         if (!running.get()) return
+        connectionGen.incrementAndGet()
+        val pendingWs = connectingWebSocket
+        connectingWebSocket = null
         val ws = activeWebSocket
         activeWebSocket = null
         connAckReceived = false
         keepAliveJob?.cancel()
+        runCatching { pendingWs?.cancel() }
         runCatching { ws?.cancel() }
-        loopJob?.cancel()
-        startReconnectLoop()
+        val previousLoop = loopJob
+        loopJob = null
+        startReconnectLoop(previousLoop)
     }
 
     fun publish(
@@ -184,14 +207,18 @@ class MqttWebSocketClient(
     fun disconnectCleanly() {
         running.set(false)
         cleanDisconnectRequested.set(true)
+        connectionGen.incrementAndGet()
         keepAliveJob?.cancel()
         loopJob?.cancel()
         synchronized(outboundLock) {
             pendingOutboundQueue.clear()
         }
+        val pendingWs = connectingWebSocket
+        connectingWebSocket = null
         val ws = activeWebSocket
         activeWebSocket = null
         connAckReceived = false
+        runCatching { pendingWs?.cancel() }
         if (ws != null) {
             runCatching {
                 ws.send(byteArrayOf(0xE0.toByte(), 0x00).toByteString())
@@ -210,15 +237,19 @@ class MqttWebSocketClient(
         httpClient.dispatcher.executorService.shutdown()
     }
 
-    private fun startReconnectLoop() {
+    private fun startReconnectLoop(previousLoop: Job? = null) {
         loopJob?.cancel()
         loopJob = scope.launch {
+            if (previousLoop != null) {
+                runCatching { previousLoop.cancelAndJoin() }
+            }
             var attempt = 0
             var totalReconnects = _linkStatus.value.totalReconnects
             var hasConnectedOnce = totalReconnects > 0
 
             while (isActive && running.get()) {
                 attempt += 1
+                lastFailureReason = null
                 val hostLabel = currentBrokerUrl.removePrefix("wss://").substringBefore("/")
                 _linkStatus.value = _linkStatus.value.copy(
                     phase = if (attempt == 1 && !hasConnectedOnce) {
@@ -233,6 +264,7 @@ class MqttWebSocketClient(
                 val connectedCleanly = openSocketAndWaitUntilClosed(
                     onConnAck = { sessionPresent ->
                         attempt = 0
+                        lastFailureReason = null
                         if (hasConnectedOnce) {
                             totalReconnects += 1
                         }
@@ -256,16 +288,17 @@ class MqttWebSocketClient(
 
                 val backoffMs = computeBackoffMs(attempt)
                 val backoffSec = (backoffMs / 1000L).toInt().coerceAtLeast(3)
+                val reasonPrefix = lastFailureReason ?: if (connectedCleanly) {
+                    "Link dropped"
+                } else {
+                    "Broker unreachable"
+                }
                 _linkStatus.value = _linkStatus.value.copy(
                     phase = MqttConnectionPhase.RECONNECTING,
                     reconnectAttempt = attempt,
                     nextRetrySeconds = backoffSec,
                     totalReconnects = totalReconnects,
-                    statusDetail = if (connectedCleanly) {
-                        "Link dropped • retrying in ${backoffSec}s"
-                    } else {
-                        "Broker unreachable • retry #$attempt in ${backoffSec}s"
-                    }
+                    statusDetail = "$reasonPrefix • retry #$attempt in ${backoffSec}s"
                 )
                 delay(backoffMs)
             }
@@ -275,7 +308,9 @@ class MqttWebSocketClient(
     private suspend fun openSocketAndWaitUntilClosed(
         onConnAck: (Boolean) -> Unit
     ): Boolean {
+        val myGen = connectionGen.incrementAndGet()
         val latch = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        val connAckLatch = kotlinx.coroutines.CompletableDeferred<Boolean>()
         var didReceiveConnAck = false
         synchronized(readBuffer) { readBuffer.reset() }
         connAckReceived = false
@@ -288,6 +323,15 @@ class MqttWebSocketClient(
 
         val ws = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (myGen != connectionGen.get() || !running.get()) {
+                    runCatching { webSocket.cancel() }
+                    if (!connAckLatch.isCompleted) connAckLatch.complete(false)
+                    if (!latch.isCompleted) latch.complete(false)
+                    return
+                }
+                if (connectingWebSocket === webSocket) {
+                    connectingWebSocket = null
+                }
                 activeWebSocket = webSocket
                 val connectPacket = encodeConnectPacket(
                     clientId = activeClientId,
@@ -299,9 +343,11 @@ class MqttWebSocketClient(
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (myGen != connectionGen.get()) return
                 handleIncomingBytes(webSocket, bytes.toByteArray()) { sessionPresent ->
                     didReceiveConnAck = true
                     connAckReceived = true
+                    if (!connAckLatch.isCompleted) connAckLatch.complete(true)
                     onConnAck(sessionPresent)
                     subscribeAll(webSocket)
                     flushOutboundQueue(webSocket)
@@ -313,24 +359,61 @@ class MqttWebSocketClient(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
+                runCatching { webSocket.close(1000, null) }
+                if (reason.isNotBlank() && lastFailureReason == null && !didReceiveConnAck) {
+                    lastFailureReason = reason.take(40)
+                }
+                if (!connAckLatch.isCompleted) connAckLatch.complete(false)
                 if (!latch.isCompleted) latch.complete(didReceiveConnAck)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!connAckLatch.isCompleted) connAckLatch.complete(false)
                 if (!latch.isCompleted) latch.complete(didReceiveConnAck)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.w(TAG, "MQTT WebSocket failure: ${t.message}")
+                val httpCode = response?.code
+                val msg = when {
+                    t is UnknownHostException -> "DNS / No internet"
+                    t is SSLException -> "TLS / Port blocked"
+                    t is SocketTimeoutException -> "Broker timeout"
+                    httpCode != null -> "HTTP $httpCode from broker"
+                    !t.message.isNullOrBlank() -> t.message!!.take(38)
+                    else -> "Socket failed"
+                }
+                if (lastFailureReason == null) {
+                    lastFailureReason = msg
+                }
+                Log.w(TAG, "MQTT WebSocket failure: $msg (${t.message})")
+                if (!connAckLatch.isCompleted) connAckLatch.complete(false)
                 if (!latch.isCompleted) latch.complete(didReceiveConnAck)
             }
         })
+        connectingWebSocket = ws
+
+        val handshakeGuard = scope.launch {
+            val acked = withTimeoutOrNull(CONNACK_TIMEOUT_MS) {
+                connAckLatch.await()
+            }
+            if (acked == null && !didReceiveConnAck && myGen == connectionGen.get()) {
+                if (lastFailureReason == null) {
+                    lastFailureReason = "Handshake timeout"
+                }
+                Log.w(TAG, "MQTT CONNACK timed out after ${CONNACK_TIMEOUT_MS}ms; resetting socket")
+                runCatching { ws.cancel() }
+                if (!latch.isCompleted) latch.complete(false)
+            }
+        }
 
         val result = try {
             latch.await()
         } finally {
+            handshakeGuard.cancel()
             keepAliveJob?.cancel()
+            if (connectingWebSocket === ws) {
+                connectingWebSocket = null
+            }
             if (activeWebSocket === ws) {
                 activeWebSocket = null
                 connAckReceived = false
@@ -371,15 +454,19 @@ class MqttWebSocketClient(
         keepAliveJob = scope.launch {
             while (isActive && running.get() && activeWebSocket === webSocket && connAckReceived) {
                 delay(KEEP_ALIVE_PING_INTERVAL_MS)
-                if (awaitingPingResp && System.currentTimeMillis() - lastPingSentAtMs > 10_000L) {
-                    Log.w(TAG, "PINGRESP timeout; forcing WebSocket reconnect")
-                    webSocket.cancel()
-                    break
-                }
+                if (!isActive || !running.get() || activeWebSocket !== webSocket || !connAckReceived) break
                 awaitingPingResp = true
                 lastPingSentAtMs = System.currentTimeMillis()
                 val sent = webSocket.send(byteArrayOf(0xC0.toByte(), 0x00).toByteString())
                 if (!sent) {
+                    lastFailureReason = "Keepalive send failed"
+                    webSocket.cancel()
+                    break
+                }
+                delay(PINGRESP_TIMEOUT_MS)
+                if (awaitingPingResp && activeWebSocket === webSocket) {
+                    Log.w(TAG, "PINGRESP timeout; forcing WebSocket reconnect")
+                    lastFailureReason = "Keepalive timeout"
                     webSocket.cancel()
                     break
                 }
@@ -490,6 +577,7 @@ class MqttWebSocketClient(
                         onConnAckSuccess(sessionPresent)
                     } else {
                         Log.e(TAG, "MQTT CONNACK rejected with code $returnCode")
+                        lastFailureReason = "CONNACK rejected (code $returnCode)"
                         webSocket.cancel()
                     }
                 }
@@ -640,7 +728,9 @@ class MqttWebSocketClient(
         private const val TAG = "MqttWsClient"
         const val DEFAULT_BROKER_URL = "wss://broker.hivemq.com:8884/mqtt"
         private const val KEEP_ALIVE_SECONDS = 30
-        private const val KEEP_ALIVE_PING_INTERVAL_MS = 20_000L
+        private const val KEEP_ALIVE_PING_INTERVAL_MS = 15_000L
+        private const val PINGRESP_TIMEOUT_MS = 7_000L
+        private const val CONNACK_TIMEOUT_MS = 10_000L
         private const val BASE_RETRY_MS = 3_000L
         private const val MAX_RETRY_MS = 30_000L
         private const val MAX_QOS0_QUEUE_BYTES = 384_000L

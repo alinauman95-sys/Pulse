@@ -1130,7 +1130,7 @@ class TargetCommandExecutor(
                 val seen = LinkedHashMap<String, RemoteAppInfo>()
                 for (ri in resolveList) {
                     val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
-                    if (pkg.isBlank() || pkg == context.packageName || !PACKAGE_REGEX.matches(pkg)) continue
+                    if (pkg.isBlank() || pkg == context.packageName || !PulseTopics.isValidPackageName(pkg)) continue
                     if (!seen.containsKey(pkg)) {
                         val label = runCatching { ri.loadLabel(pm).toString().trim() }
                             .getOrDefault(pkg)
@@ -1150,7 +1150,7 @@ class TargetCommandExecutor(
         val raw = rawPayload?.trim().orEmpty()
         val obj = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
         val pkg = (obj?.optString("pkg") ?: raw).trim()
-        if (!PACKAGE_REGEX.matches(pkg)) {
+        if (!PulseTopics.isValidPackageName(pkg)) {
             return false to "Invalid package name"
         }
         val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
@@ -1180,7 +1180,7 @@ class TargetCommandExecutor(
         val obj = runCatching { JSONObject(raw) }.getOrNull()
             ?: return@withContext Triple(false, "Malformed JSON drop payload", null)
         val safeName = PulseTopics.sanitizeDropFileName(obj.optString("name", "drop.bin"))
-        val mime = obj.optString("mime", "application/octet-stream").take(80)
+        val mime = PulseTopics.sanitizeDropMimeType(obj.optString("mime", "application/octet-stream"))
         val isNote = obj.optBoolean("isNote", false)
         val envelope = obj.optString("envelope", "").trim()
         val decrypted = BackupCrypto.decryptPinGcm(envelope, secretPin)
@@ -1214,7 +1214,6 @@ class TargetCommandExecutor(
 
     private companion object {
         val PHONE_REGEX = Regex("^[+0-9#*()][+0-9#*\\-() ]{2,19}$")
-        val PACKAGE_REGEX = Regex("^[a-zA-Z0-9_.]{3,120}$")
         const val MAX_DROP_BYTES = 225_000
     }
 }

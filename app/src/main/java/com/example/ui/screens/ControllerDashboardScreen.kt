@@ -101,8 +101,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -139,6 +139,7 @@ import com.example.system.ControllerAuthGate
 import com.example.ui.components.AnimatedPulseBeacon
 import com.example.ui.components.CommandStatusBadge
 import com.example.ui.components.CustomMacroBuilderDialog
+import com.example.ui.components.DashboardCategoryChip
 import com.example.ui.components.EncryptedDropCard
 import com.example.ui.components.GeofenceAlertCard
 import com.example.ui.components.IntruderWatchCard
@@ -146,6 +147,7 @@ import com.example.ui.components.LiveCameraStreamCard
 import com.example.ui.components.MirroredNotificationsCard
 import com.example.ui.components.MotionGuardCard
 import com.example.ui.components.MultiDeviceGridCard
+import com.example.ui.components.QuickActionDockTile
 import com.example.ui.components.RemoteAppLauncherCard
 import com.example.ui.components.RemoteDisplayCard
 import com.example.ui.components.SmartRulesCard
@@ -155,11 +157,21 @@ import com.example.ui.components.formatTimestampShort
 import com.example.ui.theme.AmberReconnect
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.EmeraldSignal
+import com.example.ui.theme.TerminalSurfaceDark
+import com.example.ui.theme.TerminalTextCyan
 import com.example.viewmodel.ControllerLiveState
 import com.example.viewmodel.RemoteMacro
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.roundToInt
+
+private enum class DashboardCategory(val label: String) {
+    ALL("All"),
+    DISPLAY("Display & Remote"),
+    CAMERA("Camera & Guard"),
+    SECURITY("Security & Drops"),
+    AUTOMATION("Automation & Logs")
+}
 
 private val SENSITIVE_ACTIONS = setOf(
     RemoteAction.SHELL_EXEC,
@@ -243,6 +255,7 @@ fun ControllerDashboardScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var showMacroBuilder by remember { mutableStateOf(false) }
+    var selectedCategory by remember { mutableStateOf(DashboardCategory.ALL) }
     var pendingSensitiveCmd by remember { mutableStateOf<Pair<RemoteAction, String?>?>(null) }
     var sensitivePinDraft by remember { mutableStateOf("") }
     var sensitivePinError by remember { mutableStateOf<String?>(null) }
@@ -282,6 +295,20 @@ fun ControllerDashboardScreen(
                         liveState = liveState,
                         localNetwork = localNetwork,
                         onPing = { onSendCommand(RemoteAction.PING, null) },
+                        onToggleTorch = {
+                            onSendCommand(
+                                if (liveState.telemetry.torchOn) RemoteAction.TORCH_OFF else RemoteAction.TORCH_ON,
+                                null
+                            )
+                        },
+                        onToggleAlarm = {
+                            onSendCommand(
+                                if (liveState.telemetry.ringing) RemoteAction.FIND_RING_STOP else RemoteAction.FIND_RING_START,
+                                null
+                            )
+                        },
+                        onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) },
+                        onLockScreen = { dispatchCommand(RemoteAction.NAV_LOCK, null) },
                         onForceReconnect = onForceReconnect
                     )
                     MultiDeviceGridCard(
@@ -415,111 +442,164 @@ fun ControllerDashboardScreen(
                         liveState = liveState,
                         localNetwork = localNetwork,
                         onPing = { onSendCommand(RemoteAction.PING, null) },
+                        onToggleTorch = {
+                            onSendCommand(
+                                if (liveState.telemetry.torchOn) RemoteAction.TORCH_OFF else RemoteAction.TORCH_ON,
+                                null
+                            )
+                        },
+                        onToggleAlarm = {
+                            onSendCommand(
+                                if (liveState.telemetry.ringing) RemoteAction.FIND_RING_STOP else RemoteAction.FIND_RING_START,
+                                null
+                            )
+                        },
+                        onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) },
+                        onLockScreen = { dispatchCommand(RemoteAction.NAV_LOCK, null) },
                         onForceReconnect = onForceReconnect
                     )
-                    MultiDeviceGridCard(
-                        savedTargets = savedTargets,
-                        activeTargetId = activeTarget.deviceId,
-                        multiStatuses = liveState.multiTargetStatuses,
-                        onSelectTarget = onSelectTarget,
-                        onBatchCommand = onBatchCommand
-                    )
-                    TelemetryChartsCard(
-                        telemetryHistory = liveState.telemetryHistory,
-                        alertConfig = telemetryAlertConfig,
-                        activeAlert = liveState.activeTelemetryAlert,
-                        onDismissAlert = onDismissTelemetryAlert,
-                        onUpdateAlertConfig = onUpdateTelemetryAlertConfig
-                    )
-                    RemoteDisplayCard(
-                        liveState = liveState,
-                        onStartMirror = onStartScreenMirror,
-                        onStopMirror = onStopScreenMirror,
-                        onToggleQuality = onToggleScreenQuality,
-                        onSendTouch = onSendRemoteTouch,
-                        onSendSwipe = onSendRemoteSwipe,
-                        onSendNavCommand = dispatchCommand,
-                        onTypeText = onSendRemoteTypeText,
-                        onSendKey = onSendRemoteKey,
-                        onEnterPip = onEnterScreenPip
-                    )
-                    MacrosAndLocationDeck(
-                        liveState = liveState,
-                        customMacros = customMacros,
-                        onRunMacro = onRunMacro,
-                        onRunCustomMacro = onRunCustomMacro,
-                        onDeleteCustomMacro = onDeleteCustomMacro,
-                        onOpenMacroBuilder = { showMacroBuilder = true },
-                        onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) }
-                    )
-                    SmartRulesCard(
-                        rules = smartRules,
-                        showSyncToTargetButton = true,
-                        onSaveRule = onSaveSmartRule,
-                        onToggleRule = onToggleSmartRule,
-                        onDeleteRule = onDeleteSmartRule,
-                        onSyncRulesToTarget = onSyncSmartRules
-                    )
-                    GeofenceAlertCard(
-                        geofence = geofence,
-                        liveState = liveState,
-                        onToggleEnabled = onToggleGeofence,
-                        onSetAnchorHere = onSetGeofenceHere,
-                        onSelectRadius = onSelectGeofenceRadius,
-                        onCycleAutoPoll = onCycleGeofenceAutoPoll
-                    )
-                    MotionGuardCard(
-                        liveState = liveState,
-                        onToggleGuard = onToggleGuard,
-                        onSelectLens = onSelectGuardLens,
-                        onSelectSensitivity = onSelectGuardSensitivity,
-                        onToggleSiren = onToggleGuardSiren,
-                        onToggleNightFlash = onToggleGuardNightFlash
-                    )
-                    IntruderWatchCard(
-                        liveState = liveState,
-                        onToggleWatch = onToggleIntruderWatch,
-                        onToggleOption = onUpdateIntruderWatchOptions
-                    )
-                    RemoteAppLauncherCard(
-                        apps = liveState.remoteApps,
-                        onFetchApps = onFetchRemoteApps,
-                        onLaunchApp = onLaunchRemoteApp
-                    )
-                    EncryptedDropCard(
-                        title = "Encrypted File & Note Drop",
-                        subtitle = "AES-256-GCM encrypted using ${activeTarget.displayName}'s Secret PIN.",
-                        drops = liveState.dropEntries,
-                        onSendNote = onSendNoteDrop,
-                        onSendFileUri = onSendFileDrop
-                    )
-                    MirroredNotificationsCard(
-                        notifications = liveState.mirroredNotifications,
-                        onCopyOtp = { otp ->
-                            clipboard.setText(AnnotatedString(otp))
-                            Toast.makeText(context, "Copied OTP $otp", Toast.LENGTH_SHORT).show()
-                        },
-                        onDismissNotification = onDismissNotification,
-                        onClearAll = onClearNotifications
-                    )
-                    RemoteControlsDeck(
-                        liveState = liveState,
-                        onSendCommand = dispatchCommand
-                    )
-                    CameraAndShellDeck(
-                        liveState = liveState,
-                        onStartLiveStream = onStartLiveStream,
-                        onStopLiveStream = onStopLiveStream,
-                        onToggleStreamLens = onToggleStreamLens,
-                        onToggleStreamMute = onToggleStreamMute,
-                        onToggleStreamQuality = onToggleStreamQuality,
-                        onToggleIntercom = onToggleIntercom,
-                        onCycleAutoStop = onCycleAutoStop,
-                        onCycleStreamZoom = onCycleStreamZoom,
-                        onSendCommand = dispatchCommand,
-                        onEnterCameraPip = onEnterCameraPip
-                    )
-                    RecentCommandLogCard(commands = commands)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        DashboardCategory.entries.forEach { cat ->
+                            DashboardCategoryChip(
+                                label = cat.label,
+                                selected = selectedCategory == cat,
+                                onClick = { selectedCategory = cat },
+                                modifier = Modifier.testTag("cat_pill_${cat.name.lowercase()}")
+                            )
+                        }
+                    }
+                    if (selectedCategory == DashboardCategory.ALL) {
+                        MultiDeviceGridCard(
+                            savedTargets = savedTargets,
+                            activeTargetId = activeTarget.deviceId,
+                            multiStatuses = liveState.multiTargetStatuses,
+                            onSelectTarget = onSelectTarget,
+                            onBatchCommand = onBatchCommand
+                        )
+                    }
+                    if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.AUTOMATION) {
+                        TelemetryChartsCard(
+                            telemetryHistory = liveState.telemetryHistory,
+                            alertConfig = telemetryAlertConfig,
+                            activeAlert = liveState.activeTelemetryAlert,
+                            onDismissAlert = onDismissTelemetryAlert,
+                            onUpdateAlertConfig = onUpdateTelemetryAlertConfig
+                        )
+                    }
+                    if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.DISPLAY) {
+                        RemoteDisplayCard(
+                            liveState = liveState,
+                            onStartMirror = onStartScreenMirror,
+                            onStopMirror = onStopScreenMirror,
+                            onToggleQuality = onToggleScreenQuality,
+                            onSendTouch = onSendRemoteTouch,
+                            onSendSwipe = onSendRemoteSwipe,
+                            onSendNavCommand = dispatchCommand,
+                            onTypeText = onSendRemoteTypeText,
+                            onSendKey = onSendRemoteKey,
+                            onEnterPip = onEnterScreenPip
+                        )
+                    }
+                    if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.AUTOMATION) {
+                        MacrosAndLocationDeck(
+                            liveState = liveState,
+                            customMacros = customMacros,
+                            onRunMacro = onRunMacro,
+                            onRunCustomMacro = onRunCustomMacro,
+                            onDeleteCustomMacro = onDeleteCustomMacro,
+                            onOpenMacroBuilder = { showMacroBuilder = true },
+                            onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) }
+                        )
+                        SmartRulesCard(
+                            rules = smartRules,
+                            showSyncToTargetButton = true,
+                            onSaveRule = onSaveSmartRule,
+                            onToggleRule = onToggleSmartRule,
+                            onDeleteRule = onDeleteSmartRule,
+                            onSyncRulesToTarget = onSyncSmartRules
+                        )
+                    }
+                    if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.SECURITY) {
+                        GeofenceAlertCard(
+                            geofence = geofence,
+                            liveState = liveState,
+                            onToggleEnabled = onToggleGeofence,
+                            onSetAnchorHere = onSetGeofenceHere,
+                            onSelectRadius = onSelectGeofenceRadius,
+                            onCycleAutoPoll = onCycleGeofenceAutoPoll
+                        )
+                    }
+                    if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.CAMERA) {
+                        MotionGuardCard(
+                            liveState = liveState,
+                            onToggleGuard = onToggleGuard,
+                            onSelectLens = onSelectGuardLens,
+                            onSelectSensitivity = onSelectGuardSensitivity,
+                            onToggleSiren = onToggleGuardSiren,
+                            onToggleNightFlash = onToggleGuardNightFlash
+                        )
+                    }
+                    if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.SECURITY) {
+                        IntruderWatchCard(
+                            liveState = liveState,
+                            onToggleWatch = onToggleIntruderWatch,
+                            onToggleOption = onUpdateIntruderWatchOptions
+                        )
+                    }
+                    if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.DISPLAY) {
+                        RemoteAppLauncherCard(
+                            apps = liveState.remoteApps,
+                            onFetchApps = onFetchRemoteApps,
+                            onLaunchApp = onLaunchRemoteApp
+                        )
+                    }
+                    if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.SECURITY) {
+                        EncryptedDropCard(
+                            title = "Encrypted File & Note Drop",
+                            subtitle = "AES-256-GCM encrypted using ${activeTarget.displayName}'s Secret PIN.",
+                            drops = liveState.dropEntries,
+                            onSendNote = onSendNoteDrop,
+                            onSendFileUri = onSendFileDrop
+                        )
+                        MirroredNotificationsCard(
+                            notifications = liveState.mirroredNotifications,
+                            onCopyOtp = { otp ->
+                                clipboard.setText(AnnotatedString(otp))
+                                Toast.makeText(context, "Copied OTP $otp", Toast.LENGTH_SHORT).show()
+                            },
+                            onDismissNotification = onDismissNotification,
+                            onClearAll = onClearNotifications
+                        )
+                    }
+                    if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.DISPLAY) {
+                        RemoteControlsDeck(
+                            liveState = liveState,
+                            onSendCommand = dispatchCommand
+                        )
+                    }
+                    if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.CAMERA) {
+                        CameraAndShellDeck(
+                            liveState = liveState,
+                            onStartLiveStream = onStartLiveStream,
+                            onStopLiveStream = onStopLiveStream,
+                            onToggleStreamLens = onToggleStreamLens,
+                            onToggleStreamMute = onToggleStreamMute,
+                            onToggleStreamQuality = onToggleStreamQuality,
+                            onToggleIntercom = onToggleIntercom,
+                            onCycleAutoStop = onCycleAutoStop,
+                            onCycleStreamZoom = onCycleStreamZoom,
+                            onSendCommand = dispatchCommand,
+                            onEnterCameraPip = onEnterCameraPip
+                        )
+                    }
+                    if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.AUTOMATION) {
+                        RecentCommandLogCard(commands = commands)
+                    }
                 }
             }
         }
@@ -665,6 +745,10 @@ private fun TargetTelemetryCard(
     liveState: ControllerLiveState,
     localNetwork: NetworkTransport,
     onPing: () -> Unit,
+    onToggleTorch: () -> Unit,
+    onToggleAlarm: () -> Unit,
+    onLocate: () -> Unit,
+    onLockScreen: () -> Unit,
     onForceReconnect: () -> Unit
 ) {
     val brokerConnected = mqttStatus.phase == MqttConnectionPhase.CONNECTED
@@ -795,6 +879,51 @@ private fun TargetTelemetryCard(
                 }
             }
 
+            // 1-Tap Mobile Quick Emergency Action Dock
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                QuickActionDockTile(
+                    icon = if (telemetry.torchOn) Icons.Rounded.FlashlightOn else Icons.Rounded.FlashlightOff,
+                    label = if (telemetry.torchOn) "Flash ON" else "Flash",
+                    active = telemetry.torchOn,
+                    accentColor = AmberReconnect,
+                    onClick = onToggleTorch,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("quick_dock_torch")
+                )
+                QuickActionDockTile(
+                    icon = if (telemetry.ringing) Icons.Rounded.NotificationsOff else Icons.Rounded.NotificationsActive,
+                    label = if (telemetry.ringing) "Stop" else "Alarm",
+                    active = telemetry.ringing,
+                    accentColor = CrimsonAlert,
+                    onClick = onToggleAlarm,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("quick_dock_alarm")
+                )
+                QuickActionDockTile(
+                    icon = Icons.Rounded.LocationOn,
+                    label = "Locate",
+                    accentColor = EmeraldSignal,
+                    onClick = onLocate,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("quick_dock_locate")
+                )
+                QuickActionDockTile(
+                    icon = Icons.Rounded.Lock,
+                    label = "Lock",
+                    accentColor = MaterialTheme.colorScheme.primary,
+                    onClick = onLockScreen,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("quick_dock_lock")
+                )
+            }
+
             val context = LocalContext.current
             var hasNotifPerm by remember {
                 mutableStateOf(
@@ -827,7 +956,9 @@ private fun TargetTelemetryCard(
             if (isReconnecting) {
                 OutlinedButton(
                     onClick = onForceReconnect,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                 ) {
                     Icon(Icons.Rounded.Autorenew, contentDescription = null)
                     Spacer(modifier = Modifier.size(8.dp))
@@ -1515,13 +1646,13 @@ private fun CameraAndShellDeck(
                     .fillMaxWidth()
                     .heightIn(min = 72.dp, max = 180.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF06090F))
+                    .background(TerminalSurfaceDark)
                     .padding(10.dp)
             ) {
                 Text(
                     text = liveState.shellOutput,
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = Color(0xFFA5F3FC)
+                    color = TerminalTextCyan
                 )
             }
         }

@@ -448,6 +448,20 @@ class RemoteTargetService : Service() {
                     refreshSmartPowerReceiver()
                 }
             }
+            ACTION_FORCE_RECONNECT -> {
+                serviceScope.launch {
+                    initializeTargetMqtt(fromBoot)
+                    if (mqttClient.linkStatus.value.phase == MqttConnectionPhase.CONNECTED) {
+                        publishOnlineAndTelemetry()
+                        appendEvent(
+                            ConnectionEventType.TARGET_ONLINE,
+                            "Synced ONLINE presence & telemetry on $activeDeviceId"
+                        )
+                    } else {
+                        mqttClient.triggerImmediateReconnect()
+                    }
+                }
+            }
             ACTION_SEND_DROP -> {
                 val dropName = intent.getStringExtra(EXTRA_DROP_NAME).orEmpty()
                 val dropMime = intent.getStringExtra(EXTRA_DROP_MIME).orEmpty()
@@ -535,7 +549,6 @@ class RemoteTargetService : Service() {
         activeSecretPin = identity.secretPin
         activeDisplayName = identity.displayName
         activeBrokerUrl = targetBroker
-        mqttClient.setBrokerUrl(targetBroker)
         if (snap.bootRecoveryPending) {
             store.setBootRecoveryPending(false)
         }
@@ -576,6 +589,7 @@ class RemoteTargetService : Service() {
                     qos = 1,
                     retain = true
                 ),
+                brokerUrl = targetBroker,
                 onConnected = { sessionPresent ->
                     publishOnlineAndTelemetry()
                     appendEvent(
@@ -654,7 +668,19 @@ class RemoteTargetService : Service() {
         }
 
         if (!CryptoAuth.isTimestampFresh(ts)) {
-            val expiredMsg = "Rejected expired or replayed command"
+            val skewMin = kotlin.math.abs(System.currentTimeMillis() - ts) / 60_000L
+            val expiredMsg = "Clock skew (${skewMin}m) or expired command — check Date & Time on both phones"
+            val firstSeen = synchronized(commandDedupLock) { processedCommandIds.add(cmdId) }
+            if (firstSeen) {
+                val failAck = PulseTopics.buildSignedAckJson(
+                    commandId = cmdId,
+                    action = action,
+                    status = CommandStatus.FAILED,
+                    message = expiredMsg,
+                    secretPin = activeSecretPin
+                )
+                mqttClient.publish(PulseTopics.ack(activeDeviceId), failAck, qos = 1, retain = false)
+            }
             appendCommand(CommandRecord(cmdId, action, payload, CommandStatus.FAILED, expiredMsg))
             appendEvent(ConnectionEventType.COMMAND_FAILED, expiredMsg)
             return
@@ -1402,6 +1428,7 @@ class RemoteTargetService : Service() {
         private const val EXTRA_FROM_BOOT = "extra_from_boot"
         private const val ACTION_SYNC_INTRUDER = "com.example.action.SYNC_INTRUDER"
         private const val ACTION_SYNC_RULES = "com.example.action.SYNC_RULES"
+        private const val ACTION_FORCE_RECONNECT = "com.example.action.FORCE_RECONNECT"
         private const val ACTION_SEND_DROP = "com.example.action.SEND_DROP"
         private const val EXTRA_DROP_NAME = "extra_drop_name"
         private const val EXTRA_DROP_MIME = "extra_drop_mime"
@@ -1465,6 +1492,12 @@ class RemoteTargetService : Service() {
         fun createSyncRulesIntent(context: Context): Intent {
             return Intent(context, RemoteTargetService::class.java).apply {
                 action = ACTION_SYNC_RULES
+            }
+        }
+
+        fun createForceReconnectIntent(context: Context): Intent {
+            return Intent(context, RemoteTargetService::class.java).apply {
+                action = ACTION_FORCE_RECONNECT
             }
         }
 

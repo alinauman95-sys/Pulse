@@ -293,6 +293,56 @@
       justify-content: space-between;
       gap: 8px;
     }
+    .card {
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+      transition: border-color 0.16s ease;
+    }
+    button:hover:not(:disabled) {
+      border-color: rgba(34, 211, 238, 0.55);
+    }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--cyan);
+      outline-offset: 2px;
+    }
+    .cat-strip {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding: 2px 2px 12px;
+      margin-bottom: 6px;
+      scrollbar-width: none;
+    }
+    .cat-strip::-webkit-scrollbar { display: none; }
+    .cat-pill {
+      flex: 0 0 auto;
+      min-height: 48px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      background: var(--surface);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .cat-pill.active {
+      background: rgba(34, 211, 238, 0.18);
+      color: var(--cyan);
+      border-color: var(--cyan);
+    }
+    .quick-dock {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    .quick-dock button {
+      min-height: 48px;
+      padding: 8px 6px;
+      font-size: 12px;
+      border-radius: 12px;
+    }
   </style>
 </head>
 <body>
@@ -350,6 +400,12 @@
         <span id="vitalsBadge" class="chip hidden">Vitals --</span>
       </div>
       <div id="brokerDetail" class="muted mono">Broker: wss://broker.hivemq.com:8884/mqtt</div>
+      <div class="quick-dock">
+        <button id="quickTorchBtn" type="button">Flash</button>
+        <button id="quickAlarmBtn" type="button">Alarm</button>
+        <button id="quickLocateBtn" type="button">Locate</button>
+        <button id="quickLockBtn" class="warn" type="button">Lock</button>
+      </div>
     </section>
 
     <div id="telemetryAlertBanner" class="alert-banner hidden">
@@ -357,8 +413,16 @@
       <button id="dismissTelemetryAlertBtn" class="small danger" type="button">Dismiss</button>
     </div>
 
+    <nav id="categoryStrip" class="cat-strip" aria-label="Dashboard sections">
+      <button class="cat-pill active" data-cat-filter="all" type="button">All</button>
+      <button class="cat-pill" data-cat-filter="display" type="button">Display &amp; Remote</button>
+      <button class="cat-pill" data-cat-filter="camera" type="button">Camera &amp; Guard</button>
+      <button class="cat-pill" data-cat-filter="security" type="button">Security &amp; Drops</button>
+      <button class="cat-pill" data-cat-filter="automation" type="button">Automation &amp; Logs</button>
+    </nav>
+
     <!-- Multi-Device Fleet Grid & Batch Commands -->
-    <section class="card">
+    <section class="card" data-cat="overview">
       <div class="card-title">
         <span>Multi-Device Fleet Grid</span>
         <span id="fleetCountBadge" class="chip cyan">0 / 0 Online</span>
@@ -373,7 +437,7 @@
     </section>
 
     <!-- Live Telemetry & Thermal Trends Chart -->
-    <section class="card">
+    <section class="card" data-cat="automation">
       <div class="card-title">
         <span>Telemetry &amp; Thermal Trends</span>
         <span id="chartSampleBadge" class="chip">0 samples</span>
@@ -393,7 +457,7 @@
     </section>
 
     <!-- Remote Display & Interactive Touch Control -->
-    <section class="card">
+    <section class="card" data-cat="display">
       <div class="card-title">
         <span>Remote Display &amp; Touch</span>
         <div class="row" style="gap:6px;">
@@ -446,7 +510,7 @@
     </section>
 
     <!-- Quick & Custom Macros -->
-    <section class="card">
+    <section class="card" data-cat="automation">
       <div class="card-title">
         <span>Quick &amp; Custom Macros</span>
         <div class="row" style="gap:6px;">
@@ -459,7 +523,7 @@
     </section>
 
     <!-- Smart "If -> Then" Automation Rules -->
-    <section class="card">
+    <section class="card" data-cat="automation">
       <div class="card-title">
         <span>Smart &ldquo;If &rarr; Then&rdquo; Rules</span>
         <button id="syncRulesBtn" class="small active" type="button">Sync Rules</button>
@@ -493,7 +557,7 @@
     </section>
 
     <!-- Geofence & Distance Alert -->
-    <section class="card">
+    <section class="card" data-cat="security">
       <div class="card-title">
         <span>Geofence &amp; Distance Alert</span>
         <button id="geofenceToggleBtn" class="small" type="button">Zone: OFF</button>
@@ -510,7 +574,7 @@
     </section>
 
     <!-- Security Guard Mode -->
-    <section class="card">
+    <section class="card" data-cat="camera">
       <div class="card-title">
         <span>Security Guard Mode</span>
         <span id="guardStatusBadge" class="chip">STANDBY</span>
@@ -535,7 +599,7 @@
     </section>
 
     <!-- Anti-Theft Intruder & Charger Watch -->
-    <section class="card">
+    <section class="card" data-cat="security">
       <div class="card-title">
         <span>Anti-Theft &amp; Charger Watch</span>
         <span id="intruderStatusBadge" class="chip">STANDBY</span>
@@ -558,7 +622,7 @@
     </section>
 
     <!-- Mirrored Notifications & OTP -->
-    <section class="card">
+    <section class="card" data-cat="security">
       <div class="card-title">
         <span>Mirrored Notifications</span>
         <button id="clearNotifsBtn" class="small hidden" type="button">Clear</button>
@@ -569,7 +633,7 @@
     </section>
 
     <!-- Hardware Controls -->
-    <section class="card">
+    <section class="card" data-cat="display">
       <div class="card-title">
         <span>Hardware Controls</span>
         <span id="volumeLabel" class="chip cyan">Vol 50%</span>
@@ -599,7 +663,7 @@
     </section>
 
     <!-- Media, TTS, Clipboard, URL -->
-    <section class="card">
+    <section class="card" data-cat="display">
       <div class="card-title"><span>Actions, TTS, Clipboard &amp; Links</span></div>
       <div class="grid-3" style="margin-bottom:10px;">
         <button id="mediaPrevBtn" type="button">Prev</button>
@@ -622,7 +686,7 @@
     </section>
 
     <!-- Remote App Launcher -->
-    <section class="card">
+    <section class="card" data-cat="display">
       <div class="card-title">
         <span>Remote App Launcher</span>
         <button id="fetchAppsBtn" class="small" type="button">Refresh Apps</button>
@@ -634,7 +698,7 @@
     </section>
 
     <!-- 2-Way Encrypted File & Note Drop -->
-    <section class="card">
+    <section class="card" data-cat="security">
       <div class="card-title">
         <span>Encrypted File &amp; Note Drop</span>
         <span class="chip cyan">AES-256-GCM</span>
@@ -653,7 +717,7 @@
     </section>
 
     <!-- Phone Call & SMS -->
-    <section class="card">
+    <section class="card" data-cat="display">
       <div class="card-title"><span>Phone Call &amp; SMS</span></div>
       <div style="display:flex;flex-direction:column;gap:8px;">
         <input id="phoneNumberInput" type="tel" placeholder="Phone number (e.g. +15551234567)" />
@@ -666,7 +730,7 @@
     </section>
 
     <!-- Live Camera & Audio Stream -->
-    <section class="card">
+    <section class="card" data-cat="camera">
       <div class="card-title">
         <span>Live Camera &amp; Audio</span>
         <div class="row" style="gap:6px;">
@@ -707,7 +771,7 @@
     </section>
 
     <!-- Termux / Shell Executor -->
-    <section class="card">
+    <section class="card" data-cat="camera">
       <div class="card-title">
         <span>Termux / Shell Executor</span>
         <button id="clearShellBtn" class="small" type="button">Clear</button>
@@ -726,7 +790,7 @@
     </section>
 
     <!-- Command Ack Log -->
-    <section class="card">
+    <section class="card" data-cat="automation">
       <div class="card-title"><span>Live MQTT Ack &amp; Event Log</span></div>
       <div id="eventLog" class="terminal" style="max-height:160px;color:#cbd5e1;">Waiting for MQTT telemetry...</div>
     </section>
@@ -742,7 +806,12 @@
     </div>
     <div id="savedDevicesList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;"></div>
     <div style="border-top:1px solid var(--border);padding-top:12px;margin-bottom:12px;">
-      <div class="muted" style="margin-bottom:6px;">Private MQTT WSS Broker (Optional)</div>
+      <div class="muted" style="margin-bottom:6px;">MQTT WSS Broker &amp; 1-Tap Public Fallbacks</div>
+      <div class="chips" style="margin-bottom:8px;">
+        <button class="small broker-preset-btn" type="button" data-broker="wss://broker.hivemq.com:8884/mqtt">HiveMQ :8884</button>
+        <button class="small broker-preset-btn" type="button" data-broker="wss://broker.emqx.io:8084/mqtt">EMQX :8084</button>
+        <button class="small broker-preset-btn" type="button" data-broker="wss://test.mosquitto.org:8081/mqtt">Mosquitto :8081</button>
+      </div>
       <input id="customBrokerInput" placeholder="wss://broker.hivemq.com:8884/mqtt" style="margin-bottom:8px;" />
       <div class="grid-2">
         <button id="saveBrokerBtn" class="small active" type="button">Save Broker</button>
@@ -874,7 +943,7 @@
       this.url = url;
       this.clientId = opts.clientId;
       this.clean = Boolean(opts.clean);
-      this.keepaliveSec = Number(opts.keepalive || 30);
+      this.keepaliveSec = Number(opts.keepalive || 20);
       this.reconnectPeriod = Number(opts.reconnectPeriod || 3000);
       this.handlers = new Map();
       this.ws = null;
@@ -884,6 +953,9 @@
       this.rxBuf = new Uint8Array(0);
       this.pingTimer = null;
       this.reconnectTimer = null;
+      this.connectTimer = null;
+      this.pendingPublishes = [];
+      this.lastErrorReason = "";
       this.enc = new TextEncoder();
       this.dec = new TextDecoder();
       this._openSocket();
@@ -975,8 +1047,14 @@
     }
 
     publish(topic, message, opts) {
-      if (!this.connected) return false;
       const qos = Number(opts?.qos ?? 0) & 0x03;
+      if (!this.connected) {
+        if (qos > 0) {
+          if (this.pendingPublishes.length >= 20) this.pendingPublishes.shift();
+          this.pendingPublishes.push({ topic, message, opts });
+        }
+        return false;
+      }
       const retain = opts?.retain ? 1 : 0;
       const header = 0x30 | (qos << 1) | retain;
       const tBytes = this._encodeStr(topic);
@@ -992,21 +1070,45 @@
       return this._sendRaw(this._concat([new Uint8Array([header]), rem, body]));
     }
 
+    _detachSocket(socket) {
+      if (!socket) return;
+      try {
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onclose = null;
+        socket.onerror = null;
+        socket.close();
+      } catch (_) {}
+    }
+
     _openSocket() {
       if (this.ended) return;
       clearTimeout(this.reconnectTimer);
+      clearTimeout(this.connectTimer);
       clearInterval(this.pingTimer);
+      this._detachSocket(this.ws);
+      this.ws = null;
       this.connected = false;
       this.rxBuf = new Uint8Array(0);
       let ws;
       try {
         ws = new WebSocket(this.url, "mqtt");
       } catch (_) {
+        this.lastErrorReason = "Invalid broker URL";
         this._scheduleReconnect();
         return;
       }
       ws.binaryType = "arraybuffer";
       this.ws = ws;
+
+      this.connectTimer = setTimeout(() => {
+        if (this.ws === ws && !this.connected && !this.ended) {
+          this.lastErrorReason = "Broker timeout (10s)";
+          this._detachSocket(ws);
+          this.ws = null;
+          this._scheduleReconnect();
+        }
+      }, 10000);
 
       ws.onopen = () => {
         if (this.ws !== ws || this.ended) return;
@@ -1024,11 +1126,15 @@
         this._drainRx();
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (this.ws !== ws) return;
         const wasConn = this.connected;
         this.connected = false;
         clearInterval(this.pingTimer);
+        clearTimeout(this.connectTimer);
+        if (!this.lastErrorReason && ev && ev.code && ev.code !== 1000) {
+          this.lastErrorReason = `Closed (${ev.code})`;
+        }
         if (!this.ended) {
           if (wasConn) this._emit("offline");
           this._scheduleReconnect();
@@ -1037,6 +1143,7 @@
 
       ws.onerror = () => {
         if (this.ws !== ws || this.ended) return;
+        this.lastErrorReason = "TLS / network blocked";
         try { ws.close(); } catch (_) {}
       };
     }
@@ -1044,7 +1151,8 @@
     _scheduleReconnect() {
       if (this.ended) return;
       clearTimeout(this.reconnectTimer);
-      this._emit("reconnect");
+      clearTimeout(this.connectTimer);
+      this._emit("reconnect", this.lastErrorReason);
       this.reconnectTimer = setTimeout(() => this._openSocket(), this.reconnectPeriod);
     }
 
@@ -1074,16 +1182,24 @@
         const type = b0 & 0xf0;
 
         if (type === 0x20 && body.length >= 2) {
+          clearTimeout(this.connectTimer);
           const sessionPresent = (body[0] & 0x01) !== 0;
           const rc = body[1];
           if (rc === 0) {
             this.connected = true;
+            this.lastErrorReason = "";
             this._emit("connect", { sessionPresent });
+            const queued = this.pendingPublishes.splice(0, this.pendingPublishes.length);
+            for (const q of queued) {
+              this.publish(q.topic, q.message, q.opts);
+            }
           } else {
+            this.lastErrorReason = `Broker rejected (rc=${rc})`;
             try { this.ws?.close(); } catch (_) {}
           }
         } else if (type === 0x30 && body.length >= 2) {
           const qos = (b0 >> 1) & 0x03;
+          const retained = (b0 & 0x01) !== 0;
           const tLen = (body[0] << 8) | body[1];
           let pos = 2 + tLen;
           if (pos > body.length) continue;
@@ -1097,23 +1213,25 @@
             }
           }
           const payload = body.slice(pos);
-          this._emit("message", topic, payload);
+          this._emit("message", topic, payload, retained);
         }
       }
     }
 
     reconnect() {
       if (this.ended) return;
-      try { this.ws?.close(); } catch (_) {}
+      this.lastErrorReason = "";
       this._openSocket();
     }
 
     end() {
       this.ended = true;
       this.connected = false;
+      this.pendingPublishes = [];
       clearInterval(this.pingTimer);
       clearTimeout(this.reconnectTimer);
-      try { this.ws?.close(); } catch (_) {}
+      clearTimeout(this.connectTimer);
+      this._detachSocket(this.ws);
       this.ws = null;
     }
   }
@@ -1303,6 +1421,36 @@
     return String(raw || "").trim().replace(/[^A-Za-z0-9_\-]/g, "").slice(0, 48);
   }
 
+  const PKG_NAME_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/;
+  function isValidPackageName(pkg) {
+    return typeof pkg === "string" && pkg.length >= 3 && pkg.length <= 120 && PKG_NAME_RE.test(pkg);
+  }
+
+  function sanitizeDropMime(raw) {
+    const base = String(raw || "").split(";")[0].trim().toLowerCase().slice(0, 80);
+    if (!base || !base.includes("/")) return "application/octet-stream";
+    if (
+      base === "text/html" ||
+      base === "application/xhtml+xml" ||
+      base === "application/javascript" ||
+      base === "text/javascript" ||
+      base === "image/svg+xml"
+    ) {
+      return "text/plain";
+    }
+    if (
+      base === "application/vnd.android.package-archive" ||
+      base === "application/x-msdownload" ||
+      base === "application/x-sh" ||
+      base === "application/x-shellscript" ||
+      base === "application/x-executable" ||
+      base === "application/java-archive"
+    ) {
+      return "application/octet-stream";
+    }
+    return base;
+  }
+
   function recordInboundNonce(key) {
     if (!key || state.seenMsgIds.has(key)) return false;
     state.seenMsgIds.add(key);
@@ -1447,14 +1595,16 @@
       const id = sanitizeDeviceId(u.searchParams.get("id") || "");
       const pin = (u.searchParams.get("pin") || "").trim();
       const name = (u.searchParams.get("name") || id).trim().slice(0, 48) || id;
-      if (id.length >= 4 && pin.length >= 8) return { deviceId: id, secretPin: pin, displayName: name };
+      const brokerUrl = normalizeWssBrokerUrl(u.searchParams.get("broker") || "") || "";
+      if (id.length >= 4 && pin.length >= 8) return { deviceId: id, secretPin: pin, displayName: name, brokerUrl };
     }
     if (txt.startsWith("{")) {
       const obj = JSON.parse(txt);
       const id = sanitizeDeviceId(obj.deviceId || obj.id || "");
       const pin = String(obj.secretPin || obj.pin || "").trim();
       const name = String(obj.displayName || obj.name || id).trim().slice(0, 48) || id;
-      if (id.length >= 4 && pin.length >= 8) return { deviceId: id, secretPin: pin, displayName: name };
+      const brokerUrl = normalizeWssBrokerUrl(obj.broker || obj.brokerUrl || "") || "";
+      if (id.length >= 4 && pin.length >= 8) return { deviceId: id, secretPin: pin, displayName: name, brokerUrl };
     }
     return null;
   }
@@ -1580,7 +1730,7 @@
     const client = new PulseMqttClient(state.brokerUrl, {
       clientId: state.clientId,
       clean: false,
-      keepalive: 30,
+      keepalive: 20,
       reconnectPeriod: 3000
     });
     state.mqttClient = client;
@@ -1606,8 +1756,10 @@
       drawTelemetryChart();
     });
 
-    client.on("reconnect", () => {
-      el("brokerDetail").textContent = `Reconnecting every 3s to ${state.brokerUrl}...`;
+    client.on("reconnect", (reason) => {
+      el("brokerDetail").textContent = reason
+        ? `Reconnecting every 3s (${reason}) • ${state.brokerUrl}`
+        : `Reconnecting every 3s to ${state.brokerUrl}...`;
       refreshStatusBadges();
     });
 
@@ -1617,7 +1769,7 @@
     });
 
     const textDecoder = new TextDecoder();
-    client.on("message", async (topic, payloadBuf) => {
+    client.on("message", async (topic, payloadBuf, retained) => {
       const current = getActiveDevice();
       if (!current) return;
       const targetDev = state.devices.find((d) => topic.indexOf(`pulselink/v1/${d.deviceId}/`) === 0);
@@ -1694,12 +1846,13 @@
         const batPct = Math.max(0, Math.min(100, Number(data.batteryPct ?? 100)));
         const tempC = batteryTempTenthsC / 10.0;
         const prevFleet = state.fleetStatus[targetDev.deviceId] || {};
+        const keepFleetOffline = Boolean(retained) && !prevFleet.online && (prevFleet.presenceSource === "LWT" || prevFleet.presenceSource === "STOPPED");
         state.fleetStatus[targetDev.deviceId] = {
           ...prevFleet,
           deviceId: targetDev.deviceId,
           displayName: displayName || prevFleet.displayName || targetDev.displayName,
-          online: true,
-          presenceSource: "HEARTBEAT",
+          online: keepFleetOffline ? false : true,
+          presenceSource: keepFleetOffline ? (prevFleet.presenceSource || "LWT") : "HEARTBEAT",
           batteryPct: batPct,
           charging: Boolean(data.charging),
           tempC,
@@ -1707,7 +1860,7 @@
           network: data.network || "WIFI",
           torchOn: Boolean(data.torchOn),
           ringing: Boolean(data.ringing),
-          lastSeenMs: Date.now()
+          lastSeenMs: keepFleetOffline ? (prevFleet.lastSeenMs || 0) : Date.now()
         };
         const hist = state.telemetryHistory[targetDev.deviceId] || [];
         hist.push({ ts: Date.now(), batteryPct: batPct, tempC, ramFreePct });
@@ -1730,8 +1883,12 @@
           ramFreePct,
           batteryTempTenthsC
         };
-        state.presenceOnline = true;
-        state.lastHeartbeatMs = Date.now();
+        const keepActiveOffline = Boolean(retained) && !state.presenceOnline && (state.presenceSource === "LWT" || state.presenceSource === "STOPPED");
+        if (!keepActiveOffline) {
+          state.presenceOnline = true;
+          state.presenceSource = "HEARTBEAT";
+          state.lastHeartbeatMs = Date.now();
+        }
         if (displayName) el("targetTitle").textContent = displayName;
         evaluateTelemetryAlert(batPct, tempC);
         drawTelemetryChart();
@@ -1923,7 +2080,7 @@
           state.remoteApps = data.apps.slice(0, 80).map((a) => ({
             label: String(a?.label || a?.pkg || "App").slice(0, 48),
             pkg: String(a?.pkg || "").trim().slice(0, 120)
-          })).filter((a) => a.pkg.length >= 3);
+          })).filter((a) => isValidPackageName(a.pkg));
           renderRemoteApps();
           appendLog(`Synced ${state.remoteApps.length} launcher app(s)`);
         } else if (data.kind === "FILE_DROP" && typeof data.envelope === "string") {
@@ -1932,7 +2089,7 @@
             if (plainBytes.length > 0 && plainBytes.length <= 260000) {
               const isNote = Boolean(data.isNote);
               const name = String(data.name || "drop.bin").replace(/[^A-Za-z0-9._\- ]/g, "_").slice(0, 80) || "drop.bin";
-              const mime = String(data.mime || "application/octet-stream").slice(0, 80);
+              const mime = sanitizeDropMime(data.mime);
               const noteText = isNote ? new TextDecoder().decode(plainBytes).slice(0, 8000) : null;
               state.dropEntries = [{
                 id: mediaId,
@@ -2071,6 +2228,17 @@
     const alarmBtn = el("alarmBtn");
     alarmBtn.textContent = t.ringing ? "Stop Alarm" : "Loud Find Alarm";
 
+    const qTorch = el("quickTorchBtn");
+    if (qTorch) {
+      qTorch.textContent = t.torchOn ? "Flash ON" : "Flash";
+      qTorch.className = t.torchOn ? "warn" : "";
+    }
+    const qAlarm = el("quickAlarmBtn");
+    if (qAlarm) {
+      qAlarm.textContent = t.ringing ? "Stop" : "Alarm";
+      qAlarm.className = t.ringing ? "danger" : "";
+    }
+
     el("modeNormalBtn").className = t.ringerMode === "NORMAL" ? "active" : "";
     el("modeVibrateBtn").className = t.ringerMode === "VIBRATE" ? "active" : "";
     el("modeSilentBtn").className = t.ringerMode === "SILENT" ? "active" : "";
@@ -2091,9 +2259,9 @@
     const safePayload = String(payload ?? "");
     const sig = await hmacSha256Hex(active.secretPin, `${id}|${action}|${safePayload}|${ts}`);
     const body = JSON.stringify({ id, action, payload: safePayload, ts, sig });
-    state.mqttClient.publish(`pulselink/v1/${active.deviceId}/cmd`, body, { qos: 1, retain: false });
-    appendLog(`Sent -> ${action}`);
-    showToast(`Sent: ${action}`);
+    const sentNow = state.mqttClient.publish(`pulselink/v1/${active.deviceId}/cmd`, body, { qos: 1, retain: false });
+    appendLog(sentNow ? `Sent -> ${action}` : `Queued (reconnecting) -> ${action}`);
+    showToast(sentNow ? `Sent: ${action}` : `Queued (reconnecting): ${action}`);
   }
 
   function renderSavedDevicesModal() {
@@ -2189,7 +2357,7 @@
                 const parsed = parseQrText(c.rawValue);
                 if (parsed) {
                   stopQrScanner();
-                  savePairedDevice(parsed.deviceId, parsed.secretPin, parsed.displayName);
+                  savePairedDevice(parsed.deviceId, parsed.secretPin, parsed.displayName, parsed.brokerUrl);
                   return;
                 }
               }
@@ -2204,7 +2372,7 @@
     }
   }
 
-  function savePairedDevice(deviceId, secretPin, displayName) {
+  function savePairedDevice(deviceId, secretPin, displayName, brokerUrl = "") {
     const id = sanitizeDeviceId(deviceId);
     const pin = String(secretPin || "").trim();
     const name = (String(displayName || id)).trim().slice(0, 48) || id;
@@ -2212,11 +2380,16 @@
       showToast("Device_ID (4+ valid chars) and Secret_PIN (8+ chars) required");
       return;
     }
+    const normalizedQrBroker = normalizeWssBrokerUrl(brokerUrl);
+    if (normalizedQrBroker && normalizedQrBroker !== state.brokerUrl) {
+      localStorage.setItem(BROKER_KEY, normalizedQrBroker);
+      state.brokerUrl = normalizedQrBroker;
+    }
     state.devices = state.devices.filter((d) => d.deviceId !== id);
     state.devices.unshift({ deviceId: id, secretPin: pin, displayName: name });
     state.activeId = id;
     persistStorage();
-    showToast("Saved permanently for auto-login");
+    showToast(normalizedQrBroker ? "Saved & synced broker from QR" : "Saved permanently for auto-login");
     renderView();
   }
 
@@ -2232,6 +2405,22 @@
     el("customBrokerInput").value = state.brokerUrl === DEFAULT_BROKER_URL ? "" : state.brokerUrl;
     el("devicesModal").classList.remove("hidden");
   };
+  document.querySelectorAll(".broker-preset-btn").forEach((btn) => {
+    btn.onclick = () => {
+      const preset = normalizeWssBrokerUrl(btn.dataset.broker || "");
+      if (!preset) return;
+      el("customBrokerInput").value = preset === DEFAULT_BROKER_URL ? "" : preset;
+      if (preset === DEFAULT_BROKER_URL) {
+        localStorage.removeItem(BROKER_KEY);
+      } else {
+        localStorage.setItem(BROKER_KEY, preset);
+      }
+      state.brokerUrl = preset;
+      el("devicesModal").classList.add("hidden");
+      showToast(`Switched broker: ${btn.textContent}`);
+      renderView();
+    };
+  });
   el("saveBrokerBtn").onclick = () => {
     const raw = el("customBrokerInput").value.trim();
     if (!raw) {
@@ -2280,6 +2469,24 @@
   }
 
   el("pingBtn").onclick = () => sendCommand("PING");
+  el("quickTorchBtn").onclick = () => sendCommand(state.telemetry.torchOn ? "TORCH_OFF" : "TORCH_ON");
+  el("quickAlarmBtn").onclick = () => sendCommand(state.telemetry.ringing ? "FIND_RING_STOP" : "FIND_RING_START");
+  el("quickLocateBtn").onclick = () => sendCommand("LOCATE_PING");
+  el("quickLockBtn").onclick = () => {
+    if (confirmHighRiskAction("Lock Target Screen", "Lock the Target phone screen remotely?")) {
+      sendCommand("NAV_LOCK");
+    }
+  };
+  document.querySelectorAll(".cat-pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      const cat = pill.getAttribute("data-cat-filter") || "all";
+      document.querySelectorAll(".cat-pill").forEach((p) => p.classList.toggle("active", p === pill));
+      document.querySelectorAll("#dashboardView > section.card[data-cat]").forEach((card) => {
+        const c = card.getAttribute("data-cat");
+        card.style.display = (cat === "all" || c === cat) ? "" : "none";
+      });
+    });
+  });
   el("torchBtn").onclick = () => sendCommand(state.telemetry.torchOn ? "TORCH_OFF" : "TORCH_ON");
   el("alarmBtn").onclick = () => sendCommand(state.telemetry.ringing ? "FIND_RING_STOP" : "FIND_RING_START");
   el("volDownBtn").onclick = () => sendCommand("VOLUME_DOWN");
@@ -3034,7 +3241,7 @@
       const parsed = parseQrText(el("qrPasteInput").value);
       if (!parsed) return showToast("Unrecognized pulselink://pair URI");
       stopQrScanner();
-      savePairedDevice(parsed.deviceId, parsed.secretPin, parsed.displayName);
+      savePairedDevice(parsed.deviceId, parsed.secretPin, parsed.displayName, parsed.brokerUrl);
     } catch (_) {
       showToast("Unrecognized pulselink://pair URI");
     }
@@ -3056,12 +3263,14 @@
   };
   el("backupDownloadBtn").onclick = () => {
     if (!state.lastBackupBundle) return;
+    const url = URL.createObjectURL(new Blob([state.lastBackupBundle], { type: "text/plain" }));
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([state.lastBackupBundle], { type: "text/plain" }));
+    a.href = url;
     a.download = `pulselink-backup-${Date.now()}.txt`;
     document.body.appendChild(a);
     a.click();
     a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
   };
   el("backupImportBtn").onclick = async () => {
     try {
@@ -3339,12 +3548,15 @@
         saveBtn.type = "button";
         saveBtn.textContent = `Save Decrypted ${d.name}`;
         saveBtn.onclick = () => {
+          const safeMime = sanitizeDropMime(d.mime);
+          const url = URL.createObjectURL(new Blob([d.bytes], { type: safeMime }));
           const a = document.createElement("a");
-          a.href = URL.createObjectURL(new Blob([d.bytes], { type: d.mime || "application/octet-stream" }));
+          a.href = url;
           a.download = d.name;
           document.body.appendChild(a);
           a.click();
           a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1500);
         };
         card.appendChild(saveBtn);
       }
@@ -3399,9 +3611,10 @@
       const bytes = new Uint8Array(await file.arrayBuffer());
       const envelope = await encryptPinGcm(bytes, active.secretPin);
       const cleanName = String(file.name || "drop.bin").replace(/[^A-Za-z0-9._\- ]/g, "_").slice(0, 80) || "drop.bin";
+      const safeMime = sanitizeDropMime(file.type);
       await sendCommand("FILE_DROP", JSON.stringify({
         name: cleanName,
-        mime: file.type || "application/octet-stream",
+        mime: safeMime,
         isNote: false,
         size: bytes.length,
         envelope
@@ -3409,7 +3622,7 @@
       state.dropEntries = [{
         id: randomId("drop_"),
         name: cleanName,
-        mime: file.type || "application/octet-stream",
+        mime: safeMime,
         isNote: false,
         textContent: null,
         bytes: null,
@@ -3572,7 +3785,11 @@
   el("screenNavShadeBtn").onclick = () => sendCommand("NAV_NOTIFICATIONS");
   el("screenScrollDownBtn").onclick = () => sendCommand("SCREEN_SWIPE", JSON.stringify({ x1: 0.5, y1: 0.72, x2: 0.5, y2: 0.28, durationMs: 280 }));
   el("screenScrollUpBtn").onclick = () => sendCommand("SCREEN_SWIPE", JSON.stringify({ x1: 0.5, y1: 0.30, x2: 0.5, y2: 0.75, durationMs: 280 }));
-  el("screenWakeBtn").onclick = () => sendCommand("WAKE_SCREEN");
+  el("screenWakeBtn").onclick = () => {
+    if (confirmHighRiskAction("Wake / Unlock Target Screen", "Wakes screen and requests device unlock.")) {
+      sendCommand("WAKE_SCREEN");
+    }
+  };
   el("screenLockBtn").onclick = () => {
     if (confirmHighRiskAction("Lock Target Screen", "Lock the Target phone screen remotely?")) {
       sendCommand("NAV_LOCK");
@@ -4006,6 +4223,12 @@
   refreshScreenDisplayUi();
   renderLocationAndGeofence(getActiveDevice()?.displayName || "Target");
   syncGeofenceAutoPollTimer();
+  window.addEventListener("online", () => {
+    if (state.mqttClient && !state.mqttClient.connected) {
+      state.mqttClient.reconnect();
+    }
+  });
+
   renderView();
   drawTelemetryChart();
 })();

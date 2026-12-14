@@ -6,7 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -168,7 +168,7 @@ fun SavedDevicesManagerDialog(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("pair_second_phone_button")
                 ) {
                     Icon(Icons.Rounded.AddLink, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -187,7 +187,7 @@ fun SavedDevicesManagerDialog(
                         },
                         modifier = Modifier
                             .weight(1f)
-                            .height(48.dp)
+                            .heightIn(min = 48.dp)
                     ) {
                         Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.size(6.dp))
@@ -200,7 +200,7 @@ fun SavedDevicesManagerDialog(
                         },
                         modifier = Modifier
                             .weight(1f)
-                            .height(48.dp)
+                            .heightIn(min = 48.dp)
                     ) {
                         Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.size(6.dp))
@@ -215,7 +215,7 @@ fun SavedDevicesManagerDialog(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("btn_open_encrypted_backup")
                 ) {
                     Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -233,7 +233,7 @@ fun SavedDevicesManagerDialog(
                         border = BorderStroke(1.dp, CrimsonAlert.copy(alpha = 0.6f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(48.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("reset_all_pairings_button")
                     ) {
                         Icon(Icons.Rounded.LinkOff, contentDescription = null, modifier = Modifier.size(18.dp))

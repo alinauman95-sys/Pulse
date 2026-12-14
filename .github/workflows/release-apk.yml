@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag when publishing to GitHub Releases (e.g. v2.1.0)"
+        description: "Release tag when publishing to GitHub Releases (e.g. v2.2.0)"
         required: false
-        default: "v2.1.0"
+        default: "v2.2.0"
         type: string
       publish_release:
         description: "Publish APK & Termux/Web assets to GitHub Releases"

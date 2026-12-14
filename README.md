@@ -13,8 +13,8 @@ This repository includes an automated GitHub Actions release workflow at `.githu
 
 ### Option 2: Automatic Release on Version Tag
 ```bash
-git tag v2.1.0
-git push origin v2.1.0
+git tag v2.2.0
+git push origin v2.2.0
 ```
 
 ### Persistent Release Keystore Setup (Recommended for App Updates)
