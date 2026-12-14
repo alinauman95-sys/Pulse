@@ -6,10 +6,9 @@ PulseLink connects a **Controller** (Android APK or standalone `controller.html`
 
 This repository includes an automated GitHub Actions release workflow at `.github/workflows/release-apk.yml`.
 
-### Option 1: One-Click Release in GitHub Actions
-1. Push this project to GitHub (via **Settings -> Push to GitHub** in AI Studio, or `git push`).
-2. Open your repository's **Actions** tab, select **Build & Release Android APK**, and click **Run workflow**.
-3. Wait ~2–3 minutes for the workflow to finish, then download `PulseLink-v<version>-release.apk` from **Releases** (or **Workflow Artifacts**).
+### Option 1: Automatic Release on Push to GitHub
+1. Push this project to GitHub (via **Settings -> Push to GitHub** in AI Studio, or `git push` to `main`/`master`).
+2. GitHub Actions automatically builds, signs, and publishes `PulseLink-v<version>-release.apk` directly to your repository's **Releases** page in ~2–3 minutes (you can also manually re-run via **Actions -> Build & Release Android APK -> Run workflow**).
 
 ### Option 2: Automatic Release on Version Tag
 ```bash
