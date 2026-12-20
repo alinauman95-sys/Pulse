@@ -1,7 +1,9 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -103,6 +105,8 @@ fun TimelineSettingsScreen(
     onUploadCloudVault: (String) -> Unit = {},
     onRestoreCloudVault: (String) -> Unit = {},
     onDeleteCloudVault: () -> Unit = {},
+    onUpdateBrokerConfig: ((primary: String, backups: List<String>, username: String, password: String) -> Boolean)? = null,
+    onExportAuditReport: ((asJson: Boolean) -> Result<Uri>)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -114,6 +118,11 @@ fun TimelineSettingsScreen(
     var passcodeError by remember { mutableStateOf<String?>(null) }
     var customNewPinDraft by remember { mutableStateOf("") }
     var brokerDraft by remember(snapshot.customBrokerUrl) { mutableStateOf(snapshot.customBrokerUrl) }
+    var backupBrokersDraft by remember(snapshot.backupBrokerUrls) {
+        mutableStateOf(snapshot.backupBrokerUrls.joinToString("\n"))
+    }
+    var brokerUserDraft by remember(snapshot.brokerUsername) { mutableStateOf(snapshot.brokerUsername) }
+    var brokerPassDraft by remember(snapshot.brokerPassword) { mutableStateOf(snapshot.brokerPassword) }
     val security = snapshot.controllerSecurity
 
     Box(
@@ -143,7 +152,18 @@ fun TimelineSettingsScreen(
                 ) {
                     Text("MQTT Broker & Auto-Reconnect", style = MaterialTheme.typography.titleLarge)
 
-                    InfoKeyValueRow("Broker", snapshot.effectiveBrokerUrl)
+                    InfoKeyValueRow(
+                        "Active Host",
+                        mqttStatus.activeBrokerUrl.ifBlank { snapshot.effectiveBrokerUrl }
+                    )
+                    InfoKeyValueRow(
+                        "Failover Brokers",
+                        if (snapshot.backupBrokerUrls.isEmpty()) "None" else "${snapshot.backupBrokerUrls.size} configured"
+                    )
+                    InfoKeyValueRow(
+                        "Broker Auth",
+                        if (snapshot.brokerUsername.isBlank()) "Anonymous TLS" else "User: ${snapshot.brokerUsername}"
+                    )
                     InfoKeyValueRow("Session Mode", "clean_session = false (Persistent)")
                     InfoKeyValueRow("Last Will (LWT)", "Retained OFFLINE presence")
                     InfoKeyValueRow("APK Version", "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})")
@@ -193,6 +213,9 @@ fun TimelineSettingsScreen(
                     OutlinedButton(
                         onClick = {
                             brokerDraft = snapshot.customBrokerUrl
+                            backupBrokersDraft = snapshot.backupBrokerUrls.joinToString("\n")
+                            brokerUserDraft = snapshot.brokerUsername
+                            brokerPassDraft = snapshot.brokerPassword
                             showBrokerDialog = true
                         },
                         shape = RoundedCornerShape(14.dp),
@@ -203,7 +226,7 @@ fun TimelineSettingsScreen(
                     ) {
                         Icon(Icons.Rounded.Dns, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.size(8.dp))
-                        Text("Custom WSS Broker URL")
+                        Text("Brokers, Failover & Auth")
                     }
 
                     OutlinedButton(
@@ -364,6 +387,83 @@ fun TimelineSettingsScreen(
                             Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.size(8.dp))
                             Text("Rotate Active Target Secret PIN")
+                        }
+                    }
+
+                    if (onExportAuditReport != null) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                        Text("Redacted Audit Log Export", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = "Exports redacted connection timeline, commands, and telemetry without PINs or passwords.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    onExportAuditReport(false).fold(
+                                        onSuccess = { shareUri ->
+                                            val send = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/csv"
+                                                putExtra(Intent.EXTRA_STREAM, shareUri)
+                                                putExtra(Intent.EXTRA_SUBJECT, "PulseLink Audit Report (CSV)")
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            runCatching {
+                                                context.startActivity(Intent.createChooser(send, "Share Audit CSV"))
+                                            }.onFailure {
+                                                Toast.makeText(context, "Unable to open share sheet", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        onFailure = { err ->
+                                            Toast.makeText(context, err.localizedMessage ?: "Export failed", Toast.LENGTH_SHORT).show()
+                                        }
+                                    )
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("btn_export_audit_csv")
+                            ) {
+                                Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text("Export CSV")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onExportAuditReport(true).fold(
+                                        onSuccess = { shareUri ->
+                                            val send = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/json"
+                                                putExtra(Intent.EXTRA_STREAM, shareUri)
+                                                putExtra(Intent.EXTRA_SUBJECT, "PulseLink Audit Report (JSON)")
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            runCatching {
+                                                context.startActivity(Intent.createChooser(send, "Share Audit JSON"))
+                                            }.onFailure {
+                                                Toast.makeText(context, "Unable to open share sheet", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        onFailure = { err ->
+                                            Toast.makeText(context, err.localizedMessage ?: "Export failed", Toast.LENGTH_SHORT).show()
+                                        }
+                                    )
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("btn_export_audit_json")
+                            ) {
+                                Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text("Export JSON")
+                            }
                         }
                     }
                 }
@@ -553,36 +653,79 @@ fun TimelineSettingsScreen(
     if (showBrokerDialog) {
         AlertDialog(
             onDismissRequest = { showBrokerDialog = false },
-            title = { Text("WSS Broker & Presets") },
+            title = { Text("WSS Brokers, Failover & Auth") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(
-                        text = "Both Controller & Target must use the same broker. If HiveMQ :8884 is blocked on your network, switch both to EMQX or Mosquitto (or re-scan Target's QR).",
+                        text = "Configure primary WSS broker, optional failover backup URLs, and optional MQTT 3.1.1 username/password.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     com.example.data.PairingStore.PUBLIC_BROKER_PRESETS.forEach { (label, url) ->
                         OutlinedButton(
-                            onClick = { brokerDraft = url },
+                            onClick = {
+                                if (brokerDraft.isBlank()) {
+                                    brokerDraft = url
+                                } else if (!brokerDraft.equals(url, ignoreCase = true) && !backupBrokersDraft.contains(url)) {
+                                    backupBrokersDraft = if (backupBrokersDraft.isBlank()) url else "$backupBrokersDraft\n$url"
+                                }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
                         ) {
-                            Text(label, style = MaterialTheme.typography.labelMedium)
+                            Text("Add/Use $label", style = MaterialTheme.typography.labelMedium)
                         }
                     }
                     OutlinedTextField(
                         value = brokerDraft,
                         onValueChange = { brokerDraft = it.take(180) },
-                        label = { Text("wss://broker.example.com:8884/mqtt") },
+                        label = { Text("Primary wss:// URL (blank = HiveMQ)") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("input_custom_broker_url")
                     )
+                    OutlinedTextField(
+                        value = backupBrokersDraft,
+                        onValueChange = { backupBrokersDraft = it.take(400) },
+                        label = { Text("Failover Backup URLs (comma or newline)") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_backup_brokers")
+                    )
+                    OutlinedTextField(
+                        value = brokerUserDraft,
+                        onValueChange = { brokerUserDraft = it.take(80) },
+                        label = { Text("MQTT Username (optional)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_broker_user")
+                    )
+                    OutlinedTextField(
+                        value = brokerPassDraft,
+                        onValueChange = { brokerPassDraft = it.take(120) },
+                        label = { Text("MQTT Password (optional)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_broker_pass")
+                    )
                     TextButton(
                         onClick = {
-                            if (onUpdateCustomBrokerUrl("")) {
+                            val ok = if (onUpdateBrokerConfig != null) {
+                                onUpdateBrokerConfig("", emptyList(), "", "")
+                            } else {
+                                onUpdateCustomBrokerUrl("")
+                            }
+                            if (ok) {
                                 showBrokerDialog = false
                             }
                         },
@@ -597,7 +740,16 @@ fun TimelineSettingsScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        if (onUpdateCustomBrokerUrl(brokerDraft)) {
+                        val backups = backupBrokersDraft
+                            .split(',', '\n', ';')
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                        val ok = if (onUpdateBrokerConfig != null) {
+                            onUpdateBrokerConfig(brokerDraft, backups, brokerUserDraft, brokerPassDraft)
+                        } else {
+                            onUpdateCustomBrokerUrl(brokerDraft)
+                        }
+                        if (ok) {
                             showBrokerDialog = false
                         }
                     },
@@ -605,7 +757,7 @@ fun TimelineSettingsScreen(
                         .heightIn(min = 48.dp)
                         .testTag("btn_save_broker")
                 ) {
-                    Text("Save Broker")
+                    Text("Save Broker Config")
                 }
             },
             dismissButton = {
@@ -688,6 +840,8 @@ private fun TimelineEventRow(event: ConnectionEventRecord) {
         ConnectionEventType.FILE_DROP -> Icons.Rounded.Description to ElectricCyan
         ConnectionEventType.SCREEN_CAST -> Icons.AutoMirrored.Rounded.ScreenShare to ElectricCyan
         ConnectionEventType.AUTOMATION_TRIGGERED -> Icons.Rounded.Bolt to EmeraldSignal
+        ConnectionEventType.ACCESS_DENIED -> Icons.Rounded.Security to CrimsonAlert
+        ConnectionEventType.BROKER_FAILOVER -> Icons.Rounded.Dns to AmberReconnect
     }
 
     Row(

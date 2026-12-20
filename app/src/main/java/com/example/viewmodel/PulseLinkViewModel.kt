@@ -21,6 +21,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.MainActivity
 import com.example.R
+import com.example.data.AuditLogExporter
 import com.example.data.BackupCrypto
 import com.example.data.CloudAuthManager
 import com.example.data.CloudUserProfile
@@ -39,11 +40,17 @@ import com.example.model.ControllerSecurityConfig
 import com.example.model.CustomMacro
 import com.example.model.CustomMacroStep
 import com.example.model.DeviceRole
+import com.example.model.DisplayKioskState
+import com.example.model.DndFilterMode
 import com.example.model.EncryptedDropEntry
 import com.example.model.GeofenceConfig
 import com.example.model.GuardSensitivity
+import com.example.model.GuestAccessConfig
+import com.example.model.IncidentClip
+import com.example.model.IncidentClipFrame
 import com.example.model.IntruderAlertEvent
 import com.example.model.IntruderWatchConfig
+import com.example.model.LanEndpointInfo
 import com.example.model.MirroredNotification
 import com.example.model.MotionAlertEvent
 import com.example.model.MqttConnectionPhase
@@ -54,6 +61,7 @@ import com.example.model.PersistentStoreSnapshot
 import com.example.model.RemoteAction
 import com.example.model.RemoteAppInfo
 import com.example.model.RemoteCapturedPhoto
+import com.example.model.RemoteFileItem
 import com.example.model.RemoteKeyboardKey
 import com.example.model.RemoteLocationFix
 import com.example.model.RemoteScreenFrame
@@ -76,10 +84,12 @@ import com.example.mqtt.MqttWebSocketClient
 import com.example.mqtt.PulseTopics
 import com.example.system.ControllerAudioPlayer
 import com.example.system.ControllerIntercomStreamer
+import com.example.system.LanFileTransferManager
 import com.example.system.PulseControlWidgetProvider
 import com.example.system.RemoteTargetService
 import com.example.system.TargetDeviceInspector
 import com.example.system.TargetServiceRuntimeState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -92,8 +102,16 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import kotlin.math.roundToInt
@@ -118,6 +136,7 @@ data class ControllerLiveState(
     val latestStreamFrame: RemoteVideoFrame? = null,
     val streamFps: Int = 0,
     val streamMuted: Boolean = false,
+    val noiseCancellationEnabled: Boolean = true,
     val selectedStreamLens: CameraLensOption = CameraLensOption.BACK,
     val selectedStreamQuality: StreamQuality = StreamQuality.LOW,
     val selectedAutoStopOption: StreamAutoStopOption = StreamAutoStopOption.FIVE_MIN,
@@ -144,7 +163,15 @@ data class ControllerLiveState(
     val selectedScreenQuality: StreamQuality = StreamQuality.LOW,
     val telemetryHistory: List<TelemetrySample> = emptyList(),
     val activeTelemetryAlert: String? = null,
-    val multiTargetStatuses: Map<String, MultiTargetStatus> = emptyMap()
+    val multiTargetStatuses: Map<String, MultiTargetStatus> = emptyMap(),
+    val incidentClips: List<IncidentClip> = emptyList(),
+    val locationTrail: List<RemoteLocationFix> = emptyList(),
+    val trailTotalMeters: Double = 0.0,
+    val displayKioskState: DisplayKioskState = DisplayKioskState(),
+    val remoteFilesFolder: String = "App Drops & Clips",
+    val remoteFiles: List<RemoteFileItem> = emptyList(),
+    val lanEndpoint: LanEndpointInfo? = null,
+    val fileTransferStatus: String = ""
 )
 
 class PulseLinkViewModel(
@@ -225,6 +252,16 @@ class PulseLinkViewModel(
     private var geofencePollJob: Job? = null
     private var geofenceBreachAlerted: Boolean = false
 
+    private data class ChunkAssembly(
+        val fileName: String,
+        val mimeType: String,
+        val totalSizeBytes: Long,
+        val totalChunks: Int,
+        val chunks: MutableMap<Int, ByteArray> = LinkedHashMap(),
+        val createdAtMs: Long = System.currentTimeMillis()
+    )
+    private val pendingFileChunks = LinkedHashMap<String, ChunkAssembly>()
+
     init {
         viewModelScope.launch {
             store.snapshot.collectLatest { snap ->
@@ -239,7 +276,10 @@ class PulseLinkViewModel(
         viewModelScope.launch {
             controllerMqtt.linkStatus.collectLatest { status ->
                 if (status.phase == MqttConnectionPhase.CONNECTED && status.totalReconnects > 0) {
-                    val hostLabel = storeSnapshot.value.effectiveBrokerUrl.removePrefix("wss://").substringBefore("/")
+                    val hostLabel = status.activeBrokerUrl
+                        .ifBlank { storeSnapshot.value.effectiveBrokerUrl }
+                        .removePrefix("wss://")
+                        .substringBefore("/")
                     appendControllerEvent(
                         ConnectionEventType.RECONNECTED,
                         "Controller auto-reconnected to $hostLabel (attempt #${status.totalReconnects})"
@@ -296,8 +336,9 @@ class PulseLinkViewModel(
                     return
                 }
                 val brokerUrl = snap.effectiveBrokerUrl
+                val backupKey = snap.backupBrokerUrls.joinToString(",")
                 val targetCredKey = snap.savedTargets.joinToString("|") { "${it.deviceId}:${it.secretPin}" }
-                val newKey = "${snap.controllerClientId}:${target.deviceId}:${target.secretPin}:$brokerUrl|$targetCredKey"
+                val newKey = "${snap.controllerClientId}:${target.deviceId}:${target.secretPin}:$brokerUrl|$backupKey|${snap.brokerUsername}:${snap.brokerPassword.length}|$targetCredKey"
                 val seededGrid = snap.savedTargets.associate { saved ->
                     val existing = _controllerLive.value.multiTargetStatuses[saved.deviceId]
                     saved.deviceId to (existing?.copy(displayName = existing.displayName.ifBlank { saved.displayName })
@@ -318,6 +359,7 @@ class PulseLinkViewModel(
                         lowBatteryAlertedForTarget = false
                         lastActiveTelemetryAlert = null
                         wasOnlineBeforeDrop = false
+                        pendingFileChunks.clear()
                         synchronized(inboundDedupLock) {
                             seenInboundIds.clear()
                             seenInboundOrder.clear()
@@ -352,6 +394,15 @@ class PulseLinkViewModel(
                         subscriptions = subs,
                         will = null,
                         brokerUrl = brokerUrl,
+                        backupBrokerUrls = snap.backupBrokerUrls,
+                        username = snap.brokerUsername,
+                        password = snap.brokerPassword,
+                        onFailover = { fromUrl, toUrl ->
+                            appendControllerEvent(
+                                ConnectionEventType.BROKER_FAILOVER,
+                                "Failover switched ${fromUrl.removePrefix("wss://").substringBefore("/")} -> ${toUrl.removePrefix("wss://").substringBefore("/")}"
+                            )
+                        },
                         onConnected = { sessionPresent ->
                             if (sessionPresent) {
                                 appendControllerEvent(
@@ -644,7 +695,18 @@ class PulseLinkViewModel(
                     }
                     is PulseTopics.ParsedMedia.Location -> {
                         val fix = parsedMedia.fix
-                        _controllerLive.value = _controllerLive.value.copy(lastLocation = fix)
+                        val cur = _controllerLive.value
+                        val prevLast = cur.locationTrail.lastOrNull()
+                        val isDistinct = prevLast == null ||
+                            BackupCrypto.haversineMeters(prevLast.latitude, prevLast.longitude, fix.latitude, fix.longitude) >= 5.0 ||
+                            (fix.capturedAtMs - prevLast.capturedAtMs) >= 30_000L
+                        val nextTrail = if (isDistinct) (cur.locationTrail + fix).takeLast(50) else cur.locationTrail
+                        val nextTotalMeters = PulseTopics.computePathDistanceMeters(nextTrail)
+                        _controllerLive.value = cur.copy(
+                            lastLocation = fix,
+                            locationTrail = nextTrail,
+                            trailTotalMeters = nextTotalMeters
+                        )
                         evaluateGeofenceAgainstFix(fix, target.displayName)
                         appendControllerEvent(
                             ConnectionEventType.COMMAND_EXECUTED,
@@ -696,11 +758,13 @@ class PulseLinkViewModel(
                         }
                         _controllerLive.value = _controllerLive.value.copy(
                             streamStatus = parsedMedia.status,
+                            noiseCancellationEnabled = parsedMedia.status.noiseCancellation,
                             selectedStreamZoom = parsedMedia.status.zoomRatio,
                             streamFps = if (parsedMedia.status.videoState == StreamVideoState.STOPPED ||
                                 parsedMedia.status.videoState == StreamVideoState.ERROR
                             ) 0 else _controllerLive.value.streamFps
                         )
+                        audioPlayer.setNoiseCancellationEnabled(parsedMedia.status.noiseCancellation)
                     }
                     is PulseTopics.ParsedMedia.ScreenFrame -> {
                         val now = System.currentTimeMillis()
@@ -832,6 +896,57 @@ class PulseLinkViewModel(
                                 body = if (entry.isNote) noteText?.take(80).orEmpty() else "${entry.name} (${entry.sizeBytes} B)"
                             )
                         }
+                    }
+                    is PulseTopics.ParsedMedia.ClipFrame -> {
+                        val cur = _controllerLive.value
+                        val existingClips = cur.incidentClips.toMutableList()
+                        val idx = existingClips.indexOfFirst { it.clipId == parsedMedia.clipId }
+                        val frame = IncidentClipFrame(
+                            frameIndex = parsedMedia.frameIndex,
+                            jpegBytes = parsedMedia.jpegBytes,
+                            capturedAtMs = parsedMedia.capturedAtMs
+                        )
+                        if (idx >= 0) {
+                            val prevClip = existingClips[idx]
+                            val mergedFrames = (prevClip.frames.filterNot { it.frameIndex == frame.frameIndex } + frame)
+                                .sortedBy { it.frameIndex }
+                            existingClips[idx] = prevClip.copy(
+                                frames = mergedFrames,
+                                expectedFrames = maxOf(prevClip.expectedFrames, parsedMedia.totalFrames)
+                            )
+                        } else {
+                            existingClips.add(
+                                0,
+                                IncidentClip(
+                                    clipId = parsedMedia.clipId,
+                                    source = parsedMedia.source,
+                                    reason = parsedMedia.reason,
+                                    lens = parsedMedia.lens,
+                                    frames = listOf(frame),
+                                    expectedFrames = parsedMedia.totalFrames,
+                                    capturedAtMs = parsedMedia.capturedAtMs
+                                )
+                            )
+                        }
+                        _controllerLive.value = cur.copy(incidentClips = existingClips.take(12))
+                    }
+                    is PulseTopics.ParsedMedia.DisplayStatus -> {
+                        _controllerLive.value = _controllerLive.value.copy(displayKioskState = parsedMedia.state)
+                    }
+                    is PulseTopics.ParsedMedia.FileList -> {
+                        _controllerLive.value = _controllerLive.value.copy(
+                            remoteFilesFolder = parsedMedia.folderLabel,
+                            remoteFiles = parsedMedia.files,
+                            lanEndpoint = parsedMedia.lanEndpoint,
+                            fileTransferStatus = if (parsedMedia.lanEndpoint != null) {
+                                "LAN direct ready (${parsedMedia.lanEndpoint.host}:${parsedMedia.lanEndpoint.port})"
+                            } else {
+                                "Loaded ${parsedMedia.files.size} file(s) via MQTT"
+                            }
+                        )
+                    }
+                    is PulseTopics.ParsedMedia.FileChunk -> {
+                        handleIncomingFileChunk(parsedMedia, target.secretPin, target.displayName)
                     }
                 }
             }
@@ -977,8 +1092,10 @@ class PulseLinkViewModel(
             put("audio", !cur.streamMuted)
             put("autoStopMin", cur.selectedAutoStopOption.minutes)
             put("zoom", cur.selectedStreamZoom.toDouble())
+            put("nc", cur.noiseCancellationEnabled)
         }.toString()
         audioPlayer.setMuted(cur.streamMuted)
+        audioPlayer.setNoiseCancellationEnabled(cur.noiseCancellationEnabled)
         fpsFrameCounter = 0
         fpsWindowStartMs = 0L
         _controllerLive.value = cur.copy(
@@ -989,7 +1106,8 @@ class PulseLinkViewModel(
                 quality = cur.selectedStreamQuality,
                 message = "Requesting ${cur.selectedStreamLens.label} live stream...",
                 autoStopMin = cur.selectedAutoStopOption.minutes,
-                zoomRatio = cur.selectedStreamZoom
+                zoomRatio = cur.selectedStreamZoom,
+                noiseCancellation = cur.noiseCancellationEnabled
             ),
             streamFps = 0
         )
@@ -1401,7 +1519,7 @@ class PulseLinkViewModel(
             _uiMessages.tryEmit("Pair a Target phone first")
             return
         }
-        val (ok, msg) = intercomStreamer.start()
+        val (ok, msg) = intercomStreamer.start(noiseCancellation = cur.noiseCancellationEnabled)
         _controllerLive.value = _controllerLive.value.copy(intercomActive = ok)
         _uiMessages.tryEmit(msg)
     }
@@ -1847,14 +1965,32 @@ class PulseLinkViewModel(
     }
 
     fun updateCustomBrokerUrl(rawUrl: String): Boolean {
-        val result = store.setCustomBrokerUrl(rawUrl)
+        val snap = storeSnapshot.value
+        return updateBrokerConfig(
+            primaryUrl = rawUrl,
+            backupUrls = snap.backupBrokerUrls,
+            username = snap.brokerUsername,
+            password = snap.brokerPassword
+        )
+    }
+
+    fun updateBrokerConfig(
+        primaryUrl: String,
+        backupUrls: List<String>,
+        username: String,
+        password: String
+    ): Boolean {
+        val result = store.updateBrokerConfig(primaryUrl, backupUrls, username, password)
         return result.fold(
-            onSuccess = { effective ->
-                if (storeSnapshot.value.role == DeviceRole.TARGET && storeSnapshot.value.targetIdentity.armed) {
+            onSuccess = { updated ->
+                if (updated.role == DeviceRole.TARGET && updated.targetIdentity.armed) {
                     startTargetServiceSafely(fromBoot = false)
                 }
-                val hostLabel = effective.removePrefix("wss://").substringBefore("/")
-                _uiMessages.tryEmit("MQTT WSS broker set to $hostLabel")
+                val hostLabel = updated.effectiveBrokerUrl.removePrefix("wss://").substringBefore("/")
+                val backupNote = if (updated.backupBrokerUrls.isNotEmpty()) {
+                    " (+${updated.backupBrokerUrls.size} failover)"
+                } else ""
+                _uiMessages.tryEmit("MQTT broker set to $hostLabel$backupNote")
                 true
             },
             onFailure = { err ->
@@ -1862,6 +1998,383 @@ class PulseLinkViewModel(
                 false
             }
         )
+    }
+
+    fun refreshDisplayKioskStatus() {
+        sendRemoteCommand(RemoteAction.DISPLAY_STATUS, null)
+    }
+
+    fun setRemoteBrightness(pct: Int, auto: Boolean) {
+        val payload = JSONObject().apply {
+            put("auto", auto)
+            put("pct", pct.coerceIn(5, 100))
+        }.toString()
+        sendRemoteCommand(RemoteAction.DISPLAY_BRIGHTNESS, payload)
+    }
+
+    fun setRemoteDndMode(mode: DndFilterMode) {
+        sendRemoteCommand(RemoteAction.DND_MODE, mode.name)
+    }
+
+    fun toggleRemoteKeepAwake(enable: Boolean) {
+        sendRemoteCommand(RemoteAction.KEEP_AWAKE, if (enable) "ON" else "OFF")
+    }
+
+    fun clearLocationTrail() {
+        _controllerLive.value = _controllerLive.value.copy(
+            locationTrail = emptyList(),
+            trailTotalMeters = 0.0
+        )
+        _uiMessages.tryEmit("Cleared location breadcrumb trail")
+    }
+
+    fun deleteIncidentClip(clipId: String) {
+        _controllerLive.value = _controllerLive.value.copy(
+            incidentClips = _controllerLive.value.incidentClips.filterNot { it.clipId == clipId }
+        )
+    }
+
+    fun browseRemoteFiles() {
+        _controllerLive.value = _controllerLive.value.copy(fileTransferStatus = "Listing Target files...")
+        sendRemoteCommand(RemoteAction.BROWSE_FILES, null)
+    }
+
+    fun pullRemoteFile(item: RemoteFileItem) {
+        val target = storeSnapshot.value.activeTarget ?: run {
+            _uiMessages.tryEmit("Pair a Target phone first")
+            return
+        }
+        val lan = _controllerLive.value.lanEndpoint
+        val lanValid = lan != null &&
+            System.currentTimeMillis() < lan.expiresAtMs &&
+            isPrivateLanIpv4(lan.host)
+        if (!lanValid) {
+            if (item.sizeBytes > 2_000_000L) {
+                _uiMessages.tryEmit("File >2 MB requires Wi-Fi LAN; falling back to 2MB cap")
+                return
+            }
+            _controllerLive.value = _controllerLive.value.copy(fileTransferStatus = "Pulling ${item.name} via MQTT chunks...")
+            sendRemoteCommand(RemoteAction.FILE_PULL, item.id)
+            return
+        }
+
+        _controllerLive.value = _controllerLive.value.copy(
+            fileTransferStatus = "Downloading ${item.name} via LAN (${lan.host})..."
+        )
+        viewModelScope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                downloadViaLanSocket(lan, item.id, target.secretPin)
+            }
+            if (bytes != null) {
+                saveDownloadedTransfer(
+                    transferId = "lan_${UUID.randomUUID().toString().take(8)}",
+                    fileName = item.name,
+                    mimeType = item.mimeType,
+                    bytes = bytes,
+                    sourceLabel = "LAN Wi-Fi"
+                )
+            } else {
+                _controllerLive.value = _controllerLive.value.copy(
+                    fileTransferStatus = "LAN unreachable; falling back to MQTT chunks..."
+                )
+                sendRemoteCommand(RemoteAction.FILE_PULL, item.id)
+            }
+        }
+    }
+
+    fun uploadLargeFileToTarget(uri: Uri) {
+        val target = storeSnapshot.value.activeTarget ?: run {
+            _uiMessages.tryEmit("Pair a Target phone first")
+            return
+        }
+        viewModelScope.launch {
+            val fileTriple = withContext(Dispatchers.IO) { readUriUpToLimit(uri, LanFileTransferManager.MAX_TRANSFER_BYTES) }
+            if (fileTriple == null) {
+                _uiMessages.tryEmit("Select a file up to 12 MB")
+                return@launch
+            }
+            val (name, mime, bytes) = fileTriple
+            val lan = _controllerLive.value.lanEndpoint
+            val lanValid = lan != null &&
+                System.currentTimeMillis() < lan.expiresAtMs &&
+                isPrivateLanIpv4(lan.host)
+            if (lanValid) {
+                _controllerLive.value = _controllerLive.value.copy(
+                    fileTransferStatus = "Uploading $name over LAN (${lan.host})..."
+                )
+                val uploaded = withContext(Dispatchers.IO) {
+                    uploadViaLanSocket(lan, name, bytes, target.secretPin)
+                }
+                if (uploaded) {
+                    val entry = EncryptedDropEntry(
+                        id = "lan_up_${UUID.randomUUID().toString().take(8)}",
+                        name = name,
+                        mimeType = mime,
+                        isNote = false,
+                        textContent = null,
+                        sizeBytes = bytes.size,
+                        direction = "OUTBOUND"
+                    )
+                    _controllerLive.value = _controllerLive.value.copy(
+                        dropEntries = (listOf(entry) + _controllerLive.value.dropEntries).take(15),
+                        fileTransferStatus = "Uploaded $name (${(bytes.size / 1024).coerceAtLeast(1)} KB) via LAN"
+                    )
+                    _uiMessages.tryEmit("Uploaded $name over Wi-Fi LAN")
+                    return@launch
+                }
+            }
+
+            if (bytes.size <= MAX_DROP_BYTES) {
+                sendEncryptedFileDrop(uri)
+                _controllerLive.value = _controllerLive.value.copy(fileTransferStatus = "Sent $name via MQTT drop")
+            } else {
+                _controllerLive.value = _controllerLive.value.copy(
+                    fileTransferStatus = "Tap 'Browse Files' on Target Wi-Fi LAN to transfer files >220 KB"
+                )
+                _uiMessages.tryEmit("Tap Browse Files on same Wi-Fi LAN to transfer >220 KB files")
+            }
+        }
+    }
+
+    fun updateGuestAccessConfig(config: GuestAccessConfig): Result<GuestAccessConfig> {
+        val res = store.updateGuestAccessConfig(config)
+        res.onSuccess { updated ->
+            if (storeSnapshot.value.role == DeviceRole.TARGET && storeSnapshot.value.targetIdentity.armed) {
+                startTargetServiceSafely(fromBoot = false)
+            }
+            _uiMessages.tryEmit(
+                if (updated.enabled) "Guest access active (${updated.scope.label})"
+                else "Guest access disabled"
+            )
+        }.onFailure { err ->
+            _uiMessages.tryEmit(err.localizedMessage ?: "Invalid Guest PIN settings")
+        }
+        return res
+    }
+
+    fun setTargetSharedFolderUri(uriString: String) {
+        store.setTargetSharedFolderUri(uriString)
+        _uiMessages.tryEmit(
+            if (uriString.isBlank()) "Shared folder cleared (using App Drops & Clips)"
+            else "Shared SAF folder linked for Controller file browser"
+        )
+    }
+
+    fun setTargetLocationTrailMinutes(minutes: Int) {
+        val updated = store.setLocationTrailMinutes(minutes)
+        if (updated.role == DeviceRole.TARGET && updated.targetIdentity.armed) {
+            startTargetServiceSafely(fromBoot = false)
+        }
+        _uiMessages.tryEmit(
+            if (updated.locationTrailMinutes <= 0) "Background location trail paused"
+            else "Background location trail every ${updated.locationTrailMinutes}m"
+        )
+    }
+
+    fun exportAuditReport(asJson: Boolean): Result<Uri> {
+        val snap = storeSnapshot.value
+        val events = if (snap.role == DeviceRole.TARGET) targetServiceRuntime.value.recentEvents else _controllerEvents.value
+        val cmds = if (snap.role == DeviceRole.TARGET) targetServiceRuntime.value.recentCommands else _controllerCommands.value
+        val activeUrl = if (snap.role == DeviceRole.TARGET) {
+            targetServiceRuntime.value.mqttStatus.activeBrokerUrl
+        } else {
+            controllerMqttStatus.value.activeBrokerUrl
+        }
+        val telemetry = if (snap.role == DeviceRole.CONTROLLER) _controllerLive.value.telemetryHistory else emptyList()
+        return AuditLogExporter.exportToShareUri(
+            context = appContext,
+            asJson = asJson,
+            snapshot = snap,
+            events = events,
+            commands = cmds,
+            telemetryHistory = telemetry,
+            activeBrokerUrl = activeUrl
+        ).onFailure { err ->
+            _uiMessages.tryEmit(err.localizedMessage ?: "Audit export failed")
+        }
+    }
+
+    private fun handleIncomingFileChunk(
+        chunk: PulseTopics.ParsedMedia.FileChunk,
+        secretPin: String,
+        targetName: String
+    ) {
+        val plain = BackupCrypto.decryptPinGcm(chunk.encryptedEnvelope, secretPin).getOrNull() ?: return
+        val now = System.currentTimeMillis()
+        pendingFileChunks.entries.removeAll { (_, v) -> now - v.createdAtMs > 120_000L }
+        val assembly = pendingFileChunks.getOrPut(chunk.transferId) {
+            ChunkAssembly(
+                fileName = chunk.fileName,
+                mimeType = chunk.mimeType,
+                totalSizeBytes = chunk.totalSizeBytes,
+                totalChunks = chunk.totalChunks
+            )
+        }
+        assembly.chunks[chunk.chunkIndex] = plain
+        _controllerLive.value = _controllerLive.value.copy(
+            fileTransferStatus = "Receiving ${chunk.fileName} (${assembly.chunks.size}/${chunk.totalChunks})..."
+        )
+        if (assembly.chunks.size >= assembly.totalChunks) {
+            pendingFileChunks.remove(chunk.transferId)
+            val combined = ByteArrayOutputStream()
+            for (i in 0 until assembly.totalChunks) {
+                val part = assembly.chunks[i] ?: return
+                combined.write(part)
+            }
+            saveDownloadedTransfer(
+                transferId = chunk.transferId,
+                fileName = assembly.fileName,
+                mimeType = assembly.mimeType,
+                bytes = combined.toByteArray(),
+                sourceLabel = "$targetName MQTT"
+            )
+        }
+    }
+
+    private fun saveDownloadedTransfer(
+        transferId: String,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+        sourceLabel: String
+    ) {
+        val dropsDir = File(appContext.filesDir, "drops").apply { mkdirs() }
+        val safeName = PulseTopics.sanitizeDropFileName(fileName)
+        val outFile = File(dropsDir, "${System.currentTimeMillis()}_$safeName")
+        val savedPath = if (outFile.canonicalPath.startsWith(dropsDir.canonicalPath + File.separator)) {
+            runCatching {
+                outFile.writeBytes(bytes)
+                outFile.absolutePath
+            }.getOrNull()
+        } else null
+        val entry = EncryptedDropEntry(
+            id = transferId,
+            name = safeName,
+            mimeType = PulseTopics.sanitizeDropMimeType(mimeType),
+            isNote = false,
+            textContent = null,
+            sizeBytes = bytes.size,
+            direction = "INBOUND",
+            savedLocalPath = savedPath
+        )
+        _controllerLive.value = _controllerLive.value.copy(
+            dropEntries = (listOf(entry) + _controllerLive.value.dropEntries).take(15),
+            fileTransferStatus = "Saved $safeName (${(bytes.size / 1024).coerceAtLeast(1)} KB via $sourceLabel)"
+        )
+        appendControllerEvent(ConnectionEventType.FILE_DROP, "Downloaded $safeName via $sourceLabel")
+        _uiMessages.tryEmit("Downloaded $safeName (${(bytes.size / 1024).coerceAtLeast(1)} KB)")
+    }
+
+    private fun readUriUpToLimit(uri: Uri, maxBytes: Long): Triple<String, String, ByteArray>? {
+        val cr = appContext.contentResolver
+        val mime = cr.getType(uri)?.take(80).orEmpty().ifBlank { "application/octet-stream" }
+        var displayName = "transfer_file.bin"
+        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (col >= 0) {
+                    displayName = PulseTopics.sanitizeDropFileName(cursor.getString(col).orEmpty())
+                }
+            }
+        }
+        val bytes = runCatching {
+            cr.openInputStream(uri)?.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16384)
+                var total = 0L
+                while (true) {
+                    val r = input.read(buf)
+                    if (r <= 0) break
+                    total += r
+                    if (total > maxBytes) return null
+                    out.write(buf, 0, r)
+                }
+                out.toByteArray()
+            }
+        }.getOrNull() ?: return null
+        if (bytes.isEmpty()) return null
+        return Triple(displayName, mime, bytes)
+    }
+
+    private fun isPrivateLanIpv4(host: String): Boolean {
+        val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+        return addr is Inet4Address && addr.isSiteLocalAddress && !addr.isLoopbackAddress
+    }
+
+    private fun downloadViaLanSocket(lan: LanEndpointInfo, fileId: String, secretPin: String): ByteArray? {
+        return runCatching {
+            val encId = URLEncoder.encode(fileId, "UTF-8")
+            val encTok = URLEncoder.encode(lan.sessionToken, "UTF-8")
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(lan.host, lan.port), 2500)
+                sock.soTimeout = 15_000
+                val out = sock.getOutputStream()
+                val req = "GET /file?id=$encId&token=$encTok HTTP/1.1\r\nHost: ${lan.host}:${lan.port}\r\nConnection: close\r\n\r\n"
+                out.write(req.toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+                val input = BufferedInputStream(sock.getInputStream())
+                val statusLine = readSocketLine(input) ?: return null
+                if (!statusLine.contains(" 200 ")) return null
+                var contentLength = -1
+                while (true) {
+                    val h = readSocketLine(input) ?: break
+                    if (h.isEmpty()) break
+                    if (h.startsWith("Content-Length:", ignoreCase = true)) {
+                        contentLength = h.substringAfter(":").trim().toIntOrNull() ?: -1
+                    }
+                }
+                val rawBody = if (contentLength > 0 && contentLength <= 20 * 1024 * 1024) {
+                    val buf = ByteArray(contentLength)
+                    var read = 0
+                    while (read < contentLength) {
+                        val r = input.read(buf, read, contentLength - read)
+                        if (r <= 0) break
+                        read += r
+                    }
+                    if (read != contentLength) return null
+                    String(buf, StandardCharsets.UTF_8).trim()
+                } else {
+                    input.readBytes().toString(StandardCharsets.UTF_8).trim()
+                }
+                BackupCrypto.decryptPinGcm(rawBody, secretPin).getOrNull()
+            }
+        }.getOrNull()
+    }
+
+    private fun uploadViaLanSocket(lan: LanEndpointInfo, fileName: String, plainBytes: ByteArray, secretPin: String): Boolean {
+        val env = BackupCrypto.encryptPinGcm(plainBytes, secretPin).getOrNull() ?: return false
+        val bodyBytes = env.toByteArray(StandardCharsets.UTF_8)
+        return runCatching {
+            val encName = URLEncoder.encode(fileName, "UTF-8")
+            val encTok = URLEncoder.encode(lan.sessionToken, "UTF-8")
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(lan.host, lan.port), 2500)
+                sock.soTimeout = 15_000
+                val out = sock.getOutputStream()
+                val header = "POST /upload?name=$encName&token=$encTok HTTP/1.1\r\n" +
+                    "Host: ${lan.host}:${lan.port}\r\n" +
+                    "Content-Type: text/plain; charset=utf-8\r\n" +
+                    "Content-Length: ${bodyBytes.size}\r\n" +
+                    "Connection: close\r\n\r\n"
+                out.write(header.toByteArray(StandardCharsets.US_ASCII))
+                out.write(bodyBytes)
+                out.flush()
+                val input = BufferedInputStream(sock.getInputStream())
+                val statusLine = readSocketLine(input) ?: return false
+                statusLine.contains(" 200 ")
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun readSocketLine(input: BufferedInputStream): String? {
+        val baos = ByteArrayOutputStream()
+        while (baos.size() < 4096) {
+            val b = input.read()
+            if (b == -1) return if (baos.size() == 0) null else baos.toString("US-ASCII")
+            if (b == '\n'.code) break
+            if (b != '\r'.code) baos.write(b)
+        }
+        return baos.toString("US-ASCII")
     }
 
     fun dismissMirroredNotification(item: MirroredNotification) {
@@ -1913,6 +2426,30 @@ class PulseLinkViewModel(
             cur.streamStatus.videoState == StreamVideoState.STARTING
         if (isStreaming && !nextMuted && cur.streamStatus.audioState == StreamAudioState.MUTED) {
             startLiveStream()
+        }
+    }
+
+    fun toggleStreamNoiseCancellation() {
+        val cur = _controllerLive.value
+        val nextEnabled = !cur.noiseCancellationEnabled
+        audioPlayer.setNoiseCancellationEnabled(nextEnabled)
+        intercomStreamer.setNoiseCancellationEnabled(nextEnabled)
+        val isStreaming = cur.streamStatus.videoState == StreamVideoState.STREAMING ||
+            cur.streamStatus.videoState == StreamVideoState.STARTING
+        _controllerLive.value = cur.copy(
+            noiseCancellationEnabled = nextEnabled,
+            streamStatus = if (isStreaming) {
+                cur.streamStatus.copy(noiseCancellation = nextEnabled)
+            } else {
+                cur.streamStatus
+            }
+        )
+        if (isStreaming) {
+            sendRemoteCommand(RemoteAction.STREAM_NC, if (nextEnabled) "ON" else "OFF")
+        } else {
+            _uiMessages.tryEmit(
+                if (nextEnabled) "Audio noise cancellation enabled" else "Audio noise cancellation disabled"
+            )
         }
     }
 

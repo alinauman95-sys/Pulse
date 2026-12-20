@@ -10,6 +10,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,11 +34,13 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FlashlightOff
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.FlipCameraAndroid
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SpatialAudioOff
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Videocam
@@ -82,6 +85,7 @@ fun LiveCameraStreamCard(
     onStopStream: () -> Unit,
     onToggleLens: () -> Unit,
     onToggleMute: () -> Unit,
+    onToggleNoiseCancellation: () -> Unit = {},
     onToggleQuality: () -> Unit,
     onToggleIntercom: () -> Unit,
     onCycleAutoStop: () -> Unit,
@@ -133,8 +137,12 @@ fun LiveCameraStreamCard(
 
     val effectiveAudioLabel = when {
         liveState.streamMuted -> "AUDIO MUTED"
-        !isLive && streamStatus.audioState != StreamAudioState.DENIED -> "AUDIO READY"
-        streamStatus.audioState == StreamAudioState.STREAMING -> "AUDIO LIVE"
+        !isLive && streamStatus.audioState != StreamAudioState.DENIED -> {
+            if (liveState.noiseCancellationEnabled) "AUDIO READY • NC" else "AUDIO READY"
+        }
+        streamStatus.audioState == StreamAudioState.STREAMING -> {
+            if (liveState.noiseCancellationEnabled) "AUDIO LIVE • NC" else "AUDIO LIVE"
+        }
         streamStatus.audioState == StreamAudioState.DENIED -> "MIC DENIED"
         streamStatus.audioState == StreamAudioState.UNAVAILABLE -> "AUDIO UNAVAILABLE"
         streamStatus.audioState == StreamAudioState.MUTED -> "AUDIO MUTED"
@@ -295,6 +303,30 @@ fun LiveCameraStreamCard(
                     )
                 }
 
+                val ncOn = liveState.noiseCancellationEnabled
+                FilledTonalButton(
+                    onClick = onToggleNoiseCancellation,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (ncOn) EmeraldSignal.copy(alpha = 0.2f)
+                        else MaterialTheme.colorScheme.secondaryContainer
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_toggle_stream_nc")
+                ) {
+                    Icon(
+                        imageVector = if (ncOn) Icons.Rounded.GraphicEq else Icons.Rounded.SpatialAudioOff,
+                        contentDescription = null,
+                        tint = if (ncOn) EmeraldSignal else MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(
+                        if (ncOn) "NC On" else "NC Off",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+
                 OutlinedButton(
                     onClick = onToggleQuality,
                     modifier = Modifier
@@ -443,9 +475,14 @@ fun LiveCameraStreamCard(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(230.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .height(236.dp)
+                        .clip(RoundedCornerShape(16.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .border(
+                            width = if (isLive) 1.5.dp else 1.dp,
+                            color = if (isLive) EmeraldSignal.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                            shape = RoundedCornerShape(16.dp)
+                        )
                 ) {
                     Image(
                         bitmap = activeBitmap.asImageBitmap(),
@@ -456,7 +493,7 @@ fun LiveCameraStreamCard(
                     if (isLive && streamBitmap != null) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = CrimsonAlert.copy(alpha = 0.9f),
+                            color = CrimsonAlert.copy(alpha = 0.92f),
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .padding(10.dp)
@@ -467,6 +504,34 @@ fun LiveCameraStreamCard(
                                 color = MaterialTheme.colorScheme.onError,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
+                        }
+                        if (!liveState.streamMuted && liveState.noiseCancellationEnabled) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = EmeraldSignal.copy(alpha = 0.88f),
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.GraphicEq,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSecondary,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Text(
+                                        text = "NC",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSecondary
+                                    )
+                                }
+                            }
                         }
                     } else if (photo != null && photoBitmap != null) {
                         Row(

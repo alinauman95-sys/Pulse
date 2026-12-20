@@ -47,7 +47,8 @@ data class MqttLinkStatus(
     val reconnectAttempt: Int = 0,
     val nextRetrySeconds: Int = 0,
     val totalReconnects: Int = 0,
-    val statusDetail: String = "Idle"
+    val statusDetail: String = "Idle",
+    val activeBrokerUrl: String = ""
 )
 
 enum class CommandStatus {
@@ -80,7 +81,9 @@ enum class ConnectionEventType(val label: String) {
     PIN_ROTATED("Secret PIN Rotated"),
     FILE_DROP("Encrypted File Drop"),
     SCREEN_CAST("Remote Display Session"),
-    AUTOMATION_TRIGGERED("Automation Rule Fired");
+    AUTOMATION_TRIGGERED("Automation Rule Fired"),
+    ACCESS_DENIED("Scoped Access Denied"),
+    BROKER_FAILOVER("Broker Failover Switched");
 
     companion object {
         fun fromRaw(raw: String?): ConnectionEventType =
@@ -111,6 +114,7 @@ enum class RemoteAction(val title: String) {
     STREAM_START("Start Live Stream"),
     STREAM_STOP("Stop Live Stream"),
     STREAM_ZOOM("Stream Zoom"),
+    STREAM_NC("Audio Noise Cancel"),
     GUARD_MODE("Motion Guard Mode"),
     NOTIF_DISMISS("Dismiss Notification"),
     SHELL_EXEC("Shell / Diagnostics"),
@@ -133,6 +137,12 @@ enum class RemoteAction(val title: String) {
     SCREEN_TYPE("Type Text on Screen"),
     SCREEN_KEY("Remote Keyboard Key"),
     RULES_SYNC("Sync Smart Rules"),
+    DISPLAY_STATUS("Read Display & Kiosk Status"),
+    DISPLAY_BRIGHTNESS("Set Screen Brightness"),
+    DND_MODE("Do Not Disturb Mode"),
+    KEEP_AWAKE("Keep Screen Awake"),
+    BROWSE_FILES("Browse Shared Files"),
+    FILE_PULL("Pull Remote File"),
     PING("Latency Ping");
 
     companion object {
@@ -445,6 +455,94 @@ data class MultiTargetStatus(
     val lastSeenMs: Long = 0L
 )
 
+enum class AccessScopeProfile(val label: String, val summary: String) {
+    MONITOR_ONLY(
+        "Monitor Only",
+        "Telemetry, Locate Ping, Camera Snap, Live Stream, Screen View & Browse Files"
+    ),
+    STANDARD(
+        "Standard Control",
+        "Media, Volume, Torch, Ring, Display/DND & Drops — blocks PIN rotation, Lock, Dial/SMS, App Launch & Nav"
+    ),
+    ADMIN(
+        "Full Admin",
+        "Unrestricted control over all paired device features"
+    );
+
+    companion object {
+        fun fromRaw(raw: String?): AccessScopeProfile =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: MONITOR_ONLY
+    }
+}
+
+data class GuestAccessConfig(
+    val enabled: Boolean = false,
+    val guestPin: String = "",
+    val scope: AccessScopeProfile = AccessScopeProfile.MONITOR_ONLY,
+    val expiresAtMs: Long = 0L,
+    val label: String = "Guest"
+) {
+    fun isCurrentlyActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        enabled && guestPin.length >= 8 && (expiresAtMs <= 0L || nowMs < expiresAtMs)
+}
+
+enum class DndFilterMode(val label: String, val interruptionFilter: Int) {
+    ALL("Off (All)", 1),
+    PRIORITY("Priority Only", 2),
+    ALARMS("Alarms Only", 4),
+    NONE("Total Silence", 3);
+
+    companion object {
+        fun fromRaw(raw: String?): DndFilterMode =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: ALL
+
+        fun fromInterruptionFilter(filter: Int): DndFilterMode =
+            entries.firstOrNull { it.interruptionFilter == filter } ?: ALL
+    }
+}
+
+data class DisplayKioskState(
+    val brightnessPct: Int = 50,
+    val autoBrightness: Boolean = false,
+    val canWriteSettings: Boolean = false,
+    val dndMode: DndFilterMode = DndFilterMode.ALL,
+    val dndPolicyGranted: Boolean = false,
+    val keepAwake: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+data class IncidentClipFrame(
+    val frameIndex: Int,
+    val jpegBytes: ByteArray,
+    val capturedAtMs: Long
+)
+
+data class IncidentClip(
+    val clipId: String,
+    val source: String,
+    val reason: String,
+    val lens: CameraLensOption,
+    val frames: List<IncidentClipFrame>,
+    val expectedFrames: Int = 4,
+    val capturedAtMs: Long = System.currentTimeMillis()
+)
+
+data class RemoteFileItem(
+    val id: String,
+    val name: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val modifiedAtMs: Long,
+    val source: String
+)
+
+data class LanEndpointInfo(
+    val host: String,
+    val port: Int,
+    val sessionToken: String,
+    val expiresAtMs: Long
+)
+
 data class PersistentStoreSnapshot(
     val role: DeviceRole = DeviceRole.UNSET,
     val activeTargetId: String = "",
@@ -455,18 +553,32 @@ data class PersistentStoreSnapshot(
     val bootRecoveryPending: Boolean = false,
     val customMacros: List<CustomMacro> = emptyList(),
     val customBrokerUrl: String = "",
+    val backupBrokerUrls: List<String> = emptyList(),
+    val brokerUsername: String = "",
+    val brokerPassword: String = "",
     val targetAutomationRules: TargetAutomationRules = TargetAutomationRules(),
     val geofence: GeofenceConfig = GeofenceConfig(),
     val intruderWatch: IntruderWatchConfig = IntruderWatchConfig(),
     val controllerSecurity: ControllerSecurityConfig = ControllerSecurityConfig(),
     val smartRules: List<SmartAutomationRule> = emptyList(),
-    val telemetryAlertConfig: TelemetryAlertConfig = TelemetryAlertConfig()
+    val telemetryAlertConfig: TelemetryAlertConfig = TelemetryAlertConfig(),
+    val guestAccess: GuestAccessConfig = GuestAccessConfig(),
+    val targetSharedFolderUri: String = "",
+    val locationTrailMinutes: Int = 0
 ) {
     val activeTarget: SavedTargetDevice?
         get() = savedTargets.firstOrNull { it.deviceId == activeTargetId } ?: savedTargets.firstOrNull()
 
     val effectiveBrokerUrl: String
         get() = customBrokerUrl.ifBlank { "wss://broker.hivemq.com:8884/mqtt" }
+
+    val allBrokerUrls: List<String>
+        get() = buildList {
+            add(effectiveBrokerUrl)
+            backupBrokerUrls.forEach { backup ->
+                if (backup.isNotBlank() && !contains(backup)) add(backup)
+            }
+        }
 }
 
 data class TargetTelemetrySnapshot(
@@ -523,7 +635,8 @@ data class RemoteStreamStatus(
     val message: String = "Stream idle",
     val updatedAtMs: Long = System.currentTimeMillis(),
     val autoStopMin: Int = 5,
-    val zoomRatio: Float = 1.0f
+    val zoomRatio: Float = 1.0f,
+    val noiseCancellation: Boolean = true
 )
 
 data class RemoteScreenFrame(

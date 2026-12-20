@@ -66,6 +66,18 @@ class MqttWebSocketClient(
     @Volatile
     private var currentBrokerUrl: String = initialBrokerUrl.ifBlank { DEFAULT_BROKER_URL }
 
+    @Volatile
+    private var brokerUrls: List<String> = listOf(currentBrokerUrl)
+
+    @Volatile
+    private var currentBrokerIndex: Int = 0
+
+    @Volatile
+    private var activeUsername: String = ""
+
+    @Volatile
+    private var activePassword: String = ""
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -115,6 +127,9 @@ class MqttWebSocketClient(
     @Volatile
     private var onSessionConnected: (suspend (Boolean) -> Unit)? = null
 
+    @Volatile
+    private var onBrokerFailover: ((String, String) -> Unit)? = null
+
     private var loopJob: Job? = null
     private var keepAliveJob: Job? = null
     private val readBuffer = ByteArrayOutputStream()
@@ -122,12 +137,26 @@ class MqttWebSocketClient(
     private val outboundLock = Any()
 
     fun setBrokerUrl(url: String) {
-        val next = url.trim().ifBlank { DEFAULT_BROKER_URL }
-        if (next != currentBrokerUrl) {
-            currentBrokerUrl = next
-            if (running.get()) {
-                triggerImmediateReconnect()
-            }
+        setBrokerConfig(primaryUrl = url, backupUrls = emptyList(), username = activeUsername, password = activePassword)
+    }
+
+    fun setBrokerConfig(
+        primaryUrl: String,
+        backupUrls: List<String> = emptyList(),
+        username: String = "",
+        password: String = ""
+    ) {
+        val normalizedList = normalizeBrokerList(primaryUrl, backupUrls)
+        val cleanUser = username.trim().take(128)
+        val cleanPass = password.take(256)
+        val changed = normalizedList != brokerUrls || cleanUser != activeUsername || cleanPass != activePassword
+        brokerUrls = normalizedList
+        currentBrokerIndex = 0
+        currentBrokerUrl = normalizedList.first()
+        activeUsername = cleanUser
+        activePassword = cleanPass
+        if (changed && running.get()) {
+            triggerImmediateReconnect()
         }
     }
 
@@ -143,14 +172,22 @@ class MqttWebSocketClient(
         subscriptions: List<MqttTopicSubscription>,
         will: MqttWillConfig? = null,
         brokerUrl: String? = null,
+        backupBrokerUrls: List<String> = emptyList(),
+        username: String = "",
+        password: String = "",
+        onFailover: ((fromUrl: String, toUrl: String) -> Unit)? = null,
         onConnected: suspend (sessionPresent: Boolean) -> Unit = {}
     ) {
-        if (!brokerUrl.isNullOrBlank()) {
-            currentBrokerUrl = brokerUrl.trim()
-        }
+        val nextList = normalizeBrokerList(brokerUrl ?: currentBrokerUrl, backupBrokerUrls)
+        brokerUrls = nextList
+        currentBrokerIndex = 0
+        currentBrokerUrl = nextList.first()
+        activeUsername = username.trim().take(128)
+        activePassword = password.take(256)
         activeClientId = clientId.take(64)
         activeSubscriptions = subscriptions
         activeWill = will
+        onBrokerFailover = onFailover
         onSessionConnected = onConnected
         cleanDisconnectRequested.set(false)
 
@@ -244,13 +281,20 @@ class MqttWebSocketClient(
                 runCatching { previousLoop.cancelAndJoin() }
             }
             var attempt = 0
+            var consecutiveFailuresOnBroker = 0
             var totalReconnects = _linkStatus.value.totalReconnects
             var hasConnectedOnce = totalReconnects > 0
 
             while (isActive && running.get()) {
+                val urls = brokerUrls.ifEmpty { listOf(DEFAULT_BROKER_URL) }
+                if (currentBrokerIndex !in urls.indices) currentBrokerIndex = 0
+                val targetUrl = urls[currentBrokerIndex]
+                currentBrokerUrl = targetUrl
+
                 attempt += 1
                 lastFailureReason = null
-                val hostLabel = currentBrokerUrl.removePrefix("wss://").substringBefore("/")
+                val hostLabel = targetUrl.removePrefix("wss://").substringBefore("/")
+                val failoverTag = if (urls.size > 1 && currentBrokerIndex > 0) " (Failover #${currentBrokerIndex})" else ""
                 _linkStatus.value = _linkStatus.value.copy(
                     phase = if (attempt == 1 && !hasConnectedOnce) {
                         MqttConnectionPhase.CONNECTING
@@ -258,12 +302,14 @@ class MqttWebSocketClient(
                         MqttConnectionPhase.RECONNECTING
                     },
                     reconnectAttempt = attempt,
-                    statusDetail = "Connecting to $hostLabel..."
+                    statusDetail = "Connecting to $hostLabel$failoverTag...",
+                    activeBrokerUrl = targetUrl
                 )
 
                 val connectedCleanly = openSocketAndWaitUntilClosed(
                     onConnAck = { sessionPresent ->
                         attempt = 0
+                        consecutiveFailuresOnBroker = 0
                         lastFailureReason = null
                         if (hasConnectedOnce) {
                             totalReconnects += 1
@@ -276,15 +322,30 @@ class MqttWebSocketClient(
                             nextRetrySeconds = 0,
                             totalReconnects = totalReconnects,
                             statusDetail = if (sessionPresent) {
-                                "Connected (Persistent Session Resumed)"
+                                "Connected$failoverTag (Session Resumed)"
                             } else {
-                                "Connected to $hostLabel"
-                            }
+                                "Connected to $hostLabel$failoverTag"
+                            },
+                            activeBrokerUrl = targetUrl
                         )
                     }
                 )
 
                 if (!running.get() || cleanDisconnectRequested.get()) break
+
+                if (connectedCleanly) {
+                    consecutiveFailuresOnBroker = 0
+                } else {
+                    consecutiveFailuresOnBroker += 1
+                    if (urls.size > 1 && consecutiveFailuresOnBroker >= FAILOVER_THRESHOLD_ATTEMPTS) {
+                        consecutiveFailuresOnBroker = 0
+                        val prevUrl = targetUrl
+                        currentBrokerIndex = (currentBrokerIndex + 1) % urls.size
+                        val nextUrl = urls[currentBrokerIndex]
+                        currentBrokerUrl = nextUrl
+                        runCatching { onBrokerFailover?.invoke(prevUrl, nextUrl) }
+                    }
+                }
 
                 val backoffMs = computeBackoffMs(attempt)
                 val backoffSec = (backoffMs / 1000L).toInt().coerceAtLeast(3)
@@ -298,7 +359,8 @@ class MqttWebSocketClient(
                     reconnectAttempt = attempt,
                     nextRetrySeconds = backoffSec,
                     totalReconnects = totalReconnects,
-                    statusDetail = "$reasonPrefix • retry #$attempt in ${backoffSec}s"
+                    statusDetail = "$reasonPrefix • retry #$attempt in ${backoffSec}s",
+                    activeBrokerUrl = currentBrokerUrl
                 )
                 delay(backoffMs)
             }
@@ -337,7 +399,9 @@ class MqttWebSocketClient(
                     clientId = activeClientId,
                     cleanSession = false,
                     keepAliveSec = KEEP_ALIVE_SECONDS,
-                    will = activeWill
+                    will = activeWill,
+                    username = activeUsername,
+                    password = activePassword
                 )
                 webSocket.send(connectPacket.toByteString())
             }
@@ -638,13 +702,19 @@ class MqttWebSocketClient(
         clientId: String,
         cleanSession: Boolean,
         keepAliveSec: Int,
-        will: MqttWillConfig?
+        will: MqttWillConfig?,
+        username: String = "",
+        password: String = ""
     ): ByteArray {
         val variableHeader = ByteArrayOutputStream()
         // Protocol Name "MQTT"
         writeUtf8(variableHeader, "MQTT")
         // Protocol Level 4 (3.1.1)
         variableHeader.write(0x04)
+
+        val cleanUser = username.trim()
+        val hasUser = cleanUser.isNotEmpty()
+        val hasPass = hasUser && password.isNotEmpty()
 
         var flags = 0
         if (cleanSession) flags = flags or 0x02
@@ -653,6 +723,8 @@ class MqttWebSocketClient(
             flags = flags or ((will.qos and 0x03) shl 3)
             if (will.retain) flags = flags or 0x20
         }
+        if (hasUser) flags = flags or 0x80
+        if (hasPass) flags = flags or 0x40
         variableHeader.write(flags)
         variableHeader.write((keepAliveSec ushr 8) and 0xFF)
         variableHeader.write(keepAliveSec and 0xFF)
@@ -662,6 +734,12 @@ class MqttWebSocketClient(
         if (will != null) {
             writeUtf8(payload, will.topic)
             writeUtf8(payload, will.message)
+        }
+        if (hasUser) {
+            writeUtf8(payload, cleanUser)
+        }
+        if (hasPass) {
+            writeUtf8(payload, password)
         }
 
         return buildFrame(0x10, variableHeader.toByteArray(), payload.toByteArray())
@@ -733,7 +811,21 @@ class MqttWebSocketClient(
         private const val CONNACK_TIMEOUT_MS = 10_000L
         private const val BASE_RETRY_MS = 3_000L
         private const val MAX_RETRY_MS = 30_000L
+        private const val FAILOVER_THRESHOLD_ATTEMPTS = 2
         private const val MAX_QOS0_QUEUE_BYTES = 384_000L
         internal const val MAX_INCOMING_PACKET_BYTES = 2 * 1024 * 1024
+
+        fun normalizeBrokerList(primary: String, backups: List<String> = emptyList()): List<String> {
+            val out = LinkedHashSet<String>()
+            val p = primary.trim().ifBlank { DEFAULT_BROKER_URL }
+            out.add(p)
+            backups.forEach { b ->
+                val clean = b.trim()
+                if (clean.startsWith("wss://", ignoreCase = true)) {
+                    out.add(clean)
+                }
+            }
+            return out.toList()
+        }
     }
 }

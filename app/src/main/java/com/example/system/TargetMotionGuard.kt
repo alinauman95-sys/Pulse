@@ -37,7 +37,8 @@ import kotlin.math.roundToInt
 class TargetMotionGuard(
     private val context: Context,
     private val onMotionDetected: (scorePct: Int, lens: CameraLensOption, base64Jpeg: String?, sirenEnabled: Boolean) -> Unit,
-    private val onGuardStatusChanged: (armed: Boolean, lens: CameraLensOption, message: String) -> Unit
+    private val onGuardStatusChanged: (armed: Boolean, lens: CameraLensOption, message: String) -> Unit,
+    private val onMotionClipBurst: ((clipId: String, frameIndex: Int, totalFrames: Int, lens: CameraLensOption, jpegBytes: ByteArray) -> Unit)? = null
 ) {
     private val active = AtomicBoolean(false)
     private val lock = Any()
@@ -121,12 +122,37 @@ class TargetMotionGuard(
             var flashCapturePending = false
             var flashPulseStartMs = 0L
             var pendingScorePct = 0
+            var activeBurstClipId = ""
+            var burstRemaining = 0
+            var burstNextIndex = 0
+            var lastBurstFrameMs = 0L
 
             reader.setOnImageAvailableListener({ r ->
                 val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
                 try {
                     if (!active.get()) return@setOnImageAvailableListener
                     val now = SystemClock.elapsedRealtime()
+
+                    if (burstRemaining > 0 && now - lastBurstFrameMs >= BURST_INTERVAL_MS) {
+                        lastBurstFrameMs = now
+                        val frameBytes = encodeYuvToJpeg(image, 58, sensorOrientation)
+                        val frameIdx = burstNextIndex
+                        burstNextIndex++
+                        burstRemaining--
+                        if (frameBytes != null) {
+                            onMotionClipBurst?.invoke(
+                                activeBurstClipId,
+                                frameIdx,
+                                BURST_TOTAL_FRAMES,
+                                lens,
+                                frameBytes
+                            )
+                        }
+                        if (burstRemaining == 0) {
+                            lastSampleMs = now
+                        }
+                        return@setOnImageAvailableListener
+                    }
 
                     if (flashCapturePending) {
                         if (now - flashPulseStartMs < FLASH_SETTLE_MS) return@setOnImageAvailableListener
@@ -140,6 +166,13 @@ class TargetMotionGuard(
                         }
                         prevGrid = sampleLumaGrid(image, GRID_W, GRID_H)
                         onMotionDetected(pendingScorePct, lens, b64, sirenEnabled)
+                        if (jpegBytes != null && onMotionClipBurst != null) {
+                            activeBurstClipId = "mc_${System.currentTimeMillis()}"
+                            onMotionClipBurst.invoke(activeBurstClipId, 0, BURST_TOTAL_FRAMES, lens, jpegBytes)
+                            burstRemaining = BURST_TOTAL_FRAMES - 1
+                            burstNextIndex = 1
+                            lastBurstFrameMs = now
+                        }
                         return@setOnImageAvailableListener
                     }
 
@@ -175,6 +208,13 @@ class TargetMotionGuard(
                         val jpegBytes = encodeYuvToJpeg(image, 62, sensorOrientation)
                         val b64 = jpegBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
                         onMotionDetected(scorePct, lens, b64, sirenEnabled)
+                        if (jpegBytes != null && onMotionClipBurst != null) {
+                            activeBurstClipId = "mc_${System.currentTimeMillis()}"
+                            onMotionClipBurst.invoke(activeBurstClipId, 0, BURST_TOTAL_FRAMES, lens, jpegBytes)
+                            burstRemaining = BURST_TOTAL_FRAMES - 1
+                            burstNextIndex = 1
+                            lastBurstFrameMs = now
+                        }
                     }
                 } finally {
                     image.close()
@@ -455,6 +495,8 @@ class TargetMotionGuard(
         const val SAMPLE_INTERVAL_MS = 700L
         const val ALERT_COOLDOWN_MS = 20_000L
         const val FLASH_SETTLE_MS = 280L
+        const val BURST_INTERVAL_MS = 450L
+        const val BURST_TOTAL_FRAMES = 4
         const val DARK_LUMA_THRESHOLD = 48.0
         const val GRID_W = 32
         const val GRID_H = 24

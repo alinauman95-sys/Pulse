@@ -2,12 +2,16 @@ package com.example.mqtt
 
 import android.util.Base64
 import com.example.data.BackupCrypto
+import com.example.model.AccessScopeProfile
 import com.example.model.AutomationThenAction
 import com.example.model.AutomationTrigger
 import com.example.model.CameraLensOption
 import com.example.model.CommandStatus
+import com.example.model.DisplayKioskState
+import com.example.model.DndFilterMode
 import com.example.model.IntruderAlertEvent
 import com.example.model.IntruderWatchConfig
+import com.example.model.LanEndpointInfo
 import com.example.model.MirroredNotification
 import com.example.model.MotionAlertEvent
 import com.example.model.NetworkTransport
@@ -15,6 +19,7 @@ import com.example.model.RemoteAction
 import com.example.model.RemoteAppInfo
 import com.example.model.RemoteAudioChunk
 import com.example.model.RemoteCapturedPhoto
+import com.example.model.RemoteFileItem
 import com.example.model.RemoteLocationFix
 import com.example.model.RemoteScreenFrame
 import com.example.model.RemoteScreenStatus
@@ -31,6 +36,10 @@ import com.example.model.TelemetrySample
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 object PulseTopics {
     private const val PREFIX = "pulselink/v1"
@@ -54,17 +63,21 @@ object PulseTopics {
         status: String,
         source: String,
         secretPin: String,
-        timestampMs: Long = System.currentTimeMillis()
+        timestampMs: Long = System.currentTimeMillis(),
+        guestPin: String? = null
     ): String {
         val cleanStatus = status.trim().uppercase()
         val cleanSource = source.trim()
-        val sig = CryptoAuth.signBody(secretPin, "$deviceId|$cleanStatus|$cleanSource|$timestampMs")
+        val canonical = "$deviceId|$cleanStatus|$cleanSource|$timestampMs"
+        val sig = CryptoAuth.signBody(secretPin, canonical)
+        val gsig = guestPin?.takeIf { it.length >= 8 }?.let { CryptoAuth.signBody(it, canonical) }
         return JSONObject().apply {
             put("deviceId", deviceId)
             put("status", cleanStatus)
             put("source", cleanSource)
             put("ts", timestampMs)
             put("sig", sig)
+            if (!gsig.isNullOrBlank()) put("gsig", gsig)
         }.toString()
     }
 
@@ -76,7 +89,8 @@ object PulseTopics {
         source: String,
         ts: Long,
         sig: String,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        gsig: String = ""
     ): Boolean {
         if (deviceId.isBlank() || status.isBlank() || source.isBlank() || ts <= 0L) return false
         if (expectedDeviceId != null && deviceId != expectedDeviceId) return false
@@ -84,7 +98,9 @@ object PulseTopics {
             return false
         }
         val cleanStatus = status.trim().uppercase()
-        return CryptoAuth.verifyBody(secretPin, "$deviceId|$cleanStatus|$source|$ts", sig)
+        val canonical = "$deviceId|$cleanStatus|$source|$ts"
+        if (CryptoAuth.verifyBody(secretPin, canonical, sig)) return true
+        return gsig.isNotBlank() && CryptoAuth.verifyBody(secretPin, canonical, gsig)
     }
 
     fun parseSignedPresence(
@@ -98,6 +114,7 @@ object PulseTopics {
         val source = obj.optString("source", "LWT").trim()
         val ts = obj.optLong("ts", 0L)
         val sig = obj.optString("sig", "")
+        val gsig = obj.optString("gsig", "")
         if (!verifyPresenceFields(
                 secretPin = secretPin,
                 expectedDeviceId = expectedDeviceId,
@@ -105,7 +122,8 @@ object PulseTopics {
                 status = status,
                 source = source,
                 ts = ts,
-                sig = sig
+                sig = sig,
+                gsig = gsig
             )
         ) {
             return null
@@ -201,10 +219,13 @@ object PulseTopics {
     fun buildSignedLocationMediaJson(
         commandId: String,
         location: RemoteLocationFix,
-        secretPin: String
+        secretPin: String,
+        guestPin: String? = null
     ): String {
         val ts = System.currentTimeMillis()
-        val sig = CryptoAuth.signBody(secretPin, "$commandId|LOCATION|$ts")
+        val canonical = "$commandId|LOCATION|$ts"
+        val sig = CryptoAuth.signBody(secretPin, canonical)
+        val gsig = guestPin?.takeIf { it.length >= 8 }?.let { CryptoAuth.signBody(it, canonical) }
         return JSONObject().apply {
             put("id", commandId)
             put("kind", "LOCATION")
@@ -214,6 +235,7 @@ object PulseTopics {
             put("provider", location.provider)
             put("ts", ts)
             put("sig", sig)
+            if (!gsig.isNullOrBlank()) put("gsig", gsig)
         }.toString()
     }
 
@@ -279,6 +301,7 @@ object PulseTopics {
             put("quality", status.quality.name)
             put("autoStopMin", status.autoStopMin)
             put("zoom", status.zoomRatio.toDouble())
+            put("nc", status.noiseCancellation)
             put("message", status.message.take(200))
             put("ts", ts)
             put("sig", sig)
@@ -507,6 +530,133 @@ object PulseTopics {
         }.toString()
     }
 
+    fun buildSignedClipFrameJson(
+        frameId: String,
+        clipId: String,
+        frameIndex: Int,
+        totalFrames: Int,
+        source: String,
+        reason: String,
+        lens: CameraLensOption,
+        base64Jpeg: String,
+        secretPin: String,
+        guestPin: String? = null
+    ): String {
+        val ts = System.currentTimeMillis()
+        val canonical = "$frameId|CLIP_FRAME|$ts"
+        val sig = CryptoAuth.signBody(secretPin, canonical)
+        val gsig = guestPin?.takeIf { it.length >= 8 }?.let { CryptoAuth.signBody(it, canonical) }
+        return JSONObject().apply {
+            put("id", frameId)
+            put("kind", "CLIP_FRAME")
+            put("clipId", clipId.take(40))
+            put("idx", frameIndex.coerceIn(0, 10))
+            put("total", totalFrames.coerceIn(1, 10))
+            put("source", source.take(24))
+            put("reason", reason.take(80))
+            put("lens", lens.name)
+            put("base64", base64Jpeg)
+            put("ts", ts)
+            put("sig", sig)
+            if (!gsig.isNullOrBlank()) put("gsig", gsig)
+        }.toString()
+    }
+
+    fun buildSignedDisplayStatusJson(
+        statusId: String,
+        state: DisplayKioskState,
+        secretPin: String
+    ): String {
+        val ts = System.currentTimeMillis()
+        val sig = CryptoAuth.signBody(secretPin, "$statusId|DISPLAY_STATUS|$ts")
+        return JSONObject().apply {
+            put("id", statusId)
+            put("kind", "DISPLAY_STATUS")
+            put("brightnessPct", state.brightnessPct.coerceIn(0, 100))
+            put("autoBrightness", state.autoBrightness)
+            put("canWriteSettings", state.canWriteSettings)
+            put("dndMode", state.dndMode.name)
+            put("dndGranted", state.dndPolicyGranted)
+            put("keepAwake", state.keepAwake)
+            put("ts", ts)
+            put("sig", sig)
+        }.toString()
+    }
+
+    fun buildSignedFileListJson(
+        listId: String,
+        folderLabel: String,
+        items: List<RemoteFileItem>,
+        lanEndpoint: LanEndpointInfo?,
+        secretPin: String
+    ): String {
+        val ts = System.currentTimeMillis()
+        val sig = CryptoAuth.signBody(secretPin, "$listId|FILE_LIST|$ts")
+        val arr = JSONArray()
+        items.take(80).forEach { f ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", f.id.take(256))
+                    put("name", sanitizeDropFileName(f.name))
+                    put("mime", sanitizeDropMimeType(f.mimeType))
+                    put("size", f.sizeBytes.coerceAtLeast(0L))
+                    put("mod", f.modifiedAtMs)
+                    put("src", f.source.take(16))
+                }
+            )
+        }
+        return JSONObject().apply {
+            put("id", listId)
+            put("kind", "FILE_LIST")
+            put("folder", folderLabel.take(64))
+            put("files", arr)
+            if (lanEndpoint != null) {
+                put("lan", JSONObject().apply {
+                    put("host", lanEndpoint.host)
+                    put("port", lanEndpoint.port)
+                    put("token", lanEndpoint.sessionToken)
+                    put("exp", lanEndpoint.expiresAtMs)
+                })
+            }
+            put("ts", ts)
+            put("sig", sig)
+        }.toString()
+    }
+
+    fun buildSignedFileChunkJson(
+        chunkId: String,
+        transferId: String,
+        fileName: String,
+        mimeType: String,
+        totalSizeBytes: Long,
+        chunkIndex: Int,
+        totalChunks: Int,
+        encryptedEnvelope: String,
+        secretPin: String
+    ): String {
+        val ts = System.currentTimeMillis()
+        val sig = CryptoAuth.signBody(secretPin, "$chunkId|FILE_CHUNK|$ts")
+        return JSONObject().apply {
+            put("id", chunkId)
+            put("kind", "FILE_CHUNK")
+            put("transferId", transferId.take(40))
+            put("name", sanitizeDropFileName(fileName))
+            put("mime", sanitizeDropMimeType(mimeType))
+            put("totalSize", totalSizeBytes.coerceAtLeast(0L))
+            put("idx", chunkIndex.coerceAtLeast(0))
+            put("total", totalChunks.coerceAtLeast(1))
+            put("envelope", encryptedEnvelope)
+            put("ts", ts)
+            put("sig", sig)
+        }.toString()
+    }
+
+    fun sanitizeRemoteFileId(raw: String): String {
+        val trimmed = raw.trim().take(256)
+        if (trimmed.contains("..") || trimmed.any { it.isISOControl() }) return ""
+        return trimmed
+    }
+
     fun sanitizeDropFileName(raw: String): String {
         val leaf = raw.substringAfterLast('/').substringAfterLast('\\').trim()
         val cleaned = leaf.replace(Regex("[^A-Za-z0-9._\\- ]"), "_").take(80).trim()
@@ -546,11 +696,13 @@ object PulseTopics {
         deviceId: String,
         displayName: String,
         snapshot: TargetTelemetrySnapshot,
-        secretPin: String
+        secretPin: String,
+        guestPin: String? = null
     ): String {
         val ts = System.currentTimeMillis()
         val canonical = "$deviceId|$displayName|${snapshot.batteryPct}|${snapshot.charging}|${snapshot.networkTransport.name}|${snapshot.torchOn}|${snapshot.volumePct}|${snapshot.ringing}|${snapshot.ringerMode.name}|${snapshot.accessibilityEnabled}|${snapshot.storageFreeMb}|${snapshot.ramFreePct}|${snapshot.batteryTempTenthsC}|$ts"
         val sig = CryptoAuth.signBody(secretPin, canonical)
+        val gsig = guestPin?.takeIf { it.length >= 8 }?.let { CryptoAuth.signBody(it, canonical) }
         return JSONObject().apply {
             put("deviceId", deviceId)
             put("displayName", displayName)
@@ -567,6 +719,7 @@ object PulseTopics {
             put("batteryTempTenthsC", snapshot.batteryTempTenthsC)
             put("ts", ts)
             put("sig", sig)
+            if (!gsig.isNullOrBlank()) put("gsig", gsig)
         }.toString()
     }
 
@@ -587,11 +740,13 @@ object PulseTopics {
         ramFreePct: Int = 0,
         batteryTempTenthsC: Int = 0,
         ts: Long,
-        sig: String
+        sig: String,
+        gsig: String = ""
     ): Boolean {
         if (expectedDeviceId != null && deviceId != expectedDeviceId) return false
         val canonical = "$deviceId|$displayName|$batteryPct|$charging|$network|$torchOn|$volumePct|$ringing|$ringerModeRaw|$accessibilityEnabled|$storageFreeMb|$ramFreePct|$batteryTempTenthsC|$ts"
-        return CryptoAuth.verifyBody(secretPin, canonical, sig)
+        if (CryptoAuth.verifyBody(secretPin, canonical, sig)) return true
+        return gsig.isNotBlank() && CryptoAuth.verifyBody(secretPin, canonical, gsig)
     }
 
     fun parseTelemetry(
@@ -615,6 +770,7 @@ object PulseTopics {
         val batteryTempTenthsC = obj.optInt("batteryTempTenthsC", 0)
         val ts = obj.optLong("ts", 0L)
         val sig = obj.optString("sig", "")
+        val gsig = obj.optString("gsig", "")
 
         if (!verifyTelemetryFields(
                 secretPin = secretPin,
@@ -633,7 +789,8 @@ object PulseTopics {
                 ramFreePct = ramFreePct,
                 batteryTempTenthsC = batteryTempTenthsC,
                 ts = ts,
-                sig = sig
+                sig = sig,
+                gsig = gsig
             )
         ) {
             return null
@@ -684,6 +841,32 @@ object PulseTopics {
             val encryptedEnvelope: String,
             val timestampMs: Long
         ) : ParsedMedia()
+        data class ClipFrame(
+            val clipId: String,
+            val frameIndex: Int,
+            val totalFrames: Int,
+            val source: String,
+            val reason: String,
+            val lens: CameraLensOption,
+            val jpegBytes: ByteArray,
+            val capturedAtMs: Long
+        ) : ParsedMedia()
+        data class DisplayStatus(val state: DisplayKioskState) : ParsedMedia()
+        data class FileList(
+            val folderLabel: String,
+            val files: List<RemoteFileItem>,
+            val lanEndpoint: LanEndpointInfo?
+        ) : ParsedMedia()
+        data class FileChunk(
+            val transferId: String,
+            val fileName: String,
+            val mimeType: String,
+            val totalSizeBytes: Long,
+            val chunkIndex: Int,
+            val totalChunks: Int,
+            val encryptedEnvelope: String,
+            val timestampMs: Long
+        ) : ParsedMedia()
     }
 
     fun parseIntercomChunk(jsonRaw: String, secretPin: String): Pair<String, RemoteAudioChunk>? {
@@ -724,8 +907,11 @@ object PulseTopics {
         if (id.isBlank() || kind.isBlank()) return null
         val ts = obj.optLong("ts", 0L)
         val sig = obj.optString("sig", "")
+        val gsig = obj.optString("gsig", "")
         if (!CryptoAuth.isTimestampFresh(ts)) return null
-        if (!CryptoAuth.verifyBody(secretPin, "$id|$kind|$ts", sig)) return null
+        val verified = CryptoAuth.verifyBody(secretPin, "$id|$kind|$ts", sig) ||
+            (gsig.isNotBlank() && CryptoAuth.verifyBody(secretPin, "$id|$kind|$ts", gsig))
+        if (!verified) return null
 
         return when (kind) {
             "PHOTO" -> {
@@ -801,7 +987,8 @@ object PulseTopics {
                     message = obj.optString("message", "").take(200),
                     updatedAtMs = ts,
                     autoStopMin = obj.optInt("autoStopMin", 5).coerceIn(0, 60),
-                    zoomRatio = obj.optDouble("zoom", 1.0).toFloat().coerceIn(1.0f, 3.0f)
+                    zoomRatio = obj.optDouble("zoom", 1.0).toFloat().coerceIn(1.0f, 3.0f),
+                    noiseCancellation = obj.optBoolean("nc", true)
                 )
             )
             "SCREEN_FRAME" -> {
@@ -914,6 +1101,89 @@ object PulseTopics {
                     mimeType = sanitizeDropMimeType(obj.optString("mime", "application/octet-stream")),
                     isNote = obj.optBoolean("isNote", false),
                     sizeBytes = obj.optInt("size", 0).coerceAtLeast(0),
+                    encryptedEnvelope = env,
+                    timestampMs = ts
+                )
+            }
+            "CLIP_FRAME" -> {
+                val clipId = obj.optString("clipId").trim().take(40)
+                val b64 = obj.optString("base64")
+                if (clipId.isBlank() || b64.isBlank() || b64.length > 600_000) return null
+                val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return null
+                ParsedMedia.ClipFrame(
+                    clipId = clipId,
+                    frameIndex = obj.optInt("idx", 0).coerceIn(0, 10),
+                    totalFrames = obj.optInt("total", 4).coerceIn(1, 10),
+                    source = obj.optString("source", "MOTION").take(24),
+                    reason = obj.optString("reason", "Incident frame").take(80),
+                    lens = CameraLensOption.fromRaw(obj.optString("lens", "BACK")),
+                    jpegBytes = bytes,
+                    capturedAtMs = ts
+                )
+            }
+            "DISPLAY_STATUS" -> ParsedMedia.DisplayStatus(
+                DisplayKioskState(
+                    brightnessPct = obj.optInt("brightnessPct", 50).coerceIn(0, 100),
+                    autoBrightness = obj.optBoolean("autoBrightness", false),
+                    canWriteSettings = obj.optBoolean("canWriteSettings", false),
+                    dndMode = DndFilterMode.fromRaw(obj.optString("dndMode")),
+                    dndPolicyGranted = obj.optBoolean("dndGranted", false),
+                    keepAwake = obj.optBoolean("keepAwake", false),
+                    updatedAtMs = ts
+                )
+            )
+            "FILE_LIST" -> {
+                val arr = obj.optJSONArray("files") ?: JSONArray()
+                val items = buildList {
+                    for (i in 0 until minOf(arr.length(), 80)) {
+                        val f = arr.optJSONObject(i) ?: continue
+                        val fid = sanitizeRemoteFileId(f.optString("id"))
+                        if (fid.isBlank()) continue
+                        add(
+                            RemoteFileItem(
+                                id = fid,
+                                name = sanitizeDropFileName(f.optString("name", "file.bin")),
+                                mimeType = sanitizeDropMimeType(f.optString("mime")),
+                                sizeBytes = f.optLong("size", 0L).coerceAtLeast(0L),
+                                modifiedAtMs = f.optLong("mod", 0L),
+                                source = f.optString("src", "SAF").take(16)
+                            )
+                        )
+                    }
+                }
+                val lanObj = obj.optJSONObject("lan")
+                val lan = if (lanObj != null) {
+                    val host = lanObj.optString("host").trim()
+                    val port = lanObj.optInt("port", 0)
+                    val token = lanObj.optString("token").trim()
+                    if (host.isNotBlank() && port in 1024..65535 && token.isNotBlank()) {
+                        LanEndpointInfo(
+                            host = host,
+                            port = port,
+                            sessionToken = token,
+                            expiresAtMs = lanObj.optLong("exp", 0L)
+                        )
+                    } else null
+                } else null
+                ParsedMedia.FileList(
+                    folderLabel = obj.optString("folder", "Shared Folder").take(64),
+                    files = items,
+                    lanEndpoint = lan
+                )
+            }
+            "FILE_CHUNK" -> {
+                val transferId = obj.optString("transferId").trim().take(40)
+                val env = obj.optString("envelope", "").trim()
+                if (transferId.isBlank() || env.isBlank() || env.length > 524_288) return null
+                val totalChunks = obj.optInt("total", 1).coerceIn(1, 200)
+                val idx = obj.optInt("idx", 0).coerceIn(0, totalChunks - 1)
+                ParsedMedia.FileChunk(
+                    transferId = transferId,
+                    fileName = sanitizeDropFileName(obj.optString("name", "transfer.bin")),
+                    mimeType = sanitizeDropMimeType(obj.optString("mime")),
+                    totalSizeBytes = obj.optLong("totalSize", 0L).coerceAtLeast(0L),
+                    chunkIndex = idx,
+                    totalChunks = totalChunks,
                     encryptedEnvelope = env,
                     timestampMs = ts
                 )
@@ -1036,4 +1306,66 @@ object PulseTopics {
         }
         return null
     }
+
+    fun isActionAllowedForScope(action: RemoteAction, scope: AccessScopeProfile): Boolean {
+        return when (scope) {
+            AccessScopeProfile.ADMIN -> true
+            AccessScopeProfile.MONITOR_ONLY -> action in MONITOR_ONLY_ACTIONS
+            AccessScopeProfile.STANDARD -> action !in STANDARD_RESTRICTED_ACTIONS
+        }
+    }
+
+    fun computePathDistanceMeters(fixes: List<RemoteLocationFix>): Double {
+        if (fixes.size < 2) return 0.0
+        var total = 0.0
+        for (i in 1 until fixes.size) {
+            val prev = fixes[i - 1]
+            val curr = fixes[i]
+            total += haversineMeters(prev.latitude, prev.longitude, curr.latitude, curr.longitude)
+        }
+        return total
+    }
+
+    private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val r = 6_371_000.0
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val a = sin(dLat / 2) * sin(dLat / 2) +
+            cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+            sin(dLon / 2) * sin(dLon / 2)
+        val c = 2 * atan2(sqrt(a), sqrt(1.0 - a))
+        return r * c
+    }
+
+    private val MONITOR_ONLY_ACTIONS = setOf(
+        RemoteAction.PING,
+        RemoteAction.LOCATE_PING,
+        RemoteAction.CAMERA_SNAP,
+        RemoteAction.STREAM_START,
+        RemoteAction.STREAM_STOP,
+        RemoteAction.STREAM_ZOOM,
+        RemoteAction.STREAM_NC,
+        RemoteAction.CLIPBOARD_PULL,
+        RemoteAction.APP_LIST,
+        RemoteAction.BROWSE_FILES,
+        RemoteAction.FILE_PULL,
+        RemoteAction.DISPLAY_STATUS,
+        RemoteAction.SCREEN_START,
+        RemoteAction.SCREEN_STOP,
+        RemoteAction.SHELL_EXEC
+    )
+
+    private val STANDARD_RESTRICTED_ACTIONS = setOf(
+        RemoteAction.PIN_ROTATE,
+        RemoteAction.NAV_LOCK,
+        RemoteAction.CALL_DIAL,
+        RemoteAction.SMS_COMPOSE,
+        RemoteAction.OPEN_URL,
+        RemoteAction.APP_LAUNCH,
+        RemoteAction.RULES_SYNC,
+        RemoteAction.SCREEN_TOUCH,
+        RemoteAction.SCREEN_SWIPE,
+        RemoteAction.SCREEN_TYPE,
+        RemoteAction.SCREEN_KEY
+    )
 }

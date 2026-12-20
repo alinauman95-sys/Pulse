@@ -1,17 +1,30 @@
 package com.example
 
+import com.example.data.AuditLogExporter
 import com.example.data.BackupCrypto
 import com.example.data.PairingStore
+import com.example.model.AccessScopeProfile
 import com.example.model.CameraLensOption
+import com.example.model.CommandRecord
+import com.example.model.CommandStatus
+import com.example.model.ConnectionEventRecord
 import com.example.model.ConnectionEventType
+import com.example.model.DeviceRole
+import com.example.model.DndFilterMode
 import com.example.model.GuardSensitivity
+import com.example.model.GuestAccessConfig
+import com.example.model.PersistentStoreSnapshot
 import com.example.model.RemoteAction
+import com.example.model.RemoteLocationFix
+import com.example.model.SavedTargetDevice
 import com.example.model.StreamAudioState
 import com.example.model.StreamAutoStopOption
 import com.example.model.StreamQuality
 import com.example.model.StreamVideoState
+import com.example.model.TelemetrySample
 import com.example.mqtt.CryptoAuth
 import com.example.mqtt.G711UlawCodec
+import com.example.mqtt.LiveAudioNoiseReducer
 import com.example.mqtt.MqttTopicSubscription
 import com.example.mqtt.MqttWebSocketClient
 import com.example.mqtt.MqttWillConfig
@@ -23,7 +36,10 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 class PulseProtocolTest {
 
@@ -760,5 +776,235 @@ class PulseProtocolTest {
         assertFalse(PulseTopics.isValidPackageName("singleword"))
         assertFalse(PulseTopics.isValidPackageName("com..double"))
         assertFalse(PulseTopics.isValidPackageName("123.invalid.pkg"))
+    }
+
+    @Test
+    fun multiBrokerNormalizeAndMqttAuthConnectFlags_encodeCorrectly() {
+        val brokers = MqttWebSocketClient.normalizeBrokerList(
+            primary = "wss://primary.example.com:8884/mqtt",
+            backups = listOf(
+                "wss://primary.example.com:8884/mqtt",
+                "ws://insecure.example.com:8083/mqtt",
+                "wss://backup1.example.com:8884/mqtt",
+                "  wss://backup2.example.com:8884/mqtt  ",
+                "invalid-url"
+            )
+        )
+        assertEquals(
+            listOf(
+                "wss://primary.example.com:8884/mqtt",
+                "wss://backup1.example.com:8884/mqtt",
+                "wss://backup2.example.com:8884/mqtt"
+            ),
+            brokers
+        )
+
+        val client = MqttWebSocketClient()
+        val authPkt = client.encodeConnectPacket(
+            clientId = "pl_ctrl_auth",
+            cleanSession = false,
+            keepAliveSec = 30,
+            will = null,
+            username = "pulse_user",
+            password = "secret_pw"
+        )
+        assertEquals(0x10.toByte(), authPkt[0])
+        var idx = 1
+        while ((authPkt[idx].toInt() and 0x80) != 0) idx++
+        idx++
+        // Connect flags sit after 2-byte len + "MQTT" (4 bytes) + protocol level (1 byte) = +7
+        val connectFlags = authPkt[idx + 7].toInt() and 0xFF
+        // Username (0x80) + Password (0x40) bits set, cleanSession (0x02) cleared
+        assertEquals(0xC0, connectFlags)
+
+        // Encoded UTF-8 username & password present in payload tail
+        val pktText = String(authPkt, Charsets.UTF_8)
+        assertTrue(pktText.contains("pulse_user"))
+        assertTrue(pktText.contains("secret_pw"))
+
+        // Password without username must NOT set password bit
+        val noUserPkt = client.encodeConnectPacket(
+            clientId = "pl_ctrl_nouser",
+            cleanSession = true,
+            keepAliveSec = 30,
+            will = null,
+            username = "",
+            password = "orphan_password"
+        )
+        var nIdx = 1
+        while ((noUserPkt[nIdx].toInt() and 0x80) != 0) nIdx++
+        nIdx++
+        assertEquals(0x02, noUserPkt[nIdx + 7].toInt() and 0xFF)
+    }
+
+    @Test
+    fun scopedGuestAccessAndDualSignatures_enforcePermissionsAndExpiry() {
+        val now = 1_700_000_000_000L
+        assertFalse(GuestAccessConfig(enabled = false, guestPin = "GUEST12345").isCurrentlyActive(now))
+        assertFalse(GuestAccessConfig(enabled = true, guestPin = "SHORT").isCurrentlyActive(now))
+        assertFalse(GuestAccessConfig(enabled = true, guestPin = "GUEST12345", expiresAtMs = now - 1L).isCurrentlyActive(now))
+        assertTrue(GuestAccessConfig(enabled = true, guestPin = "GUEST12345", expiresAtMs = now + 60_000L).isCurrentlyActive(now))
+        assertTrue(GuestAccessConfig(enabled = true, guestPin = "GUEST12345", expiresAtMs = 0L).isCurrentlyActive(now))
+
+        // MONITOR_ONLY scope
+        assertTrue(PulseTopics.isActionAllowedForScope(RemoteAction.PING, AccessScopeProfile.MONITOR_ONLY))
+        assertTrue(PulseTopics.isActionAllowedForScope(RemoteAction.LOCATE_PING, AccessScopeProfile.MONITOR_ONLY))
+        assertTrue(PulseTopics.isActionAllowedForScope(RemoteAction.BROWSE_FILES, AccessScopeProfile.MONITOR_ONLY))
+        assertTrue(PulseTopics.isActionAllowedForScope(RemoteAction.DISPLAY_STATUS, AccessScopeProfile.MONITOR_ONLY))
+        assertFalse(PulseTopics.isActionAllowedForScope(RemoteAction.TORCH_ON, AccessScopeProfile.MONITOR_ONLY))
+        assertFalse(PulseTopics.isActionAllowedForScope(RemoteAction.PIN_ROTATE, AccessScopeProfile.MONITOR_ONLY))
+        assertFalse(PulseTopics.isActionAllowedForScope(RemoteAction.NAV_LOCK, AccessScopeProfile.MONITOR_ONLY))
+
+        // STANDARD scope
+        assertTrue(PulseTopics.isActionAllowedForScope(RemoteAction.TORCH_ON, AccessScopeProfile.STANDARD))
+        assertTrue(PulseTopics.isActionAllowedForScope(RemoteAction.DISPLAY_BRIGHTNESS, AccessScopeProfile.STANDARD))
+        assertTrue(PulseTopics.isActionAllowedForScope(RemoteAction.DND_MODE, AccessScopeProfile.STANDARD))
+        assertFalse(PulseTopics.isActionAllowedForScope(RemoteAction.PIN_ROTATE, AccessScopeProfile.STANDARD))
+        assertFalse(PulseTopics.isActionAllowedForScope(RemoteAction.NAV_LOCK, AccessScopeProfile.STANDARD))
+        assertFalse(PulseTopics.isActionAllowedForScope(RemoteAction.CALL_DIAL, AccessScopeProfile.STANDARD))
+
+        // ADMIN scope allows all
+        RemoteAction.entries.forEach { action ->
+            assertTrue(PulseTopics.isActionAllowedForScope(action, AccessScopeProfile.ADMIN))
+        }
+
+        // Dual gsig verification on Presence & Telemetry fields
+        val adminPin = "ADMINPIN1234"
+        val guestPin = "GUESTPIN5678"
+        val pCanonical = "PL-DUAL1|ONLINE|TARGET|$now"
+        val pSig = CryptoAuth.signBody(adminPin, pCanonical)
+        val pGsig = CryptoAuth.signBody(guestPin, pCanonical)
+        assertTrue(PulseTopics.verifyPresenceFields(adminPin, "PL-DUAL1", "PL-DUAL1", "ONLINE", "TARGET", now, pSig, now, pGsig))
+        assertTrue(PulseTopics.verifyPresenceFields(guestPin, "PL-DUAL1", "PL-DUAL1", "ONLINE", "TARGET", now, pSig, now, pGsig))
+        assertFalse(PulseTopics.verifyPresenceFields("BADPIN123456", "PL-DUAL1", "PL-DUAL1", "ONLINE", "TARGET", now, pSig, now, pGsig))
+
+        val tCanonical = "PL-DUAL1|Desk|82|true|WIFI|false|60|false|NORMAL|true|4000|55|340|$now"
+        val tSig = CryptoAuth.signBody(adminPin, tCanonical)
+        val tGsig = CryptoAuth.signBody(guestPin, tCanonical)
+        assertTrue(PulseTopics.verifyTelemetryFields(adminPin, "PL-DUAL1", "PL-DUAL1", "Desk", 82, true, "WIFI", false, 60, false, "NORMAL", true, 4000, 55, 340, now, tSig, tGsig))
+        assertTrue(PulseTopics.verifyTelemetryFields(guestPin, "PL-DUAL1", "PL-DUAL1", "Desk", 82, true, "WIFI", false, 60, false, "NORMAL", true, 4000, 55, 340, now, tSig, tGsig))
+        assertFalse(PulseTopics.verifyTelemetryFields("BADPIN123456", "PL-DUAL1", "PL-DUAL1", "Desk", 82, true, "WIFI", false, 60, false, "NORMAL", true, 4000, 55, 340, now, tSig, tGsig))
+    }
+
+    @Test
+    fun locationTrailDistanceDisplayEnumsAndRemoteFileSanitizer_behaveCorrectly() {
+        val fixes = listOf(
+            RemoteLocationFix(0.0, 0.0, 10f, "gps", 1000L),
+            RemoteLocationFix(0.0, 0.001, 10f, "gps", 2000L),
+            RemoteLocationFix(0.001, 0.001, 10f, "gps", 3000L)
+        )
+        val totalDist = PulseTopics.computePathDistanceMeters(fixes)
+        assertTrue("Expected ~222m path, got $totalDist", totalDist in 215.0..230.0)
+        assertEquals(0.0, PulseTopics.computePathDistanceMeters(fixes.take(1)), 0.01)
+
+        assertEquals(DndFilterMode.PRIORITY, DndFilterMode.fromRaw("priority"))
+        assertEquals(DndFilterMode.ALARMS, DndFilterMode.fromInterruptionFilter(4))
+        assertEquals(RemoteAction.DISPLAY_BRIGHTNESS, RemoteAction.fromRaw("DISPLAY_BRIGHTNESS"))
+        assertEquals(RemoteAction.KEEP_AWAKE, RemoteAction.fromRaw("keep_awake"))
+        assertEquals(RemoteAction.BROWSE_FILES, RemoteAction.fromRaw("BROWSE_FILES"))
+        assertEquals(RemoteAction.FILE_PULL, RemoteAction.fromRaw("file_pull"))
+        assertEquals(ConnectionEventType.ACCESS_DENIED, ConnectionEventType.fromRaw("ACCESS_DENIED"))
+        assertEquals(ConnectionEventType.BROKER_FAILOVER, ConnectionEventType.fromRaw("BROKER_FAILOVER"))
+
+        assertEquals("", PulseTopics.sanitizeRemoteFileId("drop:../../etc/passwd"))
+        assertEquals("", PulseTopics.sanitizeRemoteFileId("bad\u0000id"))
+        assertEquals("drop:report.pdf", PulseTopics.sanitizeRemoteFileId("  drop:report.pdf  "))
+    }
+
+    @Test
+    fun auditCsvExporter_redactsSecretsAndNeutralizesCsvInjection() {
+        assertEquals("\"'=CMD|'/C calc'!A0\"", AuditLogExporter.escapeCsvCell("=CMD|'/C calc'!A0"))
+        assertEquals("\"'+1234\"", AuditLogExporter.escapeCsvCell("+1234"))
+        assertEquals("\"'-1234\"", AuditLogExporter.escapeCsvCell("-1234"))
+        assertEquals("\"'@SUM(A1)\"", AuditLogExporter.escapeCsvCell("@SUM(A1)"))
+
+        val redacted = AuditLogExporter.redactSensitiveText("Auth failed pin=A9K2M7P4R8T3 token:XYZ12345 secret=topsecret")
+        assertFalse(redacted.contains("A9K2M7P4R8T3"))
+        assertFalse(redacted.contains("XYZ12345"))
+        assertFalse(redacted.contains("topsecret"))
+
+        val snap = PersistentStoreSnapshot(
+            role = DeviceRole.CONTROLLER,
+            activeTargetId = "PL-AUDIT1",
+            savedTargets = listOf(SavedTargetDevice("PL-AUDIT1", "SUPERSECRET9", "Audit Phone")),
+            brokerUsername = "secretuser",
+            brokerPassword = "secretpassword",
+            guestAccess = GuestAccessConfig(enabled = true, guestPin = "GUEST998877", scope = AccessScopeProfile.MONITOR_ONLY)
+        )
+        val csv = AuditLogExporter.buildRedactedCsv(
+            snapshot = snap,
+            events = listOf(
+                ConnectionEventRecord("e1", ConnectionEventType.BROKER_FAILOVER, "Switched with pin=SUPERSECRET9", 1_700_000_000_000L)
+            ),
+            commands = listOf(
+                CommandRecord("c1", RemoteAction.PING, null, CommandStatus.ACKED, "Pong password=secretpassword", 1_700_000_001_000L)
+            ),
+            telemetryHistory = listOf(TelemetrySample(1_700_000_002_000L, 84, 34.5f, 48)),
+            activeBrokerUrl = "wss://u:pass@broker.example.com:8884/mqtt"
+        )
+        assertTrue(csv.contains("BROKER_FAILOVER"))
+        assertTrue(csv.contains("BAT_84"))
+        assertFalse(csv.contains("SUPERSECRET9"))
+        assertFalse(csv.contains("secretpassword"))
+        assertFalse(csv.contains("GUEST998877"))
+        assertFalse(csv.contains("u:pass@"))
+    }
+
+    @Test
+    fun liveAudioNoiseCancellation_protocolAndDspFilterWorkCorrectly() {
+        assertEquals(RemoteAction.STREAM_NC, RemoteAction.fromRaw("STREAM_NC"))
+        assertEquals(RemoteAction.STREAM_NC, RemoteAction.fromRaw("stream_nc"))
+        assertTrue(PulseTopics.isActionAllowedForScope(RemoteAction.STREAM_NC, AccessScopeProfile.MONITOR_ONLY))
+        assertTrue(PulseTopics.isActionAllowedForScope(RemoteAction.STREAM_NC, AccessScopeProfile.STANDARD))
+        assertTrue(PulseTopics.isActionAllowedForScope(RemoteAction.STREAM_NC, AccessScopeProfile.ADMIN))
+
+        val pin = "A9K2M7P4R8T3"
+        val ts = 1_700_000_000_000L
+        val ncSig = CryptoAuth.signCommand(pin, "cmd-nc-1", RemoteAction.STREAM_NC.name, "ON", ts)
+        assertTrue(CryptoAuth.verifyCommandSignature(pin, "cmd-nc-1", RemoteAction.STREAM_NC.name, "ON", ts, ncSig))
+
+        val defaultStatus = com.example.model.RemoteStreamStatus()
+        assertTrue(defaultStatus.noiseCancellation)
+
+        val sr = 8000
+        val reducer = LiveAudioNoiseReducer(sampleRateHz = sr, highPassCutoffHz = 110f, enableLowPassDeHiss = true)
+
+        fun rmsOf(samples: ShortArray, start: Int = 0): Double {
+            var sum = 0.0
+            val count = (samples.size - start).coerceAtLeast(1)
+            for (i in start until samples.size) {
+                val v = samples[i].toDouble()
+                sum += v * v
+            }
+            return sqrt(sum / count)
+        }
+
+        // Low-level steady background hum (~180 amplitude) should be significantly attenuated
+        val noise = ShortArray(sr / 2) { i ->
+            (180.0 * sin(2.0 * PI * 320.0 * i / sr)).toInt().toShort()
+        }
+        val inputNoiseRms = rmsOf(noise, sr / 4)
+        reducer.processInPlace(noise)
+        val outputNoiseRms = rmsOf(noise, sr / 4)
+        assertTrue("Expected noise RMS to drop sharply ($inputNoiseRms -> $outputNoiseRms)", outputNoiseRms < inputNoiseRms * 0.35)
+
+        // Loud voice-band tone (800 Hz, ~9000 amplitude) should pass through strongly
+        val speech = ShortArray(sr / 2) { i ->
+            (9000.0 * sin(2.0 * PI * 800.0 * i / sr)).toInt().toShort()
+        }
+        val inputSpeechRms = rmsOf(speech, sr / 4)
+        reducer.processInPlace(speech)
+        val outputSpeechRms = rmsOf(speech, sr / 4)
+        assertTrue("Expected speech RMS preserved ($inputSpeechRms -> $outputSpeechRms)", outputSpeechRms > inputSpeechRms * 0.7)
+
+        // Reset should cleanly re-initialize filter state and handle empty buffer safely
+        reducer.reset()
+        reducer.processInPlace(shortArrayOf())
+        val afterReset = ShortArray(sr / 2) { i ->
+            (180.0 * sin(2.0 * PI * 320.0 * i / sr)).toInt().toShort()
+        }
+        reducer.processInPlace(afterReset)
+        val resetNoiseRms = rmsOf(afterReset, sr / 4)
+        assertTrue("Expected post-reset attenuation ($inputNoiseRms -> $resetNoiseRms)", resetNoiseRms < inputNoiseRms * 0.35)
     }
 }

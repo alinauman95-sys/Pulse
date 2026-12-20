@@ -99,7 +99,9 @@ data class TargetServiceRuntimeState(
     val intruderWatchArmed: Boolean = false,
     val intruderStatusMessage: String = "",
     val receivedDrops: List<EncryptedDropEntry> = emptyList(),
-    val screenCasting: Boolean = false
+    val screenCasting: Boolean = false,
+    val lanServerEndpoint: String = "",
+    val locationTrailActive: Boolean = false
 )
 
 class RemoteTargetService : Service() {
@@ -107,6 +109,7 @@ class RemoteTargetService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var store: PairingStore
     private lateinit var inspector: TargetDeviceInspector
+    private lateinit var lanFileManager: LanFileTransferManager
     private lateinit var liveStreamer: TargetLiveStreamer
     private lateinit var motionGuard: TargetMotionGuard
     private lateinit var intercomPlayer: ControllerAudioPlayer
@@ -114,6 +117,7 @@ class RemoteTargetService : Service() {
     private lateinit var mqttClient: MqttWebSocketClient
 
     private var heartbeatJob: Job? = null
+    private var locationTrailJob: Job? = null
     private var messageCollectorJob: Job? = null
     private var statusCollectorJob: Job? = null
     private var streamAutoStopJob: Job? = null
@@ -136,7 +140,8 @@ class RemoteTargetService : Service() {
     private var activeDeviceId: String = ""
     private var activeSecretPin: String = ""
     private var activeDisplayName: String = ""
-    private var activeBrokerUrl: String = ""
+    private var activeBrokerConfigKey: String = ""
+    private var activeTrailMinutes: Int = 0
     private var hadNetworkDrop: Boolean = false
     private var lastKnownTransport: NetworkTransport = NetworkTransport.WIFI
     private val processedCommandIds = LinkedHashSet<String>()
@@ -156,6 +161,27 @@ class RemoteTargetService : Service() {
         inspector = TargetDeviceInspector(applicationContext)
         mqttClient = MqttWebSocketClient()
         intercomPlayer = ControllerAudioPlayer()
+        lanFileManager = LanFileTransferManager(
+            context = applicationContext,
+            onUploadedViaLan = { name, sizeBytes, savedPath ->
+                val entry = EncryptedDropEntry(
+                    id = "lan_${UUID.randomUUID().toString().take(8)}",
+                    name = name,
+                    mimeType = "application/octet-stream",
+                    isNote = false,
+                    textContent = null,
+                    sizeBytes = sizeBytes,
+                    direction = "INBOUND",
+                    savedLocalPath = savedPath
+                )
+                val updatedDrops = (listOf(entry) + _runtimeState.value.receivedDrops).take(15)
+                _runtimeState.value = _runtimeState.value.copy(
+                    receivedDrops = updatedDrops,
+                    lastCommandFeedback = "LAN upload received: $name (${(sizeBytes / 1024).coerceAtLeast(1)} KB)"
+                )
+                appendEvent(ConnectionEventType.FILE_DROP, "Fast LAN upload received: $name ($sizeBytes B)")
+            }
+        )
         liveStreamer = TargetLiveStreamer(
             context = applicationContext,
             onVideoFrame = { seq, lens, quality, b64Jpeg ->
@@ -245,6 +271,18 @@ class RemoteTargetService : Service() {
                     )
                     mqttClient.publish(PulseTopics.media(activeDeviceId), statusJson, qos = 1, retain = false)
                 }
+            },
+            onMotionClipBurst = { clipId, frameIndex, totalFrames, lens, jpegBytes ->
+                saveClipFrameToDisk(clipId, frameIndex, jpegBytes)
+                publishSignedClipFrame(
+                    clipId = clipId,
+                    frameIndex = frameIndex,
+                    totalFrames = totalFrames,
+                    source = "MOTION",
+                    reason = "Motion Guard burst (${lens.label})",
+                    lens = lens,
+                    jpegBytes = jpegBytes
+                )
             }
         )
         PulseNotificationListenerService.setNotificationCallback { captured ->
@@ -277,7 +315,8 @@ class RemoteTargetService : Service() {
                 includeAudio: Boolean,
                 autoStopMin: Int,
                 initialTorch: Boolean,
-                initialZoom: Float
+                initialZoom: Float,
+                noiseCancellation: Boolean
             ): RemoteStreamStatus {
                 runCatching { startForegroundWithGrantedTypes(fromBoot = false) }
                 streamAutoStopJob?.cancel()
@@ -287,7 +326,8 @@ class RemoteTargetService : Service() {
                     includeAudio = includeAudio,
                     autoStopMin = autoStopMin,
                     initialTorch = initialTorch,
-                    initialZoom = initialZoom
+                    initialZoom = initialZoom,
+                    noiseCancellation = noiseCancellation
                 )
                 if (status.videoState != StreamVideoState.ERROR && autoStopMin > 0) {
                     streamAutoStopJob = serviceScope.launch {
@@ -312,6 +352,9 @@ class RemoteTargetService : Service() {
 
             override fun setStreamZoom(zoomRatio: Float): Pair<Boolean, String> =
                 liveStreamer.setZoomRatio(zoomRatio)
+
+            override fun setStreamNoiseCancellation(enabled: Boolean): Pair<Boolean, String> =
+                liveStreamer.setNoiseCancellationEnabled(enabled)
         }
         val guardController = object : MotionGuardController {
             override fun isArmed(): Boolean = motionGuard.isArmed
@@ -421,7 +464,9 @@ class RemoteTargetService : Service() {
             motionGuardController = guardController,
             intruderWatchController = intruderController,
             screenCastController = screenCastController,
-            smartRulesController = smartRulesController
+            smartRulesController = smartRulesController,
+            lanFileManager = lanFileManager,
+            sharedFolderUriProvider = { store.currentSnapshot().targetSharedFolderUri }
         )
         createSilentNotificationChannel()
     }
@@ -544,11 +589,12 @@ class RemoteTargetService : Service() {
 
         val credentialsChanged = activeDeviceId != identity.deviceId || activeSecretPin != identity.secretPin
         val targetBroker = snap.effectiveBrokerUrl
-        val brokerChanged = activeBrokerUrl != targetBroker
+        val brokerConfigKey = "${snap.allBrokerUrls.joinToString(",")}|${snap.brokerUsername}|${snap.brokerPassword.length}"
+        val brokerChanged = activeBrokerConfigKey != brokerConfigKey
         activeDeviceId = identity.deviceId
         activeSecretPin = identity.secretPin
         activeDisplayName = identity.displayName
-        activeBrokerUrl = targetBroker
+        activeBrokerConfigKey = brokerConfigKey
         if (snap.bootRecoveryPending) {
             store.setBootRecoveryPending(false)
         }
@@ -559,6 +605,7 @@ class RemoteTargetService : Service() {
             running = true,
             deviceId = activeDeviceId,
             networkTransport = transport,
+            locationTrailActive = snap.locationTrailMinutes > 0,
             lastCommandFeedback = if (fromBoot || snap.bootRecoveryPending) {
                 "Auto-started after device reboot"
             } else {
@@ -577,6 +624,7 @@ class RemoteTargetService : Service() {
             startHeartbeatLoop()
 
             val hostLabel = targetBroker.removePrefix("wss://").substringBefore("/")
+            val guestPin = activeGuestPinOrNull(snap)
             mqttClient.startPersistentSession(
                 clientId = "pl_tgt_${activeDeviceId}",
                 subscriptions = listOf(
@@ -585,11 +633,26 @@ class RemoteTargetService : Service() {
                 ),
                 will = MqttWillConfig(
                     topic = PulseTopics.presence(activeDeviceId),
-                    message = PulseTopics.buildSignedPresenceJson(activeDeviceId, "OFFLINE", "LWT", activeSecretPin),
+                    message = PulseTopics.buildSignedPresenceJson(
+                        deviceId = activeDeviceId,
+                        status = "OFFLINE",
+                        source = "LWT",
+                        secretPin = activeSecretPin,
+                        guestPin = guestPin
+                    ),
                     qos = 1,
                     retain = true
                 ),
                 brokerUrl = targetBroker,
+                backupBrokerUrls = snap.backupBrokerUrls,
+                username = snap.brokerUsername,
+                password = snap.brokerPassword,
+                onFailover = { fromUrl, toUrl ->
+                    appendEvent(
+                        ConnectionEventType.BROKER_FAILOVER,
+                        "Failover switched ${fromUrl.removePrefix("wss://").substringBefore("/")} -> ${toUrl.removePrefix("wss://").substringBefore("/")}"
+                    )
+                },
                 onConnected = { sessionPresent ->
                     publishOnlineAndTelemetry()
                     appendEvent(
@@ -602,6 +665,7 @@ class RemoteTargetService : Service() {
         }
         applyIntruderWatchState(snap.intruderWatch)
         refreshSmartPowerReceiver()
+        refreshLocationTrailLoop(snap.locationTrailMinutes)
     }
 
     private fun observeMqttStatus() {
@@ -660,12 +724,21 @@ class RemoteTargetService : Service() {
         val sig = obj.optString("sig", "")
         val action = RemoteAction.fromRaw(actionRaw)
 
-        if (!CryptoAuth.verifyCommandSignature(activeSecretPin, cmdId, actionRaw, payload, ts, sig)) {
+        val snap = store.currentSnapshot()
+        val guestConfig = snap.guestAccess
+        val verifiedAdmin = CryptoAuth.verifyCommandSignature(activeSecretPin, cmdId, actionRaw, payload, ts, sig)
+        val verifiedGuest = !verifiedAdmin &&
+            guestConfig.isCurrentlyActive() &&
+            CryptoAuth.verifyCommandSignature(guestConfig.guestPin, cmdId, actionRaw, payload, ts, sig)
+
+        if (!verifiedAdmin && !verifiedGuest) {
             val rejectMsg = "Rejected unauthorized command (PIN signature mismatch)"
             appendCommand(CommandRecord(cmdId, action, payload, CommandStatus.FAILED, rejectMsg))
             appendEvent(ConnectionEventType.COMMAND_FAILED, rejectMsg)
             return
         }
+
+        val ackPin = if (verifiedAdmin) activeSecretPin else guestConfig.guestPin
 
         if (!CryptoAuth.isTimestampFresh(ts)) {
             val skewMin = kotlin.math.abs(System.currentTimeMillis() - ts) / 60_000L
@@ -677,7 +750,7 @@ class RemoteTargetService : Service() {
                     action = action,
                     status = CommandStatus.FAILED,
                     message = expiredMsg,
-                    secretPin = activeSecretPin
+                    secretPin = ackPin
                 )
                 mqttClient.publish(PulseTopics.ack(activeDeviceId), failAck, qos = 1, retain = false)
             }
@@ -700,11 +773,25 @@ class RemoteTargetService : Service() {
         }
         if (!isFreshNonce) return
 
-        val ackPin = activeSecretPin
+        if (verifiedGuest && !PulseTopics.isActionAllowedForScope(action, guestConfig.scope)) {
+            val deniedMsg = "Denied: '${guestConfig.label}' (${guestConfig.scope.label}) cannot run ${action.title}"
+            val failAck = PulseTopics.buildSignedAckJson(
+                commandId = cmdId,
+                action = action,
+                status = CommandStatus.FAILED,
+                message = deniedMsg,
+                secretPin = ackPin
+            )
+            mqttClient.publish(PulseTopics.ack(activeDeviceId), failAck, qos = 1, retain = false)
+            appendCommand(CommandRecord(cmdId, action, payload.ifBlank { null }, CommandStatus.FAILED, deniedMsg))
+            appendEvent(ConnectionEventType.ACCESS_DENIED, deniedMsg)
+            return
+        }
+
         val result = executor.execute(action, payload.ifBlank { null }, ackPin)
         val status = if (result.success) CommandStatus.ACKED else CommandStatus.FAILED
 
-        if (result.rotatedNewPin != null && result.success) {
+        if (result.rotatedNewPin != null && result.success && verifiedAdmin) {
             store.updateTargetSecretPin(result.rotatedNewPin)
         }
 
@@ -718,7 +805,7 @@ class RemoteTargetService : Service() {
         )
         mqttClient.publish(PulseTopics.ack(activeDeviceId), ackPayload, qos = 1, retain = false)
 
-        if (result.rotatedNewPin != null && result.success) {
+        if (result.rotatedNewPin != null && result.success && verifiedAdmin) {
             activeSecretPin = result.rotatedNewPin
             appendEvent(
                 ConnectionEventType.PIN_ROTATED,
@@ -755,6 +842,39 @@ class RemoteTargetService : Service() {
                 secretPin = ackPin
             )
             mqttClient.publish(PulseTopics.media(activeDeviceId), mediaJson, qos = 1, retain = false)
+        } else if (result.mediaFileList != null) {
+            val (folderLabel, items, lanEndpoint) = result.mediaFileList
+            if (lanEndpoint != null) {
+                _runtimeState.value = _runtimeState.value.copy(
+                    lanServerEndpoint = "http://${lanEndpoint.host}:${lanEndpoint.port}"
+                )
+            }
+            val mediaJson = PulseTopics.buildSignedFileListJson(
+                listId = cmdId,
+                folderLabel = folderLabel,
+                items = items,
+                lanEndpoint = lanEndpoint,
+                secretPin = ackPin
+            )
+            mqttClient.publish(PulseTopics.media(activeDeviceId), mediaJson, qos = 1, retain = false)
+        } else if (result.mediaFilePull != null) {
+            val (fileName, mimeType, bytes) = result.mediaFilePull
+            publishChunkedEncryptedFile(
+                transferId = cmdId,
+                fileName = fileName,
+                mimeType = mimeType,
+                bytes = bytes,
+                secretPin = ackPin
+            )
+        }
+
+        result.mediaDisplayState?.let { displayState ->
+            val dispJson = PulseTopics.buildSignedDisplayStatusJson(
+                statusId = "ds_${cmdId.take(12)}",
+                state = displayState,
+                secretPin = ackPin
+            )
+            mqttClient.publish(PulseTopics.media(activeDeviceId), dispJson, qos = 1, retain = false)
         }
 
         result.receivedDrop?.let { drop ->
@@ -768,13 +888,14 @@ class RemoteTargetService : Service() {
 
         publishOnlineAndTelemetry()
 
-        appendCommand(CommandRecord(cmdId, action, payload.ifBlank { null }, status, result.message))
+        val guestPrefix = if (verifiedGuest) "[Guest: ${guestConfig.label}] " else ""
+        appendCommand(CommandRecord(cmdId, action, payload.ifBlank { null }, status, "$guestPrefix${result.message}"))
         appendEvent(
             if (result.success) ConnectionEventType.COMMAND_EXECUTED else ConnectionEventType.COMMAND_FAILED,
-            "${action.title}: ${result.message}"
+            "$guestPrefix${action.title}: ${result.message}"
         )
         _runtimeState.value = _runtimeState.value.copy(
-            lastCommandFeedback = "${action.title}: ${result.message}"
+            lastCommandFeedback = "$guestPrefix${action.title}: ${result.message}"
         )
     }
 
@@ -887,6 +1008,22 @@ class RemoteTargetService : Service() {
                 intruderStatusMessage = detail,
                 lastCommandFeedback = "Anti-Theft Alert: $reason"
             )
+            if (cfg.captureFrontSnap && !liveStreamer.isStreaming && !motionGuard.isArmed) {
+                val clipId = "ia_${System.currentTimeMillis()}"
+                val frames = executor.captureFrontBurstJpegs(count = 3, delayMs = 350L)
+                frames.forEachIndexed { idx, bytes ->
+                    saveClipFrameToDisk(clipId, idx, bytes)
+                    publishSignedClipFrame(
+                        clipId = clipId,
+                        frameIndex = idx,
+                        totalFrames = frames.size,
+                        source = "INTRUDER",
+                        reason = reason,
+                        lens = CameraLensOption.FRONT,
+                        jpegBytes = bytes
+                    )
+                }
+            }
         }
     }
 
@@ -938,11 +1075,123 @@ class RemoteTargetService : Service() {
         appendEvent(ConnectionEventType.FILE_DROP, "Sent encrypted ${if (isNote) "note" else safeName} to Controller")
     }
 
+    private fun activeGuestPinOrNull(snap: com.example.model.PersistentStoreSnapshot = store.currentSnapshot()): String? {
+        return snap.guestAccess.takeIf { it.isCurrentlyActive() }?.guestPin
+    }
+
+    private fun saveClipFrameToDisk(clipId: String, frameIndex: Int, jpegBytes: ByteArray) {
+        runCatching {
+            val clipsDir = File(applicationContext.filesDir, "clips").apply { mkdirs() }
+            val safeId = clipId.replace(Regex("[^A-Za-z0-9_-]"), "").take(32)
+            File(clipsDir, "${safeId}_f$frameIndex.jpg").writeBytes(jpegBytes)
+            val all = clipsDir.listFiles()?.sortedByDescending { it.lastModified() }.orEmpty()
+            if (all.size > 40) {
+                all.drop(40).forEach { runCatching { it.delete() } }
+            }
+        }
+    }
+
+    private fun publishSignedClipFrame(
+        clipId: String,
+        frameIndex: Int,
+        totalFrames: Int,
+        source: String,
+        reason: String,
+        lens: CameraLensOption,
+        jpegBytes: ByteArray
+    ) {
+        if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return
+        val b64 = android.util.Base64.encodeToString(jpegBytes, android.util.Base64.NO_WRAP)
+        val json = PulseTopics.buildSignedClipFrameJson(
+            frameId = "cf_${clipId}_${frameIndex}_${System.currentTimeMillis()}",
+            clipId = clipId,
+            frameIndex = frameIndex,
+            totalFrames = totalFrames,
+            source = source,
+            reason = reason,
+            lens = lens,
+            base64Jpeg = b64,
+            secretPin = activeSecretPin,
+            guestPin = activeGuestPinOrNull()
+        )
+        mqttClient.publish(PulseTopics.media(activeDeviceId), json, qos = 1, retain = false)
+    }
+
+    private suspend fun publishChunkedEncryptedFile(
+        transferId: String,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+        secretPin: String
+    ) {
+        if (activeDeviceId.isBlank() || secretPin.isBlank() || bytes.isEmpty()) return
+        val chunkSize = LanFileTransferManager.MQTT_CHUNK_PLAIN_BYTES
+        val totalChunks = ((bytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+        for (idx in 0 until totalChunks) {
+            val start = idx * chunkSize
+            val end = minOf(bytes.size, start + chunkSize)
+            val slice = bytes.copyOfRange(start, end)
+            val env = BackupCrypto.encryptPinGcm(slice, secretPin).getOrNull() ?: continue
+            val chunkJson = PulseTopics.buildSignedFileChunkJson(
+                chunkId = "fc_${transferId}_$idx",
+                transferId = transferId,
+                fileName = fileName,
+                mimeType = mimeType,
+                totalSizeBytes = bytes.size.toLong(),
+                chunkIndex = idx,
+                totalChunks = totalChunks,
+                encryptedEnvelope = env,
+                secretPin = secretPin
+            )
+            mqttClient.publish(PulseTopics.media(activeDeviceId), chunkJson, qos = 1, retain = false)
+            delay(55L)
+        }
+    }
+
+    private fun refreshLocationTrailLoop(intervalMinutes: Int) {
+        if (activeTrailMinutes == intervalMinutes && (intervalMinutes <= 0 || locationTrailJob?.isActive == true)) {
+            return
+        }
+        activeTrailMinutes = intervalMinutes
+        locationTrailJob?.cancel()
+        locationTrailJob = null
+        if (intervalMinutes <= 0) {
+            _runtimeState.value = _runtimeState.value.copy(locationTrailActive = false)
+            return
+        }
+        _runtimeState.value = _runtimeState.value.copy(locationTrailActive = true)
+        locationTrailJob = serviceScope.launch {
+            while (isActive && activeTrailMinutes > 0) {
+                delay(activeTrailMinutes.toLong() * 60_000L)
+                if (!isActive || activeDeviceId.isBlank() || activeSecretPin.isBlank()) break
+                if (mqttClient.linkStatus.value.phase == MqttConnectionPhase.CONNECTED) {
+                    val res = executor.execute(RemoteAction.LOCATE_PING, null, activeSecretPin)
+                    res.mediaLocationFix?.let { fix ->
+                        val locJson = PulseTopics.buildSignedLocationMediaJson(
+                            commandId = "trail_${System.currentTimeMillis()}",
+                            location = fix,
+                            secretPin = activeSecretPin,
+                            guestPin = activeGuestPinOrNull()
+                        )
+                        mqttClient.publish(PulseTopics.media(activeDeviceId), locJson, qos = 1, retain = false)
+                    }
+                }
+            }
+        }
+    }
+
     private fun publishOnlineAndTelemetry() {
         if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return
+        val guestPin = activeGuestPinOrNull()
         mqttClient.publish(
             topic = PulseTopics.presence(activeDeviceId),
-            payload = PulseTopics.buildSignedPresenceJson(activeDeviceId, "ONLINE", "TARGET", activeSecretPin),
+            payload = PulseTopics.buildSignedPresenceJson(
+                deviceId = activeDeviceId,
+                status = "ONLINE",
+                source = "TARGET",
+                secretPin = activeSecretPin,
+                guestPin = guestPin
+            ),
             qos = 1,
             retain = true
         )
@@ -954,7 +1203,13 @@ class RemoteTargetService : Service() {
         _runtimeState.value = _runtimeState.value.copy(networkTransport = snap.networkTransport)
         mqttClient.publish(
             topic = PulseTopics.telemetry(activeDeviceId),
-            payload = PulseTopics.buildSignedTelemetryJson(activeDeviceId, activeDisplayName, snap, activeSecretPin),
+            payload = PulseTopics.buildSignedTelemetryJson(
+                deviceId = activeDeviceId,
+                displayName = activeDisplayName,
+                snapshot = snap,
+                secretPin = activeSecretPin,
+                guestPin = guestPin
+            ),
             qos = 1,
             retain = true
         )
@@ -982,7 +1237,8 @@ class RemoteTargetService : Service() {
                     val panicJson = PulseTopics.buildSignedLocationMediaJson(
                         commandId = "panic_${System.currentTimeMillis()}",
                         location = fix,
-                        secretPin = activeSecretPin
+                        secretPin = activeSecretPin,
+                        guestPin = activeGuestPinOrNull()
                     )
                     mqttClient.publish(PulseTopics.media(activeDeviceId), panicJson, qos = 1, retain = false)
                 }
@@ -1087,7 +1343,8 @@ class RemoteTargetService : Service() {
                         val json = PulseTopics.buildSignedLocationMediaJson(
                             commandId = "rule_${System.currentTimeMillis()}",
                             location = fix,
-                            secretPin = activeSecretPin
+                            secretPin = activeSecretPin,
+                            guestPin = activeGuestPinOrNull()
                         )
                         mqttClient.publish(PulseTopics.media(activeDeviceId), json, qos = 1, retain = false)
                     }
@@ -1393,7 +1650,9 @@ class RemoteTargetService : Service() {
         smartPowerReceiver = null
         streamAutoStopJob?.cancel()
         deterrentJob?.cancel()
+        locationTrailJob?.cancel()
         PulseNotificationListenerService.setNotificationCallback(null)
+        runCatching { lanFileManager.stop() }
         runCatching { liveStreamer.stop("Target service stopped") }
         runCatching { motionGuard.stop("Target service stopped") }
         runCatching { ScreenCastService.stopCastIfRunning("Target service stopped") }
@@ -1401,7 +1660,13 @@ class RemoteTargetService : Service() {
         if (activeDeviceId.isNotBlank() && activeSecretPin.isNotBlank()) {
             mqttClient.publish(
                 topic = PulseTopics.presence(activeDeviceId),
-                payload = PulseTopics.buildSignedPresenceJson(activeDeviceId, "OFFLINE", "STOPPED", activeSecretPin),
+                payload = PulseTopics.buildSignedPresenceJson(
+                    deviceId = activeDeviceId,
+                    status = "OFFLINE",
+                    source = "STOPPED",
+                    secretPin = activeSecretPin,
+                    guestPin = activeGuestPinOrNull()
+                ),
                 qos = 1,
                 retain = true
             )

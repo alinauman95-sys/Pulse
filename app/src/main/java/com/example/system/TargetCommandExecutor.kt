@@ -36,17 +36,22 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.util.Base64
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.example.data.BackupCrypto
 import com.example.model.CameraLensOption
+import com.example.model.DisplayKioskState
+import com.example.model.DndFilterMode
 import com.example.model.EncryptedDropEntry
 import com.example.model.GuardSensitivity
 import com.example.model.IntruderWatchConfig
+import com.example.model.LanEndpointInfo
 import com.example.model.RemoteAction
 import com.example.model.RemoteAppInfo
+import com.example.model.RemoteFileItem
 import com.example.model.RemoteKeyboardKey
 import com.example.model.RemoteLocationFix
 import com.example.model.RemoteStreamStatus
@@ -76,11 +81,13 @@ interface LiveStreamController {
         includeAudio: Boolean,
         autoStopMin: Int = 5,
         initialTorch: Boolean = false,
-        initialZoom: Float = 1.0f
+        initialZoom: Float = 1.0f,
+        noiseCancellation: Boolean = true
     ): RemoteStreamStatus
     fun stopStream(reason: String): RemoteStreamStatus
     fun setStreamTorch(enabled: Boolean): Boolean
     fun setStreamZoom(zoomRatio: Float): Pair<Boolean, String>
+    fun setStreamNoiseCancellation(enabled: Boolean): Pair<Boolean, String>
 }
 
 interface MotionGuardController {
@@ -125,7 +132,10 @@ data class CommandExecutionResult(
     val mediaLocationFix: RemoteLocationFix? = null,
     val mediaAppList: List<RemoteAppInfo>? = null,
     val receivedDrop: EncryptedDropEntry? = null,
-    val rotatedNewPin: String? = null
+    val rotatedNewPin: String? = null,
+    val mediaDisplayState: DisplayKioskState? = null,
+    val mediaFileList: Triple<String, List<RemoteFileItem>, LanEndpointInfo?>? = null,
+    val mediaFilePull: Triple<String, String, ByteArray>? = null
 )
 
 class TargetCommandExecutor(
@@ -135,7 +145,9 @@ class TargetCommandExecutor(
     private val motionGuardController: MotionGuardController? = null,
     private val intruderWatchController: IntruderWatchController? = null,
     private val screenCastController: ScreenCastController? = null,
-    private val smartRulesController: SmartRulesController? = null
+    private val smartRulesController: SmartRulesController? = null,
+    private val lanFileManager: LanFileTransferManager? = null,
+    private val sharedFolderUriProvider: () -> String = { "" }
 ) {
     @Volatile
     var torchOn: Boolean = false
@@ -144,6 +156,11 @@ class TargetCommandExecutor(
     @Volatile
     var ringing: Boolean = false
         private set
+
+    private var keepAwakeLock: PowerManager.WakeLock? = null
+
+    val isKeepAwakeActive: Boolean
+        get() = keepAwakeLock?.isHeld == true
 
     private var activeRingtone: Ringtone? = null
     private var previousAlarmVolume: Int? = null
@@ -174,6 +191,9 @@ class TargetCommandExecutor(
         var appList: List<RemoteAppInfo>? = null
         var receivedDrop: EncryptedDropEntry? = null
         var rotatedNewPin: String? = null
+        var mediaDisplayState: DisplayKioskState? = null
+        var mediaFileList: Triple<String, List<RemoteFileItem>, LanEndpointInfo?>? = null
+        var mediaFilePull: Triple<String, String, ByteArray>? = null
 
         val resultPair: Pair<Boolean, String> = when (action) {
             RemoteAction.CAMERA_SNAP -> {
@@ -217,13 +237,15 @@ class TargetCommandExecutor(
                     val includeAudio = obj?.optBoolean("audio", true) ?: true
                     val autoStopMin = obj?.optInt("autoStopMin", 5)?.coerceIn(0, 60) ?: 5
                     val initialZoom = obj?.optDouble("zoom", 1.0)?.toFloat()?.coerceIn(1.0f, 3.0f) ?: 1.0f
+                    val noiseCancellation = obj?.optBoolean("nc", true) ?: true
                     val status = controller.startStream(
                         lens = lens,
                         quality = quality,
                         includeAudio = includeAudio,
                         autoStopMin = autoStopMin,
                         initialTorch = torchOn && lens == CameraLensOption.BACK,
-                        initialZoom = initialZoom
+                        initialZoom = initialZoom,
+                        noiseCancellation = noiseCancellation
                     )
                     if (status.videoState == StreamVideoState.ERROR) {
                         torchOn = false
@@ -235,6 +257,19 @@ class TargetCommandExecutor(
                 val status = liveStreamController?.stopStream("Live stream stopped by controller")
                 torchOn = false
                 true to (status?.message ?: "Live stream stopped")
+            }
+            RemoteAction.STREAM_NC -> {
+                val controller = liveStreamController
+                if (controller == null) {
+                    false to "Live streaming controller unavailable"
+                } else {
+                    val raw = payload?.trim()?.uppercase(Locale.US).orEmpty()
+                    val enabled = when (raw) {
+                        "OFF", "FALSE", "0", "DISABLE", "DISABLED" -> false
+                        else -> true
+                    }
+                    controller.setStreamNoiseCancellation(enabled)
+                }
             }
             RemoteAction.STREAM_ZOOM -> {
                 val controller = liveStreamController
@@ -425,6 +460,54 @@ class TargetCommandExecutor(
                     }
                 }
             }
+            RemoteAction.DISPLAY_STATUS -> {
+                val state = inspector.readDisplayKioskState(isKeepAwakeActive)
+                mediaDisplayState = state
+                true to "Display ${state.brightnessPct}% • DND ${state.dndMode.label} • Awake=${state.keepAwake}"
+            }
+            RemoteAction.DISPLAY_BRIGHTNESS -> {
+                val res = applyDisplayBrightness(payload)
+                mediaDisplayState = inspector.readDisplayKioskState(isKeepAwakeActive)
+                res
+            }
+            RemoteAction.DND_MODE -> {
+                val res = applyDndFilterMode(payload)
+                mediaDisplayState = inspector.readDisplayKioskState(isKeepAwakeActive)
+                res
+            }
+            RemoteAction.KEEP_AWAKE -> {
+                val res = applyKeepAwake(payload)
+                mediaDisplayState = inspector.readDisplayKioskState(isKeepAwakeActive)
+                res
+            }
+            RemoteAction.BROWSE_FILES -> withContext(Dispatchers.IO) {
+                val mgr = lanFileManager
+                if (mgr == null) {
+                    false to "File manager unavailable"
+                } else {
+                    val treeUri = sharedFolderUriProvider()
+                    val (label, files) = mgr.listSharedFiles(treeUri)
+                    val lanInfo = mgr.ensureLanServer(activeSecretPin, treeUri)
+                    mediaFileList = Triple(label, files, lanInfo)
+                    val lanNote = if (lanInfo != null) " • LAN ${lanInfo.host}:${lanInfo.port}" else ""
+                    true to "Listed ${files.size} file(s) in $label$lanNote"
+                }
+            }
+            RemoteAction.FILE_PULL -> withContext(Dispatchers.IO) {
+                val mgr = lanFileManager
+                val fileId = payload?.trim().orEmpty()
+                if (mgr == null || fileId.isBlank()) {
+                    false to "Missing file ID for pull"
+                } else {
+                    val fileTriple = mgr.readFileBytes(fileId, sharedFolderUriProvider())
+                    if (fileTriple == null) {
+                        false to "File not found or exceeds 12 MB limit"
+                    } else {
+                        mediaFilePull = fileTriple
+                        true to "Sending ${fileTriple.first} (${(fileTriple.third.size / 1024).coerceAtLeast(1)} KB)"
+                    }
+                }
+            }
             else -> withContext(Dispatchers.Main.immediate) {
                 when (action) {
                     RemoteAction.MEDIA_PLAY_PAUSE -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, "Media play/pause toggled")
@@ -460,6 +543,7 @@ class TargetCommandExecutor(
                     RemoteAction.STREAM_START,
                     RemoteAction.STREAM_STOP,
                     RemoteAction.STREAM_ZOOM,
+                    RemoteAction.STREAM_NC,
                     RemoteAction.GUARD_MODE,
                     RemoteAction.NOTIF_DISMISS,
                     RemoteAction.SHELL_EXEC,
@@ -475,7 +559,13 @@ class TargetCommandExecutor(
                     RemoteAction.SCREEN_SWIPE,
                     RemoteAction.SCREEN_TYPE,
                     RemoteAction.SCREEN_KEY,
-                    RemoteAction.RULES_SYNC -> false to "Handled out-of-band"
+                    RemoteAction.RULES_SYNC,
+                    RemoteAction.DISPLAY_STATUS,
+                    RemoteAction.DISPLAY_BRIGHTNESS,
+                    RemoteAction.DND_MODE,
+                    RemoteAction.KEEP_AWAKE,
+                    RemoteAction.BROWSE_FILES,
+                    RemoteAction.FILE_PULL -> false to "Handled out-of-band"
                 }
             }
         }
@@ -493,7 +583,10 @@ class TargetCommandExecutor(
             mediaLocationFix = locationFix,
             mediaAppList = appList,
             receivedDrop = receivedDrop,
-            rotatedNewPin = rotatedNewPin
+            rotatedNewPin = rotatedNewPin,
+            mediaDisplayState = mediaDisplayState,
+            mediaFileList = mediaFileList,
+            mediaFilePull = mediaFilePull
         )
     }
 
@@ -505,6 +598,10 @@ class TargetCommandExecutor(
             activeRingtone?.stop()
             activeRingtone = null
             ringing = false
+            runCatching {
+                if (keepAwakeLock?.isHeld == true) keepAwakeLock?.release()
+            }
+            keepAwakeLock = null
             cancelVibration()
             textToSpeech?.stop()
             textToSpeech?.shutdown()
@@ -1112,6 +1209,101 @@ class TargetCommandExecutor(
     suspend fun captureFrontSnapBase64(): String? {
         val (ok, _, b64) = captureCameraSnapshot("FRONT")
         return if (ok) b64 else null
+    }
+
+    suspend fun captureFrontBurstJpegs(count: Int = 4, delayMs: Long = 380L): List<ByteArray> {
+        val frames = mutableListOf<ByteArray>()
+        repeat(count.coerceIn(1, 5)) { idx ->
+            val (ok, _, b64) = captureCameraSnapshot("FRONT")
+            if (ok && !b64.isNullOrBlank()) {
+                runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()?.let { frames.add(it) }
+            }
+            if (idx < count - 1) delay(delayMs)
+        }
+        return frames
+    }
+
+    private fun applyDisplayBrightness(rawPayload: String?): Pair<Boolean, String> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(context)) {
+            return false to "Grant 'Modify System Settings' permission on Target Listener screen first"
+        }
+        val raw = rawPayload?.trim().orEmpty()
+        val obj = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
+        val autoMode = obj?.optBoolean("auto", false) ?: raw.equals("AUTO", ignoreCase = true)
+        return runCatching {
+            val resolver = context.contentResolver
+            if (autoMode) {
+                Settings.System.putInt(
+                    resolver,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC
+                )
+                true to "Adaptive brightness enabled"
+            } else {
+                val pct = (obj?.optInt("pct", 50) ?: raw.toIntOrNull() ?: 50).coerceIn(5, 100)
+                val value = ((pct / 100f) * 255f).roundToInt().coerceIn(5, 255)
+                Settings.System.putInt(
+                    resolver,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                )
+                Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, value)
+                true to "Screen brightness set to $pct%"
+            }
+        }.getOrElse { err ->
+            false to (err.localizedMessage ?: "Failed to update brightness")
+        }
+    }
+
+    private fun applyDndFilterMode(rawPayload: String?): Pair<Boolean, String> {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return false to "NotificationManager unavailable"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !nm.isNotificationPolicyAccessGranted) {
+            return false to "Grant Do Not Disturb Access on Target Listener screen first"
+        }
+        val mode = DndFilterMode.fromRaw(rawPayload)
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                nm.setInterruptionFilter(mode.interruptionFilter)
+            }
+            true to "DND set to ${mode.label}"
+        }.getOrElse { err ->
+            false to (err.localizedMessage ?: "Failed to update DND mode")
+        }
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun applyKeepAwake(rawPayload: String?): Pair<Boolean, String> {
+        val raw = rawPayload?.trim().orEmpty()
+        val enable = when {
+            raw.equals("ON", ignoreCase = true) || raw.equals("TRUE", ignoreCase = true) -> true
+            raw.equals("OFF", ignoreCase = true) || raw.equals("FALSE", ignoreCase = true) -> false
+            else -> !isKeepAwakeActive
+        }
+        return if (enable) {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                ?: return false to "PowerManager unavailable"
+            runCatching {
+                if (keepAwakeLock?.isHeld == true) keepAwakeLock?.release()
+                @Suppress("DEPRECATION")
+                val wl = pm.newWakeLock(
+                    PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "PulseLink:KioskKeepAwake"
+                )
+                wl.setReferenceCounted(false)
+                wl.acquire(60 * 60_000L)
+                keepAwakeLock = wl
+                true to "Keep-Awake active (1h auto-safety timeout)"
+            }.getOrElse { err ->
+                false to (err.localizedMessage ?: "Failed to acquire keep-awake lock")
+            }
+        } else {
+            runCatching {
+                if (keepAwakeLock?.isHeld == true) keepAwakeLock?.release()
+                keepAwakeLock = null
+            }
+            true to "Keep-Awake released"
+        }
     }
 
     private suspend fun queryInstalledLaunchableApps(): Triple<Boolean, String, List<RemoteAppInfo>> =

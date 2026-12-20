@@ -7,6 +7,7 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.example.model.AccessScopeProfile
 import com.example.model.AutomationThenAction
 import com.example.model.AutomationTrigger
 import com.example.model.BackupImportSummary
@@ -15,6 +16,7 @@ import com.example.model.CustomMacro
 import com.example.model.CustomMacroStep
 import com.example.model.DeviceRole
 import com.example.model.GeofenceConfig
+import com.example.model.GuestAccessConfig
 import com.example.model.IntruderWatchConfig
 import com.example.model.PersistentStoreSnapshot
 import com.example.model.RemoteAction
@@ -290,6 +292,87 @@ class PairingStore(context: Context) {
         Result.success(snap.effectiveBrokerUrl)
     }
 
+    fun updateBrokerConfig(
+        primaryUrl: String,
+        backupUrls: List<String>,
+        username: String,
+        password: String
+    ): Result<PersistentStoreSnapshot> = synchronized(this) {
+        val trimmedPrimary = primaryUrl.trim()
+        val normalizedPrimary = if (trimmedPrimary.isEmpty()) {
+            ""
+        } else {
+            normalizeWssBrokerUrl(trimmedPrimary)
+                ?: return Result.failure(IllegalArgumentException("Primary broker URL must be a valid wss://host[:port][/path] endpoint."))
+        }
+        val normalizedBackups = buildList {
+            for (raw in backupUrls.take(5)) {
+                val clean = raw.trim()
+                if (clean.isEmpty()) continue
+                val norm = normalizeWssBrokerUrl(clean)
+                    ?: return Result.failure(IllegalArgumentException("Invalid backup broker URL: $clean"))
+                if (norm != normalizedPrimary.ifBlank { PUBLIC_BROKER_PRESETS.first().second } && !contains(norm)) {
+                    add(norm)
+                }
+            }
+        }
+        val cleanUser = username.trim().take(128)
+        val cleanPass = password.take(256)
+        prefs.edit()
+            .putString(KEY_CUSTOM_BROKER_URL, normalizedPrimary)
+            .putString(KEY_BACKUP_BROKERS_JSON, JSONArray(normalizedBackups).toString())
+            .putString(KEY_BROKER_USERNAME, encryptValue(cleanUser))
+            .putString(KEY_BROKER_PASSWORD, encryptValue(cleanPass))
+            .commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        Result.success(snap)
+    }
+
+    fun updateGuestAccessConfig(config: GuestAccessConfig): Result<GuestAccessConfig> = synchronized(this) {
+        val adminPin = decryptValue(prefs.getString(KEY_TARGET_SECRET_PIN, "").orEmpty())
+        val cleanPin = config.guestPin.trim()
+        val cleanLabel = config.label.trim().take(32).ifBlank { "Guest" }
+        if (config.enabled) {
+            if (cleanPin.length < MIN_PIN_LENGTH || cleanPin.length > 64 || cleanPin.any { it.isISOControl() }) {
+                return Result.failure(IllegalArgumentException("Guest PIN must be $MIN_PIN_LENGTH–64 valid characters."))
+            }
+            if (cleanPin == adminPin) {
+                return Result.failure(IllegalArgumentException("Guest PIN cannot be identical to Admin Secret PIN."))
+            }
+        }
+        val clean = config.copy(
+            guestPin = cleanPin,
+            label = cleanLabel
+        )
+        val json = JSONObject().apply {
+            put("enabled", clean.enabled)
+            put("guestPin", clean.guestPin)
+            put("scope", clean.scope.name)
+            put("expiresAtMs", clean.expiresAtMs)
+            put("label", clean.label)
+        }.toString()
+        prefs.edit().putString(KEY_GUEST_ACCESS_JSON, encryptValue(json)).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        Result.success(clean)
+    }
+
+    fun setTargetSharedFolderUri(uriString: String): PersistentStoreSnapshot = synchronized(this) {
+        prefs.edit().putString(KEY_TARGET_SHARED_TREE_URI, uriString.trim()).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun setLocationTrailMinutes(minutes: Int): PersistentStoreSnapshot = synchronized(this) {
+        val safe = if (minutes in listOf(0, 2, 5, 15)) minutes else 0
+        prefs.edit().putInt(KEY_LOCATION_TRAIL_MINUTES, safe).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
     fun saveCustomMacro(name: String, steps: List<CustomMacroStep>): Result<CustomMacro> = synchronized(this) {
         val cleanName = name.trim().take(32)
         if (cleanName.length < 2) {
@@ -550,11 +633,14 @@ class PairingStore(context: Context) {
                 }
             )
         }
+        val backupArr = JSONArray().apply { snap.backupBrokerUrls.forEach { put(it) } }
         val payloadJson = JSONObject().apply {
             put("format", "pulselink-backup-v1")
             put("exportedAtMs", System.currentTimeMillis())
             put("activeTargetId", snap.activeTargetId)
             put("customBrokerUrl", snap.customBrokerUrl)
+            put("backupBrokerUrls", backupArr)
+            put("brokerUsername", snap.brokerUsername)
             put("targets", targetsArr)
             put("macros", macrosArr)
             put("smartRules", rulesArr)
@@ -656,8 +742,15 @@ class PairingStore(context: Context) {
 
         val rawBroker = obj.optString("customBrokerUrl", "").trim()
         val safeBroker = if (rawBroker.isNotEmpty()) normalizeWssBrokerUrl(rawBroker) else null
+        val importedBackups = buildList {
+            val arr = obj.optJSONArray("backupBrokerUrls") ?: JSONArray()
+            for (i in 0 until minOf(arr.length(), 5)) {
+                normalizeWssBrokerUrl(arr.optString(i))?.let { add(it) }
+            }
+        }
+        val importedUser = obj.optString("brokerUsername", "").trim().take(128)
 
-        if (importedTargetCount == 0 && importedMacroCount == 0 && importedRuleCount == 0 && safeBroker == null) {
+        if (importedTargetCount == 0 && importedMacroCount == 0 && importedRuleCount == 0 && safeBroker == null && importedBackups.isEmpty()) {
             return@synchronized Result.failure(IllegalArgumentException("No valid devices, macros, rules, or broker URL found in backup."))
         }
 
@@ -685,6 +778,12 @@ class PairingStore(context: Context) {
         if (safeBroker != null) {
             editor.putString(KEY_CUSTOM_BROKER_URL, safeBroker)
         }
+        if (importedBackups.isNotEmpty()) {
+            editor.putString(KEY_BACKUP_BROKERS_JSON, JSONArray(importedBackups).toString())
+        }
+        if (importedUser.isNotEmpty()) {
+            editor.putString(KEY_BROKER_USERNAME, encryptValue(importedUser))
+        }
         editor.commit()
 
         val snap = readSnapshotLocked()
@@ -693,7 +792,7 @@ class PairingStore(context: Context) {
             BackupImportSummary(
                 importedTargets = importedTargetCount,
                 importedMacros = importedMacroCount,
-                updatedBroker = safeBroker != null,
+                updatedBroker = safeBroker != null || importedBackups.isNotEmpty(),
                 importedRules = importedRuleCount
             )
         )
@@ -723,13 +822,48 @@ class PairingStore(context: Context) {
             bootRecoveryPending = prefs.getBoolean(KEY_BOOT_RECOVERY_PENDING, false),
             customMacros = customMacros,
             customBrokerUrl = safeBroker,
+            backupBrokerUrls = readBackupBrokersLocked(),
+            brokerUsername = decryptValue(prefs.getString(KEY_BROKER_USERNAME, "").orEmpty()),
+            brokerPassword = decryptValue(prefs.getString(KEY_BROKER_PASSWORD, "").orEmpty()),
             targetAutomationRules = readAutomationRulesLocked(),
             geofence = readGeofenceLocked(),
             intruderWatch = readIntruderWatchLocked(),
             controllerSecurity = readControllerSecurityLocked(),
             smartRules = readSmartRulesLocked(),
-            telemetryAlertConfig = readTelemetryAlertConfigLocked()
+            telemetryAlertConfig = readTelemetryAlertConfigLocked(),
+            guestAccess = readGuestAccessLocked(),
+            targetSharedFolderUri = prefs.getString(KEY_TARGET_SHARED_TREE_URI, "").orEmpty(),
+            locationTrailMinutes = prefs.getInt(KEY_LOCATION_TRAIL_MINUTES, 0)
         )
+    }
+
+    private fun readBackupBrokersLocked(): List<String> {
+        val raw = prefs.getString(KEY_BACKUP_BROKERS_JSON, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until minOf(arr.length(), 5)) {
+                    normalizeWssBrokerUrl(arr.optString(i))?.let { add(it) }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun readGuestAccessLocked(): GuestAccessConfig {
+        val stored = prefs.getString(KEY_GUEST_ACCESS_JSON, null).orEmpty()
+        val raw = decryptValue(stored)
+        if (raw.isBlank()) return GuestAccessConfig()
+        return runCatching {
+            val obj = JSONObject(raw)
+            GuestAccessConfig(
+                enabled = obj.optBoolean("enabled", false),
+                guestPin = obj.optString("guestPin", "").trim(),
+                scope = AccessScopeProfile.fromRaw(obj.optString("scope")),
+                expiresAtMs = obj.optLong("expiresAtMs", 0L),
+                label = obj.optString("label", "Guest").trim().take(32).ifBlank { "Guest" }
+            )
+        }.getOrDefault(GuestAccessConfig())
     }
 
     private fun readSmartRulesLocked(): List<SmartAutomationRule> {
@@ -1040,6 +1174,12 @@ class PairingStore(context: Context) {
         private const val KEY_CONTROLLER_SECURITY_JSON = "controller_security_config_json"
         private const val KEY_SMART_RULES_JSON = "smart_rules_json"
         private const val KEY_TELEMETRY_ALERTS_JSON = "telemetry_alerts_json"
+        private const val KEY_BACKUP_BROKERS_JSON = "backup_broker_urls_json"
+        private const val KEY_BROKER_USERNAME = "broker_username"
+        private const val KEY_BROKER_PASSWORD = "broker_password"
+        private const val KEY_GUEST_ACCESS_JSON = "guest_access_json"
+        private const val KEY_TARGET_SHARED_TREE_URI = "target_shared_tree_uri"
+        private const val KEY_LOCATION_TRAIL_MINUTES = "location_trail_minutes"
 
         fun sanitizeDeviceId(raw: String): String {
             return raw.trim()

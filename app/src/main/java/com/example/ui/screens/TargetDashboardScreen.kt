@@ -13,6 +13,7 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +34,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Autorenew
+import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CastConnected
@@ -70,6 +72,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -80,6 +84,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.PairingStore
 import com.example.model.AutomationThenAction
 import com.example.model.AutomationTrigger
+import com.example.model.GuestAccessConfig
 import com.example.model.IntruderWatchConfig
 import com.example.model.MqttConnectionPhase
 import com.example.model.SmartAutomationRule
@@ -94,6 +99,7 @@ import java.util.Locale
 import com.example.ui.components.AnimatedPulseBeacon
 import com.example.ui.components.CommandStatusBadge
 import com.example.ui.components.EncryptedDropCard
+import com.example.ui.components.GuestAccessCard
 import com.example.ui.components.QrCodeMatrixCard
 import com.example.ui.components.SmartRulesCard
 import com.example.ui.components.TelemetryChip
@@ -126,6 +132,13 @@ fun TargetDashboardScreen(
     customBrokerUrl: String = "",
     pendingScreenCastQuality: StreamQuality? = null,
     onConsumeScreenCastRequest: () -> Unit = {},
+    guestAccess: GuestAccessConfig = GuestAccessConfig(),
+    sharedFolderUri: String = "",
+    locationTrailMinutes: Int = 0,
+    onUpdateGuestAccess: (GuestAccessConfig) -> Result<GuestAccessConfig> = { Result.success(it) },
+    onSetSharedFolderUri: (String) -> Unit = {},
+    onSetLocationTrailMinutes: (Int) -> Unit = {},
+    onCopyTextMessage: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -236,6 +249,7 @@ fun TargetDashboardScreen(
 
     val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
     val dndGranted = nm?.isNotificationPolicyAccessGranted ?: false
+    val canWriteSettings = Settings.System.canWrite(context)
     val accessibilityEnabled = PulseAccessibilityService.isServiceEnabled(context)
     val notificationMirrorEnabled = PulseNotificationListenerService.isListenerEnabled(context)
     val mqttConnected = serviceRuntime.mqttStatus.phase == MqttConnectionPhase.CONNECTED
@@ -258,14 +272,23 @@ fun TargetDashboardScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             // 1. Target QR & Permanent Credentials Card
+            val headerAccent = if (mqttConnected) EmeraldSignal else AmberReconnect
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                border = BorderStroke(1.25.dp, headerAccent.copy(alpha = 0.55f))
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    headerAccent.copy(alpha = 0.11f),
+                                    Color.Transparent
+                                )
+                            )
+                        )
                         .padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -444,10 +467,11 @@ fun TargetDashboardScreen(
                 hasMicPermission,
                 hasLocationPermission,
                 dndGranted,
+                canWriteSettings,
                 accessibilityEnabled,
                 notificationMirrorEnabled
             ).count { it }
-            val totalCapabilities = 7
+            val totalCapabilities = 8
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -532,8 +556,8 @@ fun TargetDashboardScreen(
 
                     if (!dndGranted) {
                         PermissionActionRow(
-                            title = "Ring / Vibrate / Silent Toggle",
-                            subtitle = "Optional • Grant Do Not Disturb access to switch Silent mode.",
+                            title = "Ring / Vibrate / Silent & DND",
+                            subtitle = "Optional • Grant Do Not Disturb access to switch Silent/Priority modes.",
                             buttonText = "Enable",
                             icon = Icons.Rounded.DoNotDisturbOn,
                             onClick = {
@@ -542,6 +566,27 @@ fun TargetDashboardScreen(
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                     }
                                 )
+                            }
+                        )
+                    }
+
+                    if (!canWriteSettings) {
+                        PermissionActionRow(
+                            title = "Modify System Settings (Brightness)",
+                            subtitle = "Optional • Allow adjusting screen brightness & adaptive mode remotely.",
+                            buttonText = "Allow",
+                            icon = Icons.Rounded.Brightness6,
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                                            Uri.parse("package:${context.packageName}")
+                                        ).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    )
+                                }
                             }
                         )
                     }
@@ -834,6 +879,22 @@ fun TargetDashboardScreen(
                     }
                 }
             }
+
+            // 2.3 Scoped Guest Access, Shared SAF Folder & Location Trail
+            GuestAccessCard(
+                guestAccess = guestAccess,
+                deviceId = identity.deviceId,
+                customBrokerUrl = customBrokerUrl,
+                sharedFolderUri = sharedFolderUri,
+                locationTrailMinutes = locationTrailMinutes,
+                onUpdateGuestConfig = onUpdateGuestAccess,
+                onSelectSharedFolderUri = onSetSharedFolderUri,
+                onSelectTrailMinutes = onSetLocationTrailMinutes,
+                onCopyGuestCreds = { creds ->
+                    clipboard.setText(AnnotatedString(creds))
+                    onCopyTextMessage("Copied Guest QR credentials")
+                }
+            )
 
             // 2.4 Custom Smart "If -> Then" Rules on Target
             SmartRulesCard(

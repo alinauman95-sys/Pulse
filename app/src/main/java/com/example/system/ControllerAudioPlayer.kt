@@ -4,11 +4,13 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import com.example.mqtt.G711UlawCodec
+import com.example.mqtt.LiveAudioNoiseReducer
 import java.util.concurrent.Executors
 
 /**
  * Streams incoming G.711 mu-law audio chunks cleanly through the Controller device speaker
- * on a dedicated single-thread executor with instant mute/unmute and clean release.
+ * on a dedicated single-thread executor with instant mute/unmute, optional DSP noise reduction,
+ * and clean release.
  */
 class ControllerAudioPlayer {
     private val executor = Executors.newSingleThreadExecutor { r ->
@@ -19,10 +21,15 @@ class ControllerAudioPlayer {
     private var muted: Boolean = false
 
     @Volatile
+    private var noiseCancellationEnabled: Boolean = true
+
+    @Volatile
     private var released: Boolean = false
 
     private var audioTrack: AudioTrack? = null
     private var activeSampleRateHz: Int = 0
+    private var noiseReducer: LiveAudioNoiseReducer? = null
+    private var reducerRateHz: Int = 0
 
     private fun runOnAudioThread(task: () -> Unit) {
         if (released || executor.isShutdown) return
@@ -33,11 +40,20 @@ class ControllerAudioPlayer {
         }
     }
 
+    fun setNoiseCancellationEnabled(enabled: Boolean) {
+        if (noiseCancellationEnabled == enabled) return
+        noiseCancellationEnabled = enabled
+        runOnAudioThread {
+            noiseReducer?.reset()
+        }
+    }
+
     fun setMuted(isMuted: Boolean) {
         muted = isMuted
         if (isMuted) {
             runOnAudioThread {
                 runCatching {
+                    noiseReducer?.reset()
                     audioTrack?.pause()
                     audioTrack?.flush()
                 }
@@ -61,6 +77,21 @@ class ControllerAudioPlayer {
         runOnAudioThread {
             if (muted || released) return@runOnAudioThread
             ensureTrack(rate)
+            if (noiseCancellationEnabled) {
+                val reducer = if (noiseReducer != null && reducerRateHz == rate) {
+                    noiseReducer!!
+                } else {
+                    LiveAudioNoiseReducer(
+                        sampleRateHz = rate,
+                        highPassCutoffHz = 110f,
+                        enableLowPassDeHiss = true
+                    ).also {
+                        noiseReducer = it
+                        reducerRateHz = rate
+                    }
+                }
+                reducer.processInPlace(pcmSamples)
+            }
             val track = audioTrack ?: return@runOnAudioThread
             if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                 runCatching { track.play() }

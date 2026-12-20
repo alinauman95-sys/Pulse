@@ -44,11 +44,13 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
@@ -56,6 +58,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -88,6 +91,7 @@ import com.example.system.ControllerAuthGate
 import com.example.system.TargetDeviceInspector
 import com.example.ui.components.EncryptedBackupDialog
 import com.example.ui.components.SavedDevicesManagerDialog
+import com.example.ui.components.pulseAmbientBackground
 import com.example.ui.components.TermuxSetupDialog
 import com.example.ui.screens.ControllerDashboardScreen
 import com.example.ui.screens.RolePairingScreen
@@ -281,14 +285,36 @@ fun PulseLinkApp(
 
     if (isSetupNeeded) {
         Scaffold(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .pulseAmbientBackground(),
+            containerColor = Color.Transparent,
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             topBar = {
                 CenterAlignedTopAppBar(
-                    title = { Text(stringResource(R.string.app_name)) },
+                    title = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(stringResource(R.string.app_name))
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                            ) {
+                                Text(
+                                    text = "v${BuildConfig.VERSION_NAME}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    },
                     colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background
+                        containerColor = Color.Transparent
                     )
                 )
             }
@@ -364,76 +390,121 @@ fun PulseLinkApp(
             targetServiceRuntime.recentEvents
         }
 
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .pulseAmbientBackground()
+        ) {
             val useRail = maxWidth >= 700.dp
 
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
+                containerColor = Color.Transparent,
                 contentWindowInsets = WindowInsets.safeDrawing,
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 topBar = {
-                    CenterAlignedTopAppBar(
-                        title = {
-                            Text(
-                                text = when (selectedTab) {
-                                    PulseTab.PRIMARY -> if (snapshot.role == DeviceRole.CONTROLLER) {
-                                        "Control Dashboard"
-                                    } else {
-                                        "Target Listener"
-                                    }
-                                    PulseTab.TIMELINE -> "MQTT & Recovery"
-                                }
-                            )
-                        },
-                        actions = {
-                            if (snapshot.role == DeviceRole.CONTROLLER && snapshot.controllerSecurity.appLockEnabled) {
-                                IconButton(
-                                    onClick = { isControllerUnlocked = false },
-                                    modifier = Modifier.testTag("btn_lock_controller")
+                    Column {
+                        CenterAlignedTopAppBar(
+                            title = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(Icons.Rounded.Lock, contentDescription = "Lock Controller Dashboard")
+                                    Text(
+                                        text = when (selectedTab) {
+                                            PulseTab.PRIMARY -> if (snapshot.role == DeviceRole.CONTROLLER) {
+                                                "Control"
+                                            } else {
+                                                "Target Listener"
+                                            }
+                                            PulseTab.TIMELINE -> "Recovery & Logs"
+                                        }
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                                        )
+                                    ) {
+                                        Text(
+                                            text = "v${BuildConfig.VERSION_NAME}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
                                 }
-                            }
-                            FilledTonalButton(
-                                onClick = { showSavedDevicesDialog = true },
-                                modifier = Modifier
-                                    .padding(end = 8.dp)
-                                    .testTag("devices_unpair_menu_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Devices,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.size(6.dp))
-                                Text("Devices / Unpair", style = MaterialTheme.typography.labelSmall)
-                            }
-                        },
-                        colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.background
+                            },
+                            actions = {
+                                if (snapshot.role == DeviceRole.CONTROLLER && snapshot.controllerSecurity.appLockEnabled) {
+                                    IconButton(
+                                        onClick = { isControllerUnlocked = false },
+                                        modifier = Modifier.testTag("btn_lock_controller")
+                                    ) {
+                                        Icon(Icons.Rounded.Lock, contentDescription = "Lock Controller Dashboard")
+                                    }
+                                }
+                                FilledTonalButton(
+                                    onClick = { showSavedDevicesDialog = true },
+                                    modifier = Modifier
+                                        .padding(end = 8.dp)
+                                        .testTag("devices_unpair_menu_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Devices,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("Devices", style = MaterialTheme.typography.labelSmall)
+                                }
+                            },
+                            colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                                containerColor = Color.Transparent
+                            )
                         )
-                    )
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                            thickness = 0.5.dp
+                        )
+                    }
                 },
                 bottomBar = {
                     if (!useRail) {
-                        NavigationBar(
-                            windowInsets = WindowInsets.navigationBars,
-                            containerColor = MaterialTheme.colorScheme.surface
-                        ) {
-                            NavigationBarItem(
-                                selected = selectedTab == PulseTab.PRIMARY,
-                                onClick = { selectedTab = PulseTab.PRIMARY },
-                                icon = { Icon(primaryTabIcon, contentDescription = primaryTabTitle) },
-                                label = { Text(primaryTabTitle) },
-                                modifier = Modifier.testTag("nav_primary_tab")
+                        Column {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f),
+                                thickness = 0.75.dp
                             )
-                            NavigationBarItem(
-                                selected = selectedTab == PulseTab.TIMELINE,
-                                onClick = { selectedTab = PulseTab.TIMELINE },
-                                icon = { Icon(Icons.Rounded.History, contentDescription = stringResource(R.string.nav_timeline)) },
-                                label = { Text(stringResource(R.string.nav_timeline)) },
-                                modifier = Modifier.testTag("nav_timeline_tab")
-                            )
+                            NavigationBar(
+                                windowInsets = WindowInsets.navigationBars,
+                                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                                tonalElevation = 0.dp
+                            ) {
+                                val navColors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                                    indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                )
+                                NavigationBarItem(
+                                    selected = selectedTab == PulseTab.PRIMARY,
+                                    onClick = { selectedTab = PulseTab.PRIMARY },
+                                    icon = { Icon(primaryTabIcon, contentDescription = primaryTabTitle) },
+                                    label = { Text(primaryTabTitle) },
+                                    colors = navColors,
+                                    modifier = Modifier.testTag("nav_primary_tab")
+                                )
+                                NavigationBarItem(
+                                    selected = selectedTab == PulseTab.TIMELINE,
+                                    onClick = { selectedTab = PulseTab.TIMELINE },
+                                    icon = { Icon(Icons.Rounded.History, contentDescription = stringResource(R.string.nav_timeline)) },
+                                    label = { Text(stringResource(R.string.nav_timeline)) },
+                                    colors = navColors,
+                                    modifier = Modifier.testTag("nav_timeline_tab")
+                                )
+                            }
                         }
                     }
                 }
@@ -479,6 +550,7 @@ fun PulseLinkApp(
                                         onStopLiveStream = viewModel::stopLiveStream,
                                         onToggleStreamLens = viewModel::toggleStreamLens,
                                         onToggleStreamMute = viewModel::toggleStreamMute,
+                                        onToggleStreamNoiseCancellation = viewModel::toggleStreamNoiseCancellation,
                                         onToggleStreamQuality = viewModel::toggleStreamQuality,
                                         onToggleIntercom = viewModel::toggleIntercom,
                                         onCycleAutoStop = viewModel::cycleAutoStopOption,
@@ -524,7 +596,16 @@ fun PulseLinkApp(
                                         onSendRemoteTypeText = viewModel::sendRemoteTypeText,
                                         onSendRemoteKey = viewModel::sendRemoteKey,
                                         onEnterScreenPip = if (pipSupported) ({ onEnterPip(PipFeedKind.SCREEN) }) else null,
-                                        onEnterCameraPip = if (pipSupported) ({ onEnterPip(PipFeedKind.CAMERA) }) else null
+                                        onEnterCameraPip = if (pipSupported) ({ onEnterPip(PipFeedKind.CAMERA) }) else null,
+                                        onDeleteClip = viewModel::deleteIncidentClip,
+                                        onClearTrail = viewModel::clearLocationTrail,
+                                        onRefreshDisplayStatus = viewModel::refreshDisplayKioskStatus,
+                                        onSetRemoteBrightness = viewModel::setRemoteBrightness,
+                                        onSetRemoteDnd = viewModel::setRemoteDndMode,
+                                        onToggleRemoteKeepAwake = viewModel::toggleRemoteKeepAwake,
+                                        onBrowseRemoteFiles = viewModel::browseRemoteFiles,
+                                        onPullRemoteFile = viewModel::pullRemoteFile,
+                                        onUploadLargeFile = viewModel::uploadLargeFileToTarget
                                     )
                                 } else {
                                     TargetDashboardScreen(
@@ -548,7 +629,16 @@ fun PulseLinkApp(
                                         onApplySmartRulesLocally = viewModel::syncSmartRulesToTarget,
                                         customBrokerUrl = snapshot.customBrokerUrl,
                                         pendingScreenCastQuality = pendingScreenCastQuality,
-                                        onConsumeScreenCastRequest = onConsumeScreenCastRequest
+                                        onConsumeScreenCastRequest = onConsumeScreenCastRequest,
+                                        guestAccess = snapshot.guestAccess,
+                                        sharedFolderUri = snapshot.targetSharedFolderUri,
+                                        locationTrailMinutes = snapshot.locationTrailMinutes,
+                                        onUpdateGuestAccess = viewModel::updateGuestAccessConfig,
+                                        onSetSharedFolderUri = viewModel::setTargetSharedFolderUri,
+                                        onSetLocationTrailMinutes = viewModel::setTargetLocationTrailMinutes,
+                                        onCopyTextMessage = { msg ->
+                                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                                        }
                                     )
                                 }
                             }
@@ -574,7 +664,9 @@ fun PulseLinkApp(
                                     onCloudSignOut = { viewModel.signOutCloud(context) },
                                     onUploadCloudVault = viewModel::uploadCloudVault,
                                     onRestoreCloudVault = viewModel::restoreCloudVault,
-                                    onDeleteCloudVault = viewModel::deleteCloudVault
+                                    onDeleteCloudVault = viewModel::deleteCloudVault,
+                                    onUpdateBrokerConfig = viewModel::updateBrokerConfig,
+                                    onExportAuditReport = viewModel::exportAuditReport
                                 )
                             }
                         }
@@ -751,7 +843,7 @@ private fun PipLiveFeedOverlay(
     val screenFrame = liveState.latestScreenFrame
     val camFrame = liveState.latestStreamFrame
     val useScreen = (preferredKind == PipFeedKind.SCREEN && screenFrame != null) || camFrame == null
-    val bytes = if (useScreen) screenFrame?.jpegBytes else camFrame?.jpegBytes
+    val bytes = if (useScreen) screenFrame?.jpegBytes else camFrame.jpegBytes
     val bitmap = remember(useScreen, screenFrame?.seq, camFrame?.seq) {
         bytes?.let { runCatching { BitmapFactory.decodeByteArray(it, 0, it.size) }.getOrNull() }
     }

@@ -103,6 +103,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -123,6 +125,7 @@ import com.example.model.CommandRecord
 import com.example.model.ControllerSecurityConfig
 import com.example.model.CustomMacro
 import com.example.model.CustomMacroStep
+import com.example.model.DndFilterMode
 import com.example.model.GeofenceConfig
 import com.example.model.GuardSensitivity
 import com.example.model.MirroredNotification
@@ -130,6 +133,7 @@ import com.example.model.MqttConnectionPhase
 import com.example.model.MqttLinkStatus
 import com.example.model.NetworkTransport
 import com.example.model.RemoteAction
+import com.example.model.RemoteFileItem
 import com.example.model.RemoteKeyboardKey
 import com.example.model.RingerModeOption
 import com.example.model.SavedTargetDevice
@@ -137,19 +141,24 @@ import com.example.model.SmartAutomationRule
 import com.example.model.TelemetryAlertConfig
 import com.example.system.ControllerAuthGate
 import com.example.ui.components.AnimatedPulseBeacon
+import com.example.ui.components.BatteryRingGauge
 import com.example.ui.components.CommandStatusBadge
 import com.example.ui.components.CustomMacroBuilderDialog
 import com.example.ui.components.DashboardCategoryChip
+import com.example.ui.components.DisplayKioskCard
 import com.example.ui.components.EncryptedDropCard
 import com.example.ui.components.GeofenceAlertCard
+import com.example.ui.components.IncidentClipGalleryCard
 import com.example.ui.components.IntruderWatchCard
 import com.example.ui.components.LiveCameraStreamCard
+import com.example.ui.components.LocationTrailCard
 import com.example.ui.components.MirroredNotificationsCard
 import com.example.ui.components.MotionGuardCard
 import com.example.ui.components.MultiDeviceGridCard
 import com.example.ui.components.QuickActionDockTile
 import com.example.ui.components.RemoteAppLauncherCard
 import com.example.ui.components.RemoteDisplayCard
+import com.example.ui.components.RemoteFilesCard
 import com.example.ui.components.SmartRulesCard
 import com.example.ui.components.TelemetryChartsCard
 import com.example.ui.components.TelemetryChip
@@ -197,6 +206,7 @@ fun ControllerDashboardScreen(
     onStopLiveStream: () -> Unit,
     onToggleStreamLens: () -> Unit,
     onToggleStreamMute: () -> Unit,
+    onToggleStreamNoiseCancellation: () -> Unit = {},
     onToggleStreamQuality: () -> Unit,
     onToggleIntercom: () -> Unit,
     onCycleAutoStop: () -> Unit,
@@ -243,6 +253,15 @@ fun ControllerDashboardScreen(
     onSendRemoteKey: (RemoteKeyboardKey) -> Unit = {},
     onEnterScreenPip: (() -> Unit)? = null,
     onEnterCameraPip: (() -> Unit)? = null,
+    onDeleteClip: (String) -> Unit = {},
+    onClearTrail: () -> Unit = {},
+    onRefreshDisplayStatus: () -> Unit = {},
+    onSetRemoteBrightness: (Int, Boolean) -> Unit = { _, _ -> },
+    onSetRemoteDnd: (DndFilterMode) -> Unit = {},
+    onToggleRemoteKeepAwake: (Boolean) -> Unit = {},
+    onBrowseRemoteFiles: () -> Unit = {},
+    onPullRemoteFile: (RemoteFileItem) -> Unit = {},
+    onUploadLargeFile: (Uri) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (activeTarget == null) {
@@ -334,6 +353,12 @@ fun ControllerDashboardScreen(
                         onOpenMacroBuilder = { showMacroBuilder = true },
                         onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) }
                     )
+                    LocationTrailCard(
+                        trail = liveState.locationTrail,
+                        totalMeters = liveState.trailTotalMeters,
+                        onLocateNow = { onSendCommand(RemoteAction.LOCATE_PING, null) },
+                        onClearTrail = onClearTrail
+                    )
                     SmartRulesCard(
                         rules = smartRules,
                         showSyncToTargetButton = true,
@@ -358,6 +383,11 @@ fun ControllerDashboardScreen(
                         onToggleSiren = onToggleGuardSiren,
                         onToggleNightFlash = onToggleGuardNightFlash
                     )
+                    IncidentClipGalleryCard(
+                        clips = liveState.incidentClips,
+                        onDeleteClip = onDeleteClip,
+                        onSaveFrame = { bytes, label -> savePhotoToDevice(context, bytes, label) }
+                    )
                     MirroredNotificationsCard(
                         notifications = liveState.mirroredNotifications,
                         onCopyOtp = { otp ->
@@ -378,6 +408,7 @@ fun ControllerDashboardScreen(
                         onStopLiveStream = onStopLiveStream,
                         onToggleStreamLens = onToggleStreamLens,
                         onToggleStreamMute = onToggleStreamMute,
+                        onToggleStreamNoiseCancellation = onToggleStreamNoiseCancellation,
                         onToggleStreamQuality = onToggleStreamQuality,
                         onToggleIntercom = onToggleIntercom,
                         onCycleAutoStop = onCycleAutoStop,
@@ -405,6 +436,13 @@ fun ControllerDashboardScreen(
                         onSendKey = onSendRemoteKey,
                         onEnterPip = onEnterScreenPip
                     )
+                    DisplayKioskCard(
+                        state = liveState.displayKioskState,
+                        onRefresh = onRefreshDisplayStatus,
+                        onSetBrightness = onSetRemoteBrightness,
+                        onSetDnd = onSetRemoteDnd,
+                        onToggleKeepAwake = onToggleRemoteKeepAwake
+                    )
                     RemoteControlsDeck(
                         liveState = liveState,
                         onSendCommand = dispatchCommand
@@ -413,6 +451,15 @@ fun ControllerDashboardScreen(
                         apps = liveState.remoteApps,
                         onFetchApps = onFetchRemoteApps,
                         onLaunchApp = onLaunchRemoteApp
+                    )
+                    RemoteFilesCard(
+                        folderLabel = liveState.remoteFilesFolder,
+                        files = liveState.remoteFiles,
+                        lanEndpoint = liveState.lanEndpoint,
+                        transferStatus = liveState.fileTransferStatus,
+                        onBrowseFiles = onBrowseRemoteFiles,
+                        onPullFile = onPullRemoteFile,
+                        onUploadLargeFile = onUploadLargeFile
                     )
                     EncryptedDropCard(
                         title = "Encrypted File & Note Drop",
@@ -504,6 +551,13 @@ fun ControllerDashboardScreen(
                             onSendKey = onSendRemoteKey,
                             onEnterPip = onEnterScreenPip
                         )
+                        DisplayKioskCard(
+                            state = liveState.displayKioskState,
+                            onRefresh = onRefreshDisplayStatus,
+                            onSetBrightness = onSetRemoteBrightness,
+                            onSetDnd = onSetRemoteDnd,
+                            onToggleKeepAwake = onToggleRemoteKeepAwake
+                        )
                     }
                     if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.AUTOMATION) {
                         MacrosAndLocationDeck(
@@ -514,6 +568,12 @@ fun ControllerDashboardScreen(
                             onDeleteCustomMacro = onDeleteCustomMacro,
                             onOpenMacroBuilder = { showMacroBuilder = true },
                             onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) }
+                        )
+                        LocationTrailCard(
+                            trail = liveState.locationTrail,
+                            totalMeters = liveState.trailTotalMeters,
+                            onLocateNow = { onSendCommand(RemoteAction.LOCATE_PING, null) },
+                            onClearTrail = onClearTrail
                         )
                         SmartRulesCard(
                             rules = smartRules,
@@ -543,6 +603,11 @@ fun ControllerDashboardScreen(
                             onToggleSiren = onToggleGuardSiren,
                             onToggleNightFlash = onToggleGuardNightFlash
                         )
+                        IncidentClipGalleryCard(
+                            clips = liveState.incidentClips,
+                            onDeleteClip = onDeleteClip,
+                            onSaveFrame = { bytes, label -> savePhotoToDevice(context, bytes, label) }
+                        )
                     }
                     if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.SECURITY) {
                         IntruderWatchCard(
@@ -559,6 +624,15 @@ fun ControllerDashboardScreen(
                         )
                     }
                     if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.SECURITY) {
+                        RemoteFilesCard(
+                            folderLabel = liveState.remoteFilesFolder,
+                            files = liveState.remoteFiles,
+                            lanEndpoint = liveState.lanEndpoint,
+                            transferStatus = liveState.fileTransferStatus,
+                            onBrowseFiles = onBrowseRemoteFiles,
+                            onPullFile = onPullRemoteFile,
+                            onUploadLargeFile = onUploadLargeFile
+                        )
                         EncryptedDropCard(
                             title = "Encrypted File & Note Drop",
                             subtitle = "AES-256-GCM encrypted using ${activeTarget.displayName}'s Secret PIN.",
@@ -589,6 +663,7 @@ fun ControllerDashboardScreen(
                             onStopLiveStream = onStopLiveStream,
                             onToggleStreamLens = onToggleStreamLens,
                             onToggleStreamMute = onToggleStreamMute,
+                            onToggleStreamNoiseCancellation = onToggleStreamNoiseCancellation,
                             onToggleStreamQuality = onToggleStreamQuality,
                             onToggleIntercom = onToggleIntercom,
                             onCycleAutoStop = onCycleAutoStop,
@@ -769,13 +844,21 @@ private fun TargetTelemetryCard(
     val titleName = liveState.targetDisplayNameOverride ?: target.displayName
 
     Card(
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, statusAccent.copy(alpha = 0.45f))
+        border = BorderStroke(1.25.dp, statusAccent.copy(alpha = 0.5f))
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            statusAccent.copy(alpha = 0.11f),
+                            Color.Transparent
+                        )
+                    )
+                )
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -808,10 +891,23 @@ private fun TargetTelemetryCard(
                         Text(
                             text = statusText,
                             style = MaterialTheme.typography.labelMedium,
-                            color = statusAccent
+                            color = statusAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
+                Spacer(modifier = Modifier.size(6.dp))
+                BatteryRingGauge(
+                    percent = telemetry.batteryPct,
+                    charging = telemetry.charging
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
                 FilledTonalButton(
                     onClick = onPing,
                     modifier = Modifier
@@ -824,7 +920,7 @@ private fun TargetTelemetryCard(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.size(6.dp))
-                    Text("Ping")
+                    Text("Ping Link")
                 }
             }
 
@@ -1562,6 +1658,7 @@ private fun CameraAndShellDeck(
     onStopLiveStream: () -> Unit,
     onToggleStreamLens: () -> Unit,
     onToggleStreamMute: () -> Unit,
+    onToggleStreamNoiseCancellation: () -> Unit = {},
     onToggleStreamQuality: () -> Unit,
     onToggleIntercom: () -> Unit,
     onCycleAutoStop: () -> Unit,
@@ -1577,6 +1674,7 @@ private fun CameraAndShellDeck(
         onStopStream = onStopLiveStream,
         onToggleLens = onToggleStreamLens,
         onToggleMute = onToggleStreamMute,
+        onToggleNoiseCancellation = onToggleStreamNoiseCancellation,
         onToggleQuality = onToggleStreamQuality,
         onToggleIntercom = onToggleIntercom,
         onCycleAutoStop = onCycleAutoStop,

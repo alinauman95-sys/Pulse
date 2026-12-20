@@ -1,6 +1,7 @@
 package com.example.system
 
 import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -9,8 +10,12 @@ import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.provider.Settings
+import com.example.model.DisplayKioskState
+import com.example.model.DndFilterMode
 import com.example.model.NetworkTransport
 import com.example.model.RingerModeOption
 import com.example.model.TargetTelemetrySnapshot
@@ -45,6 +50,40 @@ class TargetDeviceInspector(private val context: Context) {
             storageFreeMb = storageFreeMb,
             ramFreePct = ramFreePct,
             batteryTempTenthsC = tempTenthsC
+        )
+    }
+
+    fun readDisplayKioskState(keepAwake: Boolean): DisplayKioskState {
+        val canWrite = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Settings.System.canWrite(context)
+        } else true
+        val rawBrightness = runCatching {
+            Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+        }.getOrDefault(128).coerceIn(0, 255)
+        val autoMode = runCatching {
+            Settings.System.getInt(
+                context.contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+            ) == Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC
+        }.getOrDefault(false)
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val dndGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            nm?.isNotificationPolicyAccessGranted == true
+        } else true
+        val dndFilter = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && nm != null) {
+            DndFilterMode.fromInterruptionFilter(nm.currentInterruptionFilter)
+        } else {
+            DndFilterMode.ALL
+        }
+        return DisplayKioskState(
+            brightnessPct = ((rawBrightness / 255f) * 100f).roundToInt().coerceIn(0, 100),
+            autoBrightness = autoMode,
+            canWriteSettings = canWrite,
+            dndMode = dndFilter,
+            dndPolicyGranted = dndGranted,
+            keepAwake = keepAwake,
+            updatedAtMs = System.currentTimeMillis()
         )
     }
 

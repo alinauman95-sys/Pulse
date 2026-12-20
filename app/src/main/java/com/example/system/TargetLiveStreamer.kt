@@ -32,6 +32,7 @@ import com.example.model.StreamAudioState
 import com.example.model.StreamQuality
 import com.example.model.StreamVideoState
 import com.example.mqtt.G711UlawCodec
+import com.example.mqtt.LiveAudioNoiseReducer
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -64,6 +65,9 @@ class TargetLiveStreamer(
     @Volatile
     private var torchEnabled: Boolean = false
 
+    @Volatile
+    private var noiseCancellationEnabled: Boolean = true
+
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private var imageReader: ImageReader? = null
@@ -73,6 +77,8 @@ class TargetLiveStreamer(
 
     private var audioRecord: AudioRecord? = null
     private var audioThread: Thread? = null
+    private var audioEffects: AudioNoiseEffectsHelper? = null
+    private var noiseReducer: LiveAudioNoiseReducer? = null
 
     val isStreaming: Boolean
         get() = active.get()
@@ -84,7 +90,8 @@ class TargetLiveStreamer(
         includeAudio: Boolean,
         autoStopMin: Int = 5,
         initialTorch: Boolean = false,
-        initialZoom: Float = 1.0f
+        initialZoom: Float = 1.0f,
+        noiseCancellation: Boolean = true
     ): RemoteStreamStatus {
         synchronized(lock) {
             stopLocked(emitStoppedStatus = false, reason = "")
@@ -93,6 +100,7 @@ class TargetLiveStreamer(
             currentQuality = quality
             currentAutoStopMin = autoStopMin.coerceIn(0, 60)
             torchEnabled = initialTorch && lens == CameraLensOption.BACK
+            noiseCancellationEnabled = noiseCancellation
             videoSeq.set(0L)
             audioSeq.set(0L)
 
@@ -105,7 +113,8 @@ class TargetLiveStreamer(
                     lens = lens,
                     quality = quality,
                     message = "Camera permission denied on Target device",
-                    autoStopMin = currentAutoStopMin
+                    autoStopMin = currentAutoStopMin,
+                    noiseCancellation = noiseCancellationEnabled
                 )
                 onStatusChanged(denied)
                 return denied
@@ -163,8 +172,13 @@ class TargetLiveStreamer(
 
             currentAudioState = startAudioPipelineLocked(includeAudio, quality.audioSampleRateHz)
 
+            val ncNote = if (noiseCancellationEnabled) {
+                " • ${audioEffects?.modeLabel ?: "DSP NC"}"
+            } else {
+                ""
+            }
             val audioNote = when (currentAudioState) {
-                StreamAudioState.STREAMING -> "video + live audio"
+                StreamAudioState.STREAMING -> "video + live audio$ncNote"
                 StreamAudioState.MUTED -> "video only (audio muted)"
                 StreamAudioState.DENIED -> "video only (Microphone permission denied on Target)"
                 else -> "video only (audio capture unavailable)"
@@ -177,7 +191,8 @@ class TargetLiveStreamer(
                 quality = quality,
                 message = "Starting ${lens.label} ${quality.label} ($audioNote)...",
                 autoStopMin = currentAutoStopMin,
-                zoomRatio = currentZoomRatio
+                zoomRatio = currentZoomRatio,
+                noiseCancellation = noiseCancellationEnabled
             )
             onStatusChanged(startingStatus)
 
@@ -254,7 +269,8 @@ class TargetLiveStreamer(
                                                     quality = quality,
                                                     message = "Live ${lens.label} (${quality.label}) • $audioNote",
                                                     autoStopMin = currentAutoStopMin,
-                                                    zoomRatio = currentZoomRatio
+                                                    zoomRatio = currentZoomRatio,
+                                                    noiseCancellation = noiseCancellationEnabled
                                                 )
                                             )
                                         }.onFailure { err ->
@@ -365,13 +381,43 @@ class TargetLiveStreamer(
                         quality = currentQuality,
                         message = "Live ${currentLens.label} (${currentQuality.label}) • $label",
                         autoStopMin = currentAutoStopMin,
-                        zoomRatio = currentZoomRatio
+                        zoomRatio = currentZoomRatio,
+                        noiseCancellation = noiseCancellationEnabled
                     )
                 )
                 true to label
             } else {
                 false to "Unable to apply zoom on this camera"
             }
+        }
+    }
+
+    fun setNoiseCancellationEnabled(enabled: Boolean): Pair<Boolean, String> {
+        synchronized(lock) {
+            noiseCancellationEnabled = enabled
+            audioEffects?.setEnabled(enabled)
+            noiseReducer?.reset()
+            val label = if (enabled) {
+                val mode = audioEffects?.modeLabel ?: "DSP NC"
+                "Noise cancellation ON ($mode)"
+            } else {
+                "Noise cancellation OFF"
+            }
+            if (active.get()) {
+                onStatusChanged(
+                    RemoteStreamStatus(
+                        videoState = StreamVideoState.STREAMING,
+                        audioState = currentAudioState,
+                        lens = currentLens,
+                        quality = currentQuality,
+                        message = "Live ${currentLens.label} (${currentQuality.label}) • $label",
+                        autoStopMin = currentAutoStopMin,
+                        zoomRatio = currentZoomRatio,
+                        noiseCancellation = noiseCancellationEnabled
+                    )
+                )
+            }
+            return true to label
         }
     }
 
@@ -430,7 +476,8 @@ class TargetLiveStreamer(
                     lens = lens,
                     quality = quality,
                     message = reason,
-                    autoStopMin = autoMin
+                    autoStopMin = autoMin,
+                    noiseCancellation = noiseCancellationEnabled
                 )
             )
         }
@@ -454,6 +501,10 @@ class TargetLiveStreamer(
         cameraThread = null
         cameraHandler = null
 
+        runCatching { audioEffects?.release() }
+        audioEffects = null
+        noiseReducer = null
+
         runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null
@@ -469,7 +520,8 @@ class TargetLiveStreamer(
             lens = currentLens,
             quality = currentQuality,
             message = reason.ifBlank { "Live stream stopped" },
-            autoStopMin = currentAutoStopMin
+            autoStopMin = currentAutoStopMin,
+            noiseCancellation = noiseCancellationEnabled
         )
         if (emitStoppedStatus && wasActive) {
             onStatusChanged(stoppedStatus)
@@ -497,17 +549,41 @@ class TargetLiveStreamer(
         val bufferBytes = maxOf(minBuf * 2, chunkSamples * 2)
 
         return try {
-            val recorder = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
+            val preferredSource = if (noiseCancellationEnabled) {
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            } else {
+                MediaRecorder.AudioSource.MIC
+            }
+            var recorder = AudioRecord(
+                preferredSource,
                 sampleRateHz,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
                 bufferBytes
             )
+            if (recorder.state != AudioRecord.STATE_INITIALIZED &&
+                preferredSource != MediaRecorder.AudioSource.MIC
+            ) {
+                runCatching { recorder.release() }
+                recorder = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    sampleRateHz,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferBytes
+                )
+            }
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 runCatching { recorder.release() }
                 return StreamAudioState.UNAVAILABLE
             }
+            val effects = runCatching {
+                AudioNoiseEffectsHelper(recorder.audioSessionId, noiseCancellationEnabled)
+            }.getOrNull()
+            val reducer = LiveAudioNoiseReducer(sampleRateHz = sampleRateHz)
+            audioEffects = effects
+            noiseReducer = reducer
+
             recorder.startRecording()
             audioRecord = recorder
 
@@ -520,6 +596,9 @@ class TargetLiveStreamer(
                         -1
                     }
                     if (read > 0 && active.get()) {
+                        if (noiseCancellationEnabled) {
+                            reducer.processInPlace(pcmBuffer, read)
+                        }
                         val ulaw = G711UlawCodec.encodePcm16ToUlaw(pcmBuffer, read)
                         val b64 = Base64.encodeToString(ulaw, Base64.NO_WRAP)
                         val seq = audioSeq.incrementAndGet()
