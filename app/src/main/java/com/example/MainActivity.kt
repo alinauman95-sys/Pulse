@@ -241,6 +241,10 @@ fun PulseLinkApp(
     val cloudUser by viewModel.cloudUser.collectAsStateWithLifecycle()
     val cloudVaultMeta by viewModel.cloudVaultMeta.collectAsStateWithLifecycle()
     val cloudBusy by viewModel.cloudBusy.collectAsStateWithLifecycle()
+    val cloudAudioLoopClips by viewModel.cloudAudioLoopClips.collectAsStateWithLifecycle()
+    val audioLoopRuntime by viewModel.audioLoopRuntime.collectAsStateWithLifecycle()
+    val cloudAudioLoopClips by viewModel.cloudAudioLoopClips.collectAsStateWithLifecycle()
+    val audioLoopRuntime by viewModel.audioLoopRuntime.collectAsStateWithLifecycle()
 
     LaunchedEffect(viewModel) {
         viewModel.uiMessages.collectLatest { message ->
@@ -337,6 +341,7 @@ fun PulseLinkApp(
         ControllerLockOverlay(
             hasCustomPasscode = snapshot.controllerSecurity.hasCustomPasscode,
             canUseDeviceLock = ControllerAuthGate.canUseDeviceLock(context),
+            autoPromptBiometric = snapshot.controllerSecurity.autoPromptBiometric,
             onTriggerBiometric = { onErr ->
                 if (activity != null) {
                     ControllerAuthGate.promptDeviceUnlock(
@@ -605,7 +610,38 @@ fun PulseLinkApp(
                                         onToggleRemoteKeepAwake = viewModel::toggleRemoteKeepAwake,
                                         onBrowseRemoteFiles = viewModel::browseRemoteFiles,
                                         onPullRemoteFile = viewModel::pullRemoteFile,
-                                        onUploadLargeFile = viewModel::uploadLargeFileToTarget
+                                        onUploadLargeFile = viewModel::uploadLargeFileToTarget,
+                                        onToggleAdaptiveStream = viewModel::toggleAdaptiveStream,
+                                        onSetIntercomHeld = viewModel::setIntercomHeld,
+                                        onToggleRecordAudioClip = viewModel::toggleRecordAudioClip,
+                                        queuedCommands = snapshot.queuedCommands,
+                                        autoQueueWhenOffline = snapshot.autoQueueWhenOffline,
+                                        onToggleAutoQueueOffline = viewModel::setAutoQueueWhenOffline,
+                                        onFlushOfflineQueue = { viewModel.flushQueuedCommands() },
+                                        onRemoveQueuedCommand = viewModel::removeQueuedCommand,
+                                        onClearOfflineQueue = viewModel::clearQueuedCommands,
+                                        onExportIncidentZip = viewModel::exportIncidentReportZip,
+                                        geofenceZones = snapshot.geofenceZones,
+                                        onToggleSoundGuard = viewModel::toggleSoundGuard,
+                                        onPushClipboardHistory = viewModel::pushClipboardWithHistory,
+                                        onReplyNotification = viewModel::replyToMirroredNotification,
+                                        onTriggerNotificationAction = viewModel::triggerMirroredNotificationAction,
+                                        onAddGeofenceZone = viewModel::addGeofenceZoneAtCurrentLocation,
+                                        onToggleGeofenceZone = viewModel::toggleGeofenceZone,
+                                        onDeleteGeofenceZone = viewModel::deleteGeofenceZone,
+                                        onRefreshUptimeDigest = viewModel::refreshUptimeDigest,
+                                        cloudUser = cloudUser,
+                                        audioLoopConfig = snapshot.audioLoopConfig,
+                                        audioLoopRuntime = audioLoopRuntime,
+                                        audioLoopClips = cloudAudioLoopClips,
+                                        onCloudSignIn = { viewModel.signInCloud(context) },
+                                        onUpdateAudioLoopConfig = viewModel::updateAudioLoopConfig,
+                                        onToggleAudioLoop = viewModel::toggleCloudAudioLoop,
+                                        onPlayAudioLoopClip = viewModel::playCloudAudioClip,
+                                        onSaveAudioLoopClip = viewModel::saveCloudAudioClip,
+                                        onDeleteAudioLoopClip = viewModel::deleteCloudAudioClip,
+                                        onPurgeExpiredAudioLoop = viewModel::purgeExpiredCloudAudioClips,
+                                        onDeleteAllAudioLoop = viewModel::deleteAllCloudAudioClips
                                     )
                                 } else {
                                     TargetDashboardScreen(
@@ -666,7 +702,22 @@ fun PulseLinkApp(
                                     onRestoreCloudVault = viewModel::restoreCloudVault,
                                     onDeleteCloudVault = viewModel::deleteCloudVault,
                                     onUpdateBrokerConfig = viewModel::updateBrokerConfig,
-                                    onExportAuditReport = viewModel::exportAuditReport
+                                    onExportAuditReport = viewModel::exportAuditReport,
+                                    onExportIncidentZip = { viewModel.exportIncidentReportZip(null) },
+                                    diagnosticChecks = controllerLive.diagnosticChecks,
+                                    onRunDiagnostics = viewModel::runDiagnostics,
+                                    onUpdateRetentionConfig = viewModel::updateRetentionConfig,
+                                    onRunRetentionCleanupNow = viewModel::runRetentionCleanupNow,
+                                    onUpdateAlertPreferences = viewModel::updateAlertPreferences,
+                                    audioLoopRuntime = audioLoopRuntime,
+                                    audioLoopClips = cloudAudioLoopClips,
+                                    onUpdateAudioLoopConfig = viewModel::updateAudioLoopConfig,
+                                    onToggleAudioLoop = viewModel::toggleCloudAudioLoop,
+                                    onPlayAudioLoopClip = viewModel::playCloudAudioClip,
+                                    onSaveAudioLoopClip = viewModel::saveCloudAudioClip,
+                                    onDeleteAudioLoopClip = viewModel::deleteCloudAudioClip,
+                                    onPurgeExpiredAudioLoop = viewModel::purgeExpiredCloudAudioClips,
+                                    onDeleteAllAudioLoop = viewModel::deleteAllCloudAudioClips
                                 )
                             }
                         }
@@ -717,6 +768,7 @@ fun PulseLinkApp(
 private fun ControllerLockOverlay(
     hasCustomPasscode: Boolean,
     canUseDeviceLock: Boolean,
+    autoPromptBiometric: Boolean = true,
     onTriggerBiometric: ((String) -> Unit) -> Unit,
     onVerifyPasscode: (String) -> Boolean,
     onFallbackSkipIfNoLock: () -> Unit
@@ -724,8 +776,8 @@ private fun ControllerLockOverlay(
     var pinDraft by remember { mutableStateOf("") }
     var authError by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(canUseDeviceLock) {
-        if (canUseDeviceLock) {
+    LaunchedEffect(canUseDeviceLock, autoPromptBiometric) {
+        if (canUseDeviceLock && autoPromptBiometric) {
             onTriggerBiometric { err -> authError = err }
         }
     }

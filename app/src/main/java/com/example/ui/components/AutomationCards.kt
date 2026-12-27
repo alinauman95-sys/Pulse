@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.MarkEmailRead
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.AlertDialog
@@ -342,12 +343,15 @@ fun MotionGuardCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MirroredNotificationsCard(
     notifications: List<MirroredNotification>,
     onCopyOtp: (String) -> Unit,
     onDismissNotification: (MirroredNotification) -> Unit,
-    onClearAll: () -> Unit
+    onClearAll: () -> Unit,
+    onReplyNotification: (MirroredNotification, String) -> Unit = { _, _ -> },
+    onTriggerAction: (MirroredNotification, String) -> Unit = { _, _ -> }
 ) {
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -455,6 +459,60 @@ fun MirroredNotificationsCard(
                                     Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.size(6.dp))
                                     Text("Copy OTP: ${item.otpCode}", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            if (item.quickActions.isNotEmpty()) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    item.quickActions.take(3).forEachIndexed { idx, actionLabel ->
+                                        OutlinedButton(
+                                            onClick = { onTriggerAction(item, actionLabel) },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("btn_notif_action_${item.id}_$idx")
+                                        ) {
+                                            Text(actionLabel, style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
+                            if (item.canReply) {
+                                var replyDraft by remember(item.id) { mutableStateOf("") }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = replyDraft,
+                                        onValueChange = { replyDraft = it.take(300) },
+                                        placeholder = { Text("Inline reply...") },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("input_notif_reply_${item.id}")
+                                    )
+                                    FilledTonalButton(
+                                        onClick = {
+                                            val text = replyDraft.trim()
+                                            if (text.isNotEmpty()) {
+                                                onReplyNotification(item, text)
+                                                replyDraft = ""
+                                            }
+                                        },
+                                        enabled = replyDraft.isNotBlank(),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("btn_notif_reply_send_${item.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                                            contentDescription = "Send inline reply",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
                                 }
                             }
                         }

@@ -118,6 +118,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.data.AudioLoopClipDocument
+import com.example.data.CloudUserProfile
+import com.example.model.AudioLoopConfig
+import com.example.data.AudioLoopClipDocument
+import com.example.data.CloudUserProfile
+import com.example.model.AudioLoopConfig
 import com.example.model.AutomationThenAction
 import com.example.model.AutomationTrigger
 import com.example.model.CameraLensOption
@@ -127,7 +133,9 @@ import com.example.model.CustomMacro
 import com.example.model.CustomMacroStep
 import com.example.model.DndFilterMode
 import com.example.model.GeofenceConfig
+import com.example.model.GeofenceZone
 import com.example.model.GuardSensitivity
+import com.example.model.IncidentClip
 import com.example.model.MirroredNotification
 import com.example.model.MqttConnectionPhase
 import com.example.model.MqttLinkStatus
@@ -137,6 +145,7 @@ import com.example.model.RemoteFileItem
 import com.example.model.RemoteKeyboardKey
 import com.example.model.RingerModeOption
 import com.example.model.SavedTargetDevice
+import com.example.model.QueuedCommand
 import com.example.model.SmartAutomationRule
 import com.example.model.TelemetryAlertConfig
 import com.example.system.ControllerAuthGate
@@ -155,13 +164,23 @@ import com.example.ui.components.LocationTrailCard
 import com.example.ui.components.MirroredNotificationsCard
 import com.example.ui.components.MotionGuardCard
 import com.example.ui.components.MultiDeviceGridCard
+import com.example.ui.components.OfflineCommandQueueCard
 import com.example.ui.components.QuickActionDockTile
 import com.example.ui.components.RemoteAppLauncherCard
 import com.example.ui.components.RemoteDisplayCard
 import com.example.ui.components.RemoteFilesCard
 import com.example.ui.components.SmartRulesCard
+import com.example.system.AudioLoopRuntimeState
+import com.example.ui.components.AudioLoopSyncCard
+import com.example.system.AudioLoopRuntimeState
+import com.example.ui.components.AudioLoopSyncCard
+import com.example.ui.components.ClipboardHistoryCard
+import com.example.ui.components.MultiZoneGeofenceCard
+import com.example.ui.components.PermissionWatchdogBanner
+import com.example.ui.components.SoundGuardCard
 import com.example.ui.components.TelemetryChartsCard
 import com.example.ui.components.TelemetryChip
+import com.example.ui.components.UptimeDigestCard
 import com.example.ui.components.formatTimestampShort
 import com.example.ui.theme.AmberReconnect
 import com.example.ui.theme.CrimsonAlert
@@ -262,6 +281,37 @@ fun ControllerDashboardScreen(
     onBrowseRemoteFiles: () -> Unit = {},
     onPullRemoteFile: (RemoteFileItem) -> Unit = {},
     onUploadLargeFile: (Uri) -> Unit = {},
+    onToggleAdaptiveStream: () -> Unit = {},
+    onSetIntercomHeld: (Boolean) -> Unit = {},
+    onToggleRecordAudioClip: () -> Unit = {},
+    queuedCommands: List<QueuedCommand> = emptyList(),
+    autoQueueWhenOffline: Boolean = true,
+    onToggleAutoQueueOffline: (Boolean) -> Unit = {},
+    onFlushOfflineQueue: () -> Unit = {},
+    onRemoveQueuedCommand: (String) -> Unit = {},
+    onClearOfflineQueue: () -> Unit = {},
+    onExportIncidentZip: ((IncidentClip?) -> Result<Uri>)? = null,
+    geofenceZones: List<GeofenceZone> = emptyList(),
+    onToggleSoundGuard: (Boolean, Int) -> Unit = { _, _ -> },
+    onPushClipboardHistory: (String) -> Unit = {},
+    onReplyNotification: (MirroredNotification, String) -> Unit = { _, _ -> },
+    onTriggerNotificationAction: (MirroredNotification, String) -> Unit = { _, _ -> },
+    onAddGeofenceZone: (String, Int) -> Unit = { _, _ -> },
+    onToggleGeofenceZone: (String) -> Unit = {},
+    onDeleteGeofenceZone: (String) -> Unit = {},
+    onRefreshUptimeDigest: () -> Unit = {},
+    cloudUser: CloudUserProfile? = null,
+    audioLoopConfig: AudioLoopConfig = AudioLoopConfig(),
+    audioLoopRuntime: AudioLoopRuntimeState = AudioLoopRuntimeState(),
+    audioLoopClips: List<AudioLoopClipDocument> = emptyList(),
+    onCloudSignIn: () -> Unit = {},
+    onUpdateAudioLoopConfig: ((AudioLoopConfig) -> Unit)? = null,
+    onToggleAudioLoop: () -> Unit = {},
+    onPlayAudioLoopClip: (AudioLoopClipDocument) -> Unit = {},
+    onSaveAudioLoopClip: (AudioLoopClipDocument) -> Unit = {},
+    onDeleteAudioLoopClip: (String) -> Unit = {},
+    onPurgeExpiredAudioLoop: () -> Unit = {},
+    onDeleteAllAudioLoop: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (activeTarget == null) {
@@ -308,6 +358,10 @@ fun ControllerDashboardScreen(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    PermissionWatchdogBanner(
+                        revokedPermissions = liveState.revokedPermissionsAlert,
+                        snapshot = liveState.permissionSnapshot
+                    )
                     TargetTelemetryCard(
                         target = activeTarget,
                         mqttStatus = mqttStatus,
@@ -353,11 +407,21 @@ fun ControllerDashboardScreen(
                         onOpenMacroBuilder = { showMacroBuilder = true },
                         onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) }
                     )
+                    OfflineCommandQueueCard(
+                        queuedCommands = queuedCommands,
+                        autoQueueEnabled = autoQueueWhenOffline,
+                        targetOnline = liveState.targetOnline,
+                        onToggleAutoQueue = onToggleAutoQueueOffline,
+                        onFlushNow = onFlushOfflineQueue,
+                        onRemoveCommand = onRemoveQueuedCommand,
+                        onClearAll = onClearOfflineQueue
+                    )
                     LocationTrailCard(
                         trail = liveState.locationTrail,
                         totalMeters = liveState.trailTotalMeters,
                         onLocateNow = { onSendCommand(RemoteAction.LOCATE_PING, null) },
-                        onClearTrail = onClearTrail
+                        onClearTrail = onClearTrail,
+                        geofence = geofence
                     )
                     SmartRulesCard(
                         rules = smartRules,
@@ -375,6 +439,14 @@ fun ControllerDashboardScreen(
                         onSelectRadius = onSelectGeofenceRadius,
                         onCycleAutoPoll = onCycleGeofenceAutoPoll
                     )
+                    MultiZoneGeofenceCard(
+                        zones = geofenceZones,
+                        zoneStates = liveState.geofenceZoneStates,
+                        hasLocationFix = liveState.lastLocation != null,
+                        onAddZone = onAddGeofenceZone,
+                        onToggleZone = onToggleGeofenceZone,
+                        onDeleteZone = onDeleteGeofenceZone
+                    )
                     MotionGuardCard(
                         liveState = liveState,
                         onToggleGuard = onToggleGuard,
@@ -383,10 +455,69 @@ fun ControllerDashboardScreen(
                         onToggleSiren = onToggleGuardSiren,
                         onToggleNightFlash = onToggleGuardNightFlash
                     )
+                    SoundGuardCard(
+                        armed = liveState.soundGuardArmed,
+                        statusMessage = liveState.soundGuardStatusMessage,
+                        onToggleSoundGuard = onToggleSoundGuard
+                    )
+                    if (onUpdateAudioLoopConfig != null) {
+                        AudioLoopSyncCard(
+                            cloudUser = cloudUser,
+                            config = audioLoopConfig,
+                            runtime = audioLoopRuntime,
+                            clips = audioLoopClips,
+                            onSignIn = onCloudSignIn,
+                            onUpdateConfig = onUpdateAudioLoopConfig,
+                            onToggleRecording = onToggleAudioLoop,
+                            onPlayClip = onPlayAudioLoopClip,
+                            onSaveClip = onSaveAudioLoopClip,
+                            onDeleteClip = onDeleteAudioLoopClip,
+                            onPurgeExpired = onPurgeExpiredAudioLoop,
+                            onDeleteAll = onDeleteAllAudioLoop
+                        )
+                    }
+                    if (onUpdateAudioLoopConfig != null) {
+                        AudioLoopSyncCard(
+                            cloudUser = cloudUser,
+                            config = audioLoopConfig,
+                            runtime = audioLoopRuntime,
+                            clips = audioLoopClips,
+                            onSignIn = onCloudSignIn,
+                            onUpdateConfig = onUpdateAudioLoopConfig,
+                            onToggleRecording = onToggleAudioLoop,
+                            onPlayClip = onPlayAudioLoopClip,
+                            onSaveClip = onSaveAudioLoopClip,
+                            onDeleteClip = onDeleteAudioLoopClip,
+                            onPurgeExpired = onPurgeExpiredAudioLoop,
+                            onDeleteAll = onDeleteAllAudioLoop
+                        )
+                    }
                     IncidentClipGalleryCard(
                         clips = liveState.incidentClips,
                         onDeleteClip = onDeleteClip,
-                        onSaveFrame = { bytes, label -> savePhotoToDevice(context, bytes, label) }
+                        onSaveFrame = { bytes, label -> savePhotoToDevice(context, bytes, label) },
+                        onExportZip = onExportIncidentZip?.let { exporter ->
+                            { clip ->
+                                exporter(clip).fold(
+                                    onSuccess = { shareUri ->
+                                        val send = Intent(Intent.ACTION_SEND).apply {
+                                            type = "application/zip"
+                                            putExtra(Intent.EXTRA_STREAM, shareUri)
+                                            putExtra(Intent.EXTRA_SUBJECT, "PulseLink Incident Report (${clip.source})")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        runCatching {
+                                            context.startActivity(Intent.createChooser(send, "Share Incident ZIP"))
+                                        }.onFailure {
+                                            Toast.makeText(context, "Unable to open share sheet", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    onFailure = { err ->
+                                        Toast.makeText(context, err.localizedMessage ?: "ZIP export failed", Toast.LENGTH_SHORT).show()
+                                    }
+                                )
+                            }
+                        }
                     )
                     MirroredNotificationsCard(
                         notifications = liveState.mirroredNotifications,
@@ -395,7 +526,9 @@ fun ControllerDashboardScreen(
                             Toast.makeText(context, "Copied OTP $otp", Toast.LENGTH_SHORT).show()
                         },
                         onDismissNotification = onDismissNotification,
-                        onClearAll = onClearNotifications
+                        onClearAll = onClearNotifications,
+                        onReplyNotification = onReplyNotification,
+                        onTriggerAction = onTriggerNotificationAction
                     )
                     IntruderWatchCard(
                         liveState = liveState,
@@ -410,7 +543,10 @@ fun ControllerDashboardScreen(
                         onToggleStreamMute = onToggleStreamMute,
                         onToggleStreamNoiseCancellation = onToggleStreamNoiseCancellation,
                         onToggleStreamQuality = onToggleStreamQuality,
+                        onToggleAdaptiveStream = onToggleAdaptiveStream,
                         onToggleIntercom = onToggleIntercom,
+                        onSetIntercomHeld = onSetIntercomHeld,
+                        onToggleRecordAudioClip = onToggleRecordAudioClip,
                         onCycleAutoStop = onCycleAutoStop,
                         onCycleStreamZoom = onCycleStreamZoom,
                         onSendCommand = dispatchCommand,
@@ -461,6 +597,20 @@ fun ControllerDashboardScreen(
                         onPullFile = onPullRemoteFile,
                         onUploadLargeFile = onUploadLargeFile
                     )
+                    ClipboardHistoryCard(
+                        pulledClipboard = liveState.pulledClipboard,
+                        history = liveState.clipboardHistory,
+                        onPushClipboard = onPushClipboardHistory,
+                        onPullClipboard = { onSendCommand(RemoteAction.CLIPBOARD_PULL, null) },
+                        onCopyLocal = { text ->
+                            clipboard.setText(AnnotatedString(text))
+                            Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                    UptimeDigestCard(
+                        digest = liveState.uptimeDigest,
+                        onRefresh = onRefreshUptimeDigest
+                    )
                     EncryptedDropCard(
                         title = "Encrypted File & Note Drop",
                         subtitle = "AES-256-GCM encrypted using ${activeTarget.displayName}'s Secret PIN.",
@@ -483,6 +633,10 @@ fun ControllerDashboardScreen(
                         .padding(vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    PermissionWatchdogBanner(
+                        revokedPermissions = liveState.revokedPermissionsAlert,
+                        snapshot = liveState.permissionSnapshot
+                    )
                     TargetTelemetryCard(
                         target = activeTarget,
                         mqttStatus = mqttStatus,
@@ -537,6 +691,10 @@ fun ControllerDashboardScreen(
                             onDismissAlert = onDismissTelemetryAlert,
                             onUpdateAlertConfig = onUpdateTelemetryAlertConfig
                         )
+                        UptimeDigestCard(
+                            digest = liveState.uptimeDigest,
+                            onRefresh = onRefreshUptimeDigest
+                        )
                     }
                     if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.DISPLAY) {
                         RemoteDisplayCard(
@@ -569,11 +727,23 @@ fun ControllerDashboardScreen(
                             onOpenMacroBuilder = { showMacroBuilder = true },
                             onLocate = { onSendCommand(RemoteAction.LOCATE_PING, null) }
                         )
+                        if (queuedCommands.isNotEmpty() || selectedCategory == DashboardCategory.AUTOMATION) {
+                            OfflineCommandQueueCard(
+                                queuedCommands = queuedCommands,
+                                autoQueueEnabled = autoQueueWhenOffline,
+                                targetOnline = liveState.targetOnline,
+                                onToggleAutoQueue = onToggleAutoQueueOffline,
+                                onFlushNow = onFlushOfflineQueue,
+                                onRemoveCommand = onRemoveQueuedCommand,
+                                onClearAll = onClearOfflineQueue
+                            )
+                        }
                         LocationTrailCard(
                             trail = liveState.locationTrail,
                             totalMeters = liveState.trailTotalMeters,
                             onLocateNow = { onSendCommand(RemoteAction.LOCATE_PING, null) },
-                            onClearTrail = onClearTrail
+                            onClearTrail = onClearTrail,
+                            geofence = geofence
                         )
                         SmartRulesCard(
                             rules = smartRules,
@@ -593,6 +763,14 @@ fun ControllerDashboardScreen(
                             onSelectRadius = onSelectGeofenceRadius,
                             onCycleAutoPoll = onCycleGeofenceAutoPoll
                         )
+                        MultiZoneGeofenceCard(
+                            zones = geofenceZones,
+                            zoneStates = liveState.geofenceZoneStates,
+                            hasLocationFix = liveState.lastLocation != null,
+                            onAddZone = onAddGeofenceZone,
+                            onToggleZone = onToggleGeofenceZone,
+                            onDeleteZone = onDeleteGeofenceZone
+                        )
                     }
                     if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.CAMERA) {
                         MotionGuardCard(
@@ -603,10 +781,69 @@ fun ControllerDashboardScreen(
                             onToggleSiren = onToggleGuardSiren,
                             onToggleNightFlash = onToggleGuardNightFlash
                         )
+                        SoundGuardCard(
+                            armed = liveState.soundGuardArmed,
+                            statusMessage = liveState.soundGuardStatusMessage,
+                            onToggleSoundGuard = onToggleSoundGuard
+                        )
+                        if (onUpdateAudioLoopConfig != null) {
+                            AudioLoopSyncCard(
+                                cloudUser = cloudUser,
+                                config = audioLoopConfig,
+                                runtime = audioLoopRuntime,
+                                clips = audioLoopClips,
+                                onSignIn = onCloudSignIn,
+                                onUpdateConfig = onUpdateAudioLoopConfig,
+                                onToggleRecording = onToggleAudioLoop,
+                                onPlayClip = onPlayAudioLoopClip,
+                                onSaveClip = onSaveAudioLoopClip,
+                                onDeleteClip = onDeleteAudioLoopClip,
+                                onPurgeExpired = onPurgeExpiredAudioLoop,
+                                onDeleteAll = onDeleteAllAudioLoop
+                            )
+                        }
+                        if (onUpdateAudioLoopConfig != null) {
+                            AudioLoopSyncCard(
+                                cloudUser = cloudUser,
+                                config = audioLoopConfig,
+                                runtime = audioLoopRuntime,
+                                clips = audioLoopClips,
+                                onSignIn = onCloudSignIn,
+                                onUpdateConfig = onUpdateAudioLoopConfig,
+                                onToggleRecording = onToggleAudioLoop,
+                                onPlayClip = onPlayAudioLoopClip,
+                                onSaveClip = onSaveAudioLoopClip,
+                                onDeleteClip = onDeleteAudioLoopClip,
+                                onPurgeExpired = onPurgeExpiredAudioLoop,
+                                onDeleteAll = onDeleteAllAudioLoop
+                            )
+                        }
                         IncidentClipGalleryCard(
                             clips = liveState.incidentClips,
                             onDeleteClip = onDeleteClip,
-                            onSaveFrame = { bytes, label -> savePhotoToDevice(context, bytes, label) }
+                            onSaveFrame = { bytes, label -> savePhotoToDevice(context, bytes, label) },
+                            onExportZip = onExportIncidentZip?.let { exporter ->
+                                { clip ->
+                                    exporter(clip).fold(
+                                        onSuccess = { shareUri ->
+                                            val send = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/zip"
+                                                putExtra(Intent.EXTRA_STREAM, shareUri)
+                                                putExtra(Intent.EXTRA_SUBJECT, "PulseLink Incident Report (${clip.source})")
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            runCatching {
+                                                context.startActivity(Intent.createChooser(send, "Share Incident ZIP"))
+                                            }.onFailure {
+                                                Toast.makeText(context, "Unable to open share sheet", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        onFailure = { err ->
+                                            Toast.makeText(context, err.localizedMessage ?: "ZIP export failed", Toast.LENGTH_SHORT).show()
+                                        }
+                                    )
+                                }
+                            }
                         )
                     }
                     if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.SECURITY) {
@@ -640,6 +877,16 @@ fun ControllerDashboardScreen(
                             onSendNote = onSendNoteDrop,
                             onSendFileUri = onSendFileDrop
                         )
+                        ClipboardHistoryCard(
+                            pulledClipboard = liveState.pulledClipboard,
+                            history = liveState.clipboardHistory,
+                            onPushClipboard = onPushClipboardHistory,
+                            onPullClipboard = { onSendCommand(RemoteAction.CLIPBOARD_PULL, null) },
+                            onCopyLocal = { text ->
+                                clipboard.setText(AnnotatedString(text))
+                                Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                            }
+                        )
                         MirroredNotificationsCard(
                             notifications = liveState.mirroredNotifications,
                             onCopyOtp = { otp ->
@@ -647,7 +894,9 @@ fun ControllerDashboardScreen(
                                 Toast.makeText(context, "Copied OTP $otp", Toast.LENGTH_SHORT).show()
                             },
                             onDismissNotification = onDismissNotification,
-                            onClearAll = onClearNotifications
+                            onClearAll = onClearNotifications,
+                            onReplyNotification = onReplyNotification,
+                            onTriggerAction = onTriggerNotificationAction
                         )
                     }
                     if (selectedCategory == DashboardCategory.ALL || selectedCategory == DashboardCategory.DISPLAY) {
@@ -665,7 +914,10 @@ fun ControllerDashboardScreen(
                             onToggleStreamMute = onToggleStreamMute,
                             onToggleStreamNoiseCancellation = onToggleStreamNoiseCancellation,
                             onToggleStreamQuality = onToggleStreamQuality,
+                            onToggleAdaptiveStream = onToggleAdaptiveStream,
                             onToggleIntercom = onToggleIntercom,
+                            onSetIntercomHeld = onSetIntercomHeld,
+                            onToggleRecordAudioClip = onToggleRecordAudioClip,
                             onCycleAutoStop = onCycleAutoStop,
                             onCycleStreamZoom = onCycleStreamZoom,
                             onSendCommand = dispatchCommand,
@@ -1660,7 +1912,10 @@ private fun CameraAndShellDeck(
     onToggleStreamMute: () -> Unit,
     onToggleStreamNoiseCancellation: () -> Unit = {},
     onToggleStreamQuality: () -> Unit,
+    onToggleAdaptiveStream: () -> Unit = {},
     onToggleIntercom: () -> Unit,
+    onSetIntercomHeld: (Boolean) -> Unit = {},
+    onToggleRecordAudioClip: () -> Unit = {},
     onCycleAutoStop: () -> Unit,
     onCycleStreamZoom: () -> Unit,
     onSendCommand: (RemoteAction, String?) -> Unit,
@@ -1676,7 +1931,10 @@ private fun CameraAndShellDeck(
         onToggleMute = onToggleStreamMute,
         onToggleNoiseCancellation = onToggleStreamNoiseCancellation,
         onToggleQuality = onToggleStreamQuality,
+        onToggleAdaptiveStream = onToggleAdaptiveStream,
         onToggleIntercom = onToggleIntercom,
+        onSetIntercomHeld = onSetIntercomHeld,
+        onToggleRecordAudioClip = onToggleRecordAudioClip,
         onCycleAutoStop = onCycleAutoStop,
         onCycleZoom = onCycleStreamZoom,
         onSendCommand = onSendCommand,

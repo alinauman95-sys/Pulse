@@ -1,11 +1,15 @@
 package com.example.system
 
 import android.app.Notification
+import android.app.RemoteInput
 import android.content.Context
+import android.content.Intent
+import android.os.Bundle
 import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationManagerCompat
+import java.util.LinkedHashMap
 
 data class CapturedSystemNotification(
     val key: String,
@@ -13,10 +17,18 @@ data class CapturedSystemNotification(
     val appName: String,
     val title: String,
     val text: String,
-    val postedAtMs: Long
+    val postedAtMs: Long,
+    val canReply: Boolean = false,
+    val quickActions: List<String> = emptyList()
 )
 
 class PulseNotificationListenerService : NotificationListenerService() {
+
+    private data class StoredActions(
+        val replyAction: Notification.Action?,
+        val replyInput: RemoteInput?,
+        val quickActions: List<Notification.Action>
+    )
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -26,6 +38,7 @@ class PulseNotificationListenerService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         if (instance === this) {
             instance = null
+            synchronized(actionLock) { cachedActions.clear() }
         }
         super.onListenerDisconnected()
     }
@@ -33,8 +46,14 @@ class PulseNotificationListenerService : NotificationListenerService() {
     override fun onDestroy() {
         if (instance === this) {
             instance = null
+            synchronized(actionLock) { cachedActions.clear() }
         }
         super.onDestroy()
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        val key = sbn?.key ?: return
+        synchronized(actionLock) { cachedActions.remove(key) }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -79,6 +98,38 @@ class PulseNotificationListenerService : NotificationListenerService() {
         val key = sbn.key.orEmpty().take(180)
         if (key.isBlank()) return
 
+        val actions = notification.actions.orEmpty()
+        var replyAction: Notification.Action? = null
+        var replyInput: RemoteInput? = null
+        val quickList = mutableListOf<Notification.Action>()
+        for (act in actions) {
+            val remoteInputs = act.remoteInputs
+            if (replyAction == null && remoteInputs != null && remoteInputs.isNotEmpty()) {
+                val input = remoteInputs.firstOrNull { it.allowFreeFormInput } ?: remoteInputs.first()
+                if (act.actionIntent != null) {
+                    replyAction = act
+                    replyInput = input
+                    continue
+                }
+            }
+            val label = act.title?.toString()?.trim().orEmpty()
+            if (label.isNotBlank() && act.actionIntent != null && quickList.size < 3) {
+                quickList.add(act)
+            }
+        }
+
+        synchronized(actionLock) {
+            if (replyAction != null || quickList.isNotEmpty()) {
+                cachedActions[key] = StoredActions(replyAction, replyInput, quickList)
+                while (cachedActions.size > MAX_CACHED_ACTIONS) {
+                    val eldestKey = cachedActions.keys.firstOrNull() ?: break
+                    cachedActions.remove(eldestKey)
+                }
+            } else {
+                cachedActions.remove(key)
+            }
+        }
+
         onNotificationCallback?.invoke(
             CapturedSystemNotification(
                 key = key,
@@ -86,7 +137,9 @@ class PulseNotificationListenerService : NotificationListenerService() {
                 appName = appName,
                 title = title,
                 text = bodyText,
-                postedAtMs = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
+                postedAtMs = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                canReply = replyAction != null && replyInput != null,
+                quickActions = quickList.map { it.title.toString().trim().take(24) }
             )
         )
     }
@@ -100,6 +153,8 @@ class PulseNotificationListenerService : NotificationListenerService() {
     }
 
     companion object {
+        private const val MAX_CACHED_ACTIONS = 24
+
         @Volatile
         var instance: PulseNotificationListenerService? = null
             private set
@@ -108,10 +163,11 @@ class PulseNotificationListenerService : NotificationListenerService() {
         private var onNotificationCallback: ((CapturedSystemNotification) -> Unit)? = null
 
         private val dedupLock = Any()
-
         private var lastFingerprint: String = ""
-
         private var lastPostedElapsedMs: Long = 0L
+
+        private val actionLock = Any()
+        private val cachedActions = LinkedHashMap<String, StoredActions>(16, 0.75f, true)
 
         fun setNotificationCallback(callback: ((CapturedSystemNotification) -> Unit)?) {
             onNotificationCallback = callback
@@ -124,9 +180,62 @@ class PulseNotificationListenerService : NotificationListenerService() {
                 ?: return false to "Enable Notification Access for PulseLink in Target Settings"
             return runCatching {
                 service.cancelNotification(cleanKey)
+                synchronized(actionLock) { cachedActions.remove(cleanKey) }
                 true to "Notification dismissed on Target"
             }.getOrElse { err ->
                 false to (err.localizedMessage ?: "Failed to dismiss notification")
+            }
+        }
+
+        fun sendReplyByKey(key: String, replyText: String): Pair<Boolean, String> {
+            val cleanKey = key.trim()
+            val cleanReply = replyText.trim().take(500)
+            if (cleanKey.isBlank() || cleanReply.isBlank()) {
+                return false to "Missing notification key or empty reply"
+            }
+            val service = instance
+                ?: return false to "Enable Notification Access for PulseLink in Target Settings"
+            val stored = synchronized(actionLock) { cachedActions[cleanKey] }
+                ?: return false to "Notification is no longer replyable on Target"
+            val action = stored.replyAction
+            val input = stored.replyInput
+            val intent = action?.actionIntent
+            if (action == null || input == null || intent == null) {
+                return false to "Inline reply action unavailable"
+            }
+            return runCatching {
+                val fillIntent = Intent()
+                val results = Bundle().apply {
+                    putCharSequence(input.resultKey, cleanReply)
+                }
+                RemoteInput.addResultsToIntent(arrayOf(input), fillIntent, results)
+                intent.send(service.applicationContext, 0, fillIntent)
+                true to "Reply sent via Target notification"
+            }.getOrElse { err ->
+                false to (err.localizedMessage ?: "Failed to send notification reply")
+            }
+        }
+
+        fun triggerQuickActionByKey(key: String, actionLabel: String): Pair<Boolean, String> {
+            val cleanKey = key.trim()
+            val cleanLabel = actionLabel.trim()
+            if (cleanKey.isBlank() || cleanLabel.isBlank()) {
+                return false to "Missing notification key or action label"
+            }
+            val service = instance
+                ?: return false to "Enable Notification Access for PulseLink in Target Settings"
+            val stored = synchronized(actionLock) { cachedActions[cleanKey] }
+                ?: return false to "Notification actions expired on Target"
+            val targetAction = stored.quickActions.firstOrNull {
+                it.title?.toString()?.trim().equals(cleanLabel, ignoreCase = true)
+            } ?: return false to "Action '$cleanLabel' not found on notification"
+            val intent = targetAction.actionIntent
+                ?: return false to "Action intent unavailable"
+            return runCatching {
+                intent.send(service.applicationContext, 0, null)
+                true to "Triggered '$cleanLabel' on Target"
+            }.getOrElse { err ->
+                false to (err.localizedMessage ?: "Failed to trigger notification action")
             }
         }
 

@@ -13,6 +13,7 @@ import com.example.model.DeviceRole
 import com.example.model.DndFilterMode
 import com.example.model.GuardSensitivity
 import com.example.model.GuestAccessConfig
+import com.example.model.NetworkTransport
 import com.example.model.PersistentStoreSnapshot
 import com.example.model.RemoteAction
 import com.example.model.RemoteLocationFix
@@ -33,6 +34,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -1007,4 +1009,589 @@ class PulseProtocolTest {
         val resetNoiseRms = rmsOf(afterReset, sr / 4)
         assertTrue("Expected post-reset attenuation ($inputNoiseRms -> $resetNoiseRms)", resetNoiseRms < inputNoiseRms * 0.35)
     }
+
+    @Test
+    fun auditHardening_brokerUrlNormalizationEnforcesWssAndNoWhitespace() {
+        val fallback = MqttWebSocketClient.normalizeBrokerList(
+            primary = "ws://insecure.example.com/mqtt",
+            backups = listOf("ws://bad.example.com/mqtt", "   ")
+        )
+        assertEquals(listOf(MqttWebSocketClient.DEFAULT_BROKER_URL), fallback)
+
+        val cleaned = MqttWebSocketClient.normalizeBrokerList(
+            primary = "  wss://primary.example.com:8884/mqtt  ",
+            backups = listOf(
+                "wss://bad host/mqtt",
+                "http://example.com",
+                "wss://backup.example.com:8884/mqtt",
+                "wss://primary.example.com:8884/mqtt"
+            )
+        )
+        assertEquals(
+            listOf("wss://primary.example.com:8884/mqtt", "wss://backup.example.com:8884/mqtt"),
+            cleaned
+        )
+    }
+
+    @Test
+    fun auditHardening_backupBase64RejectsMalformedPadding() {
+        val sample = "PulseLink-Audit-Check".toByteArray()
+        val encoded = BackupCrypto.encodeBase64(sample)
+        assertArrayEquals(sample, BackupCrypto.decodeBase64(encoded))
+
+        val pad1 = byteArrayOf(1, 2)
+        val pad2 = byteArrayOf(1)
+        assertArrayEquals(pad1, BackupCrypto.decodeBase64(BackupCrypto.encodeBase64(pad1)))
+        assertArrayEquals(pad2, BackupCrypto.decodeBase64(BackupCrypto.encodeBase64(pad2)))
+
+        listOf("AA=A", "====", "A===").forEach { invalid ->
+            val threw = try {
+                BackupCrypto.decodeBase64(invalid)
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            }
+            assertTrue("Expected IllegalArgumentException for '$invalid'", threw)
+        }
+    }
+
+    @Test
+    fun upgradeSuite_adaptiveStreamingAndAudioMeterWorkCorrectly() {
+        val throttled = com.example.mqtt.StreamAdaptiveController.decide(
+            preferredQuality = StreamQuality.MEDIUM,
+            adaptiveEnabled = true,
+            batteryPct = 18,
+            charging = false,
+            lowBatteryThrottleEnabled = true,
+            estimatedRttMs = 80L
+        )
+        assertEquals(StreamQuality.LOW, throttled.effectiveQuality)
+        assertTrue(throttled.effectiveFrameIntervalMs >= 500L)
+
+        val highLag = com.example.mqtt.StreamAdaptiveController.decide(
+            preferredQuality = StreamQuality.MEDIUM,
+            adaptiveEnabled = true,
+            batteryPct = 85,
+            charging = true,
+            lowBatteryThrottleEnabled = true,
+            estimatedRttMs = 800L
+        )
+        assertEquals(StreamQuality.LOW, highLag.effectiveQuality)
+        assertTrue(highLag.effectiveFrameIntervalMs >= 500L)
+
+        val fast = com.example.mqtt.StreamAdaptiveController.decide(
+            preferredQuality = StreamQuality.MEDIUM,
+            adaptiveEnabled = true,
+            batteryPct = 85,
+            charging = false,
+            lowBatteryThrottleEnabled = true,
+            estimatedRttMs = 95L
+        )
+        assertEquals(StreamQuality.MEDIUM, fast.effectiveQuality)
+
+        assertEquals(0f, com.example.mqtt.StreamAdaptiveController.computeNormalizedRms(ShortArray(160)), 0.001f)
+        val tone = ShortArray(800) { i -> (10000.0 * sin(2.0 * PI * 440.0 * i / 8000)).toInt().toShort() }
+        val level = com.example.mqtt.StreamAdaptiveController.computeNormalizedRms(tone)
+        assertTrue("Expected strong RMS level ($level)", level in 0.4f..1.0f)
+    }
+
+    @Test
+    fun upgradeSuite_wavHeaderRouteAnalyticsRetentionAndQueueWorkCorrectly() {
+        val header = com.example.system.AudioClipRecorder.buildWavHeader(dataSizeBytes = 3200, sampleRateHz = 8000)
+        assertEquals(44, header.size)
+        assertEquals("RIFF", String(header.copyOfRange(0, 4), Charsets.US_ASCII))
+        assertEquals("WAVE", String(header.copyOfRange(8, 12), Charsets.US_ASCII))
+        assertEquals("data", String(header.copyOfRange(36, 40), Charsets.US_ASCII))
+
+        val t0 = 1_700_000_000_000L
+        val trail = listOf(
+            RemoteLocationFix(37.7749, -122.4194, 10f, "gps", t0),
+            RemoteLocationFix(37.77495, -122.41942, 10f, "gps", t0 + 180_000L), // stationary stop (3 min, ~6m)
+            RemoteLocationFix(37.7849, -122.4194, 10f, "gps", t0 + 280_000L) // fast move (~1.1 km in 100s)
+        )
+        val analyzed = com.example.mqtt.RouteAnalytics.analyzeTrail(trail)
+        assertEquals(3, analyzed.size)
+        assertTrue(analyzed[1].isStop)
+        assertFalse(analyzed[2].isStop)
+        assertTrue(analyzed[2].distanceFromPrevMeters > 1000.0)
+        assertTrue(analyzed[2].speedKmh > 30.0)
+
+        val retention = com.example.model.RetentionConfig(
+            clipsDays = com.example.model.RetentionDays.SEVEN,
+            trailDays = com.example.model.RetentionDays.NEVER
+        )
+        val now = t0 + 10L * 86_400_000L
+        assertTrue(retention.isExpired(t0, retention.clipsDays, now))
+        assertFalse(retention.isExpired(t0, retention.trailDays, now))
+
+        val freshCmd = com.example.model.QueuedCommand("q1", "PL-1", RemoteAction.TORCH_ON, null, t0, t0 + 60_000L)
+        assertFalse(freshCmd.isExpired(t0 + 10_000L))
+        assertTrue(freshCmd.isExpired(t0 + 120_000L))
+    }
+
+    @Test
+    fun shakeSosDetector_triggersOnThreeFirmShakesAndRespectsCooldown() {
+        val state = com.example.system.ShakeSosDetector.ShakeState(
+            gThreshold = 2.45f,
+            requiredHits = 3,
+            windowMs = 1600L,
+            minHitGapMs = 180L,
+            cooldownMs = 25_000L
+        )
+        val g = 9.80665f
+        val base = 100_000L
+
+        // Weak motion (~1g) never triggers
+        assertFalse(state.onSample(0f, g, 0f, base))
+        assertFalse(state.onSample(0.5f * g, 0.8f * g, 0f, base + 250L))
+
+        // 2 firm hits (~3g) do not trigger
+        assertFalse(state.onSample(3.0f * g, 0f, 0f, base + 1_000L))
+        // Hit inside 180ms debounce gap ignored
+        assertFalse(state.onSample(3.0f * g, 0f, 0f, base + 1_100L))
+        assertFalse(state.onSample(3.0f * g, 0f, 0f, base + 1_300L))
+
+        // 3rd firm hit inside 1.6s window triggers SOS
+        assertTrue(state.onSample(3.0f * g, 0f, 0f, base + 1_700L))
+
+        // Immediate repeat shakes within 25s cooldown must NOT re-trigger
+        assertFalse(state.onSample(3.2f * g, 0f, 0f, base + 5_000L))
+        assertFalse(state.onSample(3.2f * g, 0f, 0f, base + 5_300L))
+        assertFalse(state.onSample(3.2f * g, 0f, 0f, base + 5_600L))
+
+        // After cooldown expires, 3 new shakes trigger again
+        val afterCooldown = base + 30_000L
+        assertFalse(state.onSample(3.0f * g, 0f, 0f, afterCooldown))
+        assertFalse(state.onSample(3.0f * g, 0f, 0f, afterCooldown + 300L))
+        assertTrue(state.onSample(3.0f * g, 0f, 0f, afterCooldown + 600L))
+    }
+
+    @Test
+    fun networkAlertEvaluator_detectsSwitchAndPreventsFlapSpam() {
+        val now = 200_000L
+        // First observation or unchanged transport produces no alert
+        assertNull(
+            com.example.mqtt.NetworkAlertEvaluator.evaluate(
+                targetName = "Home Phone",
+                previous = null,
+                current = NetworkTransport.WIFI,
+                lastAlertAtMs = 0L,
+                nowMs = now
+            )
+        )
+        assertNull(
+            com.example.mqtt.NetworkAlertEvaluator.evaluate(
+                targetName = "Home Phone",
+                previous = NetworkTransport.WIFI,
+                current = NetworkTransport.WIFI,
+                lastAlertAtMs = 0L,
+                nowMs = now
+            )
+        )
+
+        // Wi-Fi -> Cellular emits alert
+        val switched = com.example.mqtt.NetworkAlertEvaluator.evaluate(
+            targetName = "Home Phone",
+            previous = NetworkTransport.WIFI,
+            current = NetworkTransport.CELLULAR,
+            lastAlertAtMs = 0L,
+            nowMs = now
+        )
+        assertNotNull(switched)
+        assertTrue(switched?.title?.contains("Mobile Data") == true)
+        assertTrue(switched?.body?.contains("Wi-Fi → Mobile Data") == true)
+
+        // Flap back inside 30s cooldown is suppressed
+        assertNull(
+            com.example.mqtt.NetworkAlertEvaluator.evaluate(
+                targetName = "Home Phone",
+                previous = NetworkTransport.CELLULAR,
+                current = NetworkTransport.WIFI,
+                lastAlertAtMs = now,
+                nowMs = now + 10_000L
+            )
+        )
+
+        // After cooldown, transition fires again
+        val restored = com.example.mqtt.NetworkAlertEvaluator.evaluate(
+            targetName = "Home Phone",
+            previous = NetworkTransport.CELLULAR,
+            current = NetworkTransport.WIFI,
+            lastAlertAtMs = now,
+            nowMs = now + 35_000L
+        )
+        assertNotNull(restored)
+        assertTrue(restored?.title?.contains("Wi-Fi") == true)
+    }
+
+    @Test
+    fun incidentReportExporter_bundlesRedactedZipAndSanitizesNames() {
+        assertFalse(com.example.model.TargetAutomationRules().shakeSosEnabled)
+        assertEquals(ConnectionEventType.SOS_TRIGGERED, ConnectionEventType.fromRaw("SOS_TRIGGERED"))
+        assertEquals(ConnectionEventType.NETWORK_CHANGE, ConnectionEventType.fromRaw("NETWORK_CHANGE"))
+        assertEquals("evil_a.jpg", com.example.data.IncidentReportExporter.sanitizeEntryName("../evil/a.jpg"))
+        assertEquals("item", com.example.data.IncidentReportExporter.sanitizeEntryName("../../"))
+
+        val rawPin = "9876543210"
+        val snap = com.example.model.PersistentStoreSnapshot(
+            role = DeviceRole.CONTROLLER,
+            savedTargets = listOf(
+                com.example.model.SavedTargetDevice(
+                    deviceId = "PL-ZIP1",
+                    secretPin = rawPin,
+                    displayName = "Office Target"
+                )
+            )
+        )
+        val clip = com.example.model.IncidentClip(
+            clipId = "c_1",
+            source = "MOTION",
+            reason = "Motion with pin=$rawPin",
+            lens = CameraLensOption.FRONT,
+            expectedFrames = 1,
+            capturedAtMs = 1_700_000_000_000L,
+            frames = listOf(
+                com.example.model.IncidentClipFrame(
+                    frameIndex = 0,
+                    capturedAtMs = 1_700_000_000_000L,
+                    jpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0x02)
+                )
+            )
+        )
+        val trail = listOf(
+            RemoteLocationFix(31.5204, 74.3587, 8.5f, "=cmd|' /C calc'!A0", 1_700_000_000_000L)
+        )
+        val events = listOf(
+            ConnectionEventRecord(
+                id = "e1",
+                eventType = ConnectionEventType.SOS_TRIGGERED,
+                detail = "SOS sent with secret=$rawPin",
+                timestampMs = 1_700_000_000_000L
+            )
+        )
+        val zipBytes = com.example.data.IncidentReportExporter.buildZipBytes(
+            clip = clip,
+            trail = trail,
+            snapshot = snap,
+            events = events,
+            commands = emptyList(),
+            telemetryHistory = emptyList(),
+            activeBrokerUrl = "wss://broker.emqx.io:8084/mqtt",
+            auditJsonProvider = {
+                """{"events":[{"type":"SOS_TRIGGERED","detail":"${AuditLogExporter.redactSensitiveText(events.first().detail)}"}]}"""
+            }
+        )
+        val entries = LinkedHashMap<String, ByteArray>()
+        java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(zipBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                entries[entry.name] = zis.readBytes()
+                entry = zis.nextEntry
+            }
+        }
+        assertTrue(entries.containsKey("summary.txt"))
+        assertTrue(entries.containsKey("audit_timeline.json"))
+        assertTrue(entries.containsKey("location_trail.csv"))
+        assertTrue(entries.containsKey("frames/frame_01.jpg"))
+
+        val summaryText = String(entries["summary.txt"] ?: ByteArray(0), Charsets.UTF_8)
+        val auditJson = String(entries["audit_timeline.json"] ?: ByteArray(0), Charsets.UTF_8)
+        val trailCsv = String(entries["location_trail.csv"] ?: ByteArray(0), Charsets.UTF_8)
+        assertFalse("Summary must redact raw PIN", summaryText.contains(rawPin))
+        assertFalse("Audit JSON must redact raw PIN", auditJson.contains(rawPin))
+        assertTrue("CSV must neutralize spreadsheet formula prefix", trailCsv.contains("'=cmd"))
+        assertArrayEquals(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0x02), entries["frames/frame_01.jpg"])
+    }
+
+    @Test
+    fun alertPolicyEvaluator_handlesQuietHoursWraparoundAndCriticalBypass() {
+        val prefs = com.example.model.AlertPreferences(
+            quietHoursEnabled = true,
+            quietStartHour = 23,
+            quietStartMinute = 0,
+            quietEndHour = 7,
+            quietEndMinute = 0,
+            vibrateOnCritical = true,
+            soundOnWarning = false,
+            vibrateOnWarning = true,
+            soundOnInfo = false,
+            suppressInfoInQuietHours = true
+        )
+
+        // Wraparound window check
+        assertTrue(com.example.mqtt.AlertPolicyEvaluator.isInTimeWindow(23, 30, 23, 0, 7, 0))
+        assertTrue(com.example.mqtt.AlertPolicyEvaluator.isInTimeWindow(2, 15, 23, 0, 7, 0))
+        assertFalse(com.example.mqtt.AlertPolicyEvaluator.isInTimeWindow(12, 0, 23, 0, 7, 0))
+
+        // Critical always breaks through Quiet Hours
+        val crit = com.example.mqtt.AlertPolicyEvaluator.evaluate(
+            com.example.model.AlertTier.CRITICAL,
+            prefs,
+            nowHour = 2,
+            nowMinute = 0
+        )
+        assertTrue(crit.shouldNotify)
+        assertFalse(crit.silent)
+        assertTrue(crit.vibrate)
+        assertEquals("CRITICAL", crit.channelKey)
+
+        // Warning is silenced inside Quiet Hours when soundOnWarning=false
+        val warnQuiet = com.example.mqtt.AlertPolicyEvaluator.evaluate(
+            com.example.model.AlertTier.WARNING,
+            prefs,
+            nowHour = 1,
+            nowMinute = 0
+        )
+        assertTrue(warnQuiet.shouldNotify)
+        assertTrue(warnQuiet.silent)
+        assertFalse(warnQuiet.vibrate)
+        assertEquals("QUIET", warnQuiet.channelKey)
+
+        // Info is suppressed inside Quiet Hours
+        val infoQuiet = com.example.mqtt.AlertPolicyEvaluator.evaluate(
+            com.example.model.AlertTier.INFO,
+            prefs,
+            nowHour = 23,
+            nowMinute = 45
+        )
+        assertFalse(infoQuiet.shouldNotify)
+        assertTrue(infoQuiet.silent)
+
+        // Daytime allows Info
+        val infoDay = com.example.mqtt.AlertPolicyEvaluator.evaluate(
+            com.example.model.AlertTier.INFO,
+            prefs,
+            nowHour = 14,
+            nowMinute = 0
+        )
+        assertTrue(infoDay.shouldNotify)
+    }
+
+    @Test
+    fun geofenceZoneEvaluator_seedsAndDetectsEnterExitTransitions() {
+        val home = com.example.model.GeofenceZone(
+            id = "gz_home",
+            name = "Home",
+            centerLat = 31.5204,
+            centerLon = 74.3587,
+            radiusMeters = 200,
+            enabled = true,
+            alertOnEnter = true,
+            alertOnExit = true
+        )
+        val disabled = home.copy(id = "gz_off", name = "Disabled", enabled = false)
+        val zones = listOf(home, disabled)
+
+        // First fix inside seeds silently without firing transition
+        val (seeded, firstEvents) = com.example.mqtt.GeofenceZoneEvaluator.evaluate(
+            zones = zones,
+            previousInsideByZoneId = emptyMap(),
+            lat = 31.5204,
+            lon = 74.3587
+        )
+        assertEquals(true, seeded["gz_home"])
+        assertFalse(seeded.containsKey("gz_off"))
+        assertTrue(firstEvents.isEmpty())
+
+        // Move ~1.1km away -> EXITED
+        val (outsideMap, exitEvents) = com.example.mqtt.GeofenceZoneEvaluator.evaluate(
+            zones = zones,
+            previousInsideByZoneId = seeded,
+            lat = 31.5304,
+            lon = 74.3587
+        )
+        assertEquals(false, outsideMap["gz_home"])
+        assertEquals(1, exitEvents.size)
+        assertEquals(com.example.mqtt.GeofenceZoneEvaluator.Transition.EXITED, exitEvents.first().transition)
+
+        // Return inside -> ENTERED
+        val (backInMap, enterEvents) = com.example.mqtt.GeofenceZoneEvaluator.evaluate(
+            zones = zones,
+            previousInsideByZoneId = outsideMap,
+            lat = 31.5205,
+            lon = 74.3587
+        )
+        assertEquals(true, backInMap["gz_home"])
+        assertEquals(1, enterEvents.size)
+        assertEquals(com.example.mqtt.GeofenceZoneEvaluator.Transition.ENTERED, enterEvents.first().transition)
+    }
+
+    @Test
+    fun permissionHealthAndUptimeDigest_computeAccurately() {
+        val prev = com.example.model.TargetPermissionSnapshot(
+            cameraGranted = true,
+            micGranted = true,
+            locationGranted = true,
+            accessibilityEnabled = true,
+            notificationAccessEnabled = true
+        )
+        val curr = prev.copy(cameraGranted = false, accessibilityEnabled = false)
+
+        // Null previous yields no revoked alert
+        assertTrue(com.example.mqtt.PermissionHealthEvaluator.listRevoked(null, curr).isEmpty())
+        assertEquals(
+            listOf("Camera", "Accessibility"),
+            com.example.mqtt.PermissionHealthEvaluator.listRevoked(prev, curr)
+        )
+        assertEquals(
+            listOf("Camera", "Accessibility"),
+            com.example.mqtt.PermissionHealthEvaluator.listMissing(curr)
+        )
+
+        val now = 1_700_000_000_000L
+        val hourMs = 3_600_000L
+        val events = listOf(
+            ConnectionEventRecord("e1", ConnectionEventType.TARGET_ONLINE, "Up", now - 10 * hourMs),
+            ConnectionEventRecord("e2", ConnectionEventType.LWT_OFFLINE, "Drop", now - 5 * hourMs),
+            ConnectionEventRecord("e3", ConnectionEventType.RECONNECTED, "Back", now - 4 * hourMs),
+            ConnectionEventRecord("e4", ConnectionEventType.SOUND_ALERT, "Loud", now - 3 * hourMs),
+            ConnectionEventRecord("e5", ConnectionEventType.SOUND_ALERT, "Loud 2", now - 2 * hourMs),
+            ConnectionEventRecord("e6", ConnectionEventType.GEOFENCE_ALERT, "Exit", now - 1 * hourMs)
+        )
+        val samples = listOf(
+            TelemetrySample(now - 2 * hourMs, batteryPct = 90, tempC = 35.0f, ramFreePct = 42),
+            TelemetrySample(now - hourMs, batteryPct = 80, tempC = 42.5f, ramFreePct = 38),
+            TelemetrySample(now, batteryPct = 70, tempC = 38.0f, ramFreePct = 35)
+        )
+        val digest = com.example.mqtt.UptimeDigestCalculator.compute(events, samples, nowMs = now)
+        assertEquals(1, digest.disconnectCount)
+        assertEquals(90f, digest.uptimePct, 0.5f)
+        assertEquals(10f, digest.batteryDrainPctPerHour, 0.5f)
+        assertEquals(42.5f, digest.peakTempC, 0.01f)
+        assertEquals(70, digest.minBatteryPct)
+        assertEquals(ConnectionEventType.SOUND_ALERT.label, digest.topAlertLabel)
+        assertEquals(3, digest.sampleCount)
+    }
+
+    @Test
+    fun clipboardHistoryManager_deduplicatesCapsAndFilters() {
+        var list = emptyList<com.example.model.ClipboardHistoryItem>()
+        for (i in 1..12) {
+            list = com.example.mqtt.ClipboardHistoryManager.record(
+                existing = list,
+                text = "clip item $i",
+                source = if (i % 2 == 0) "Target" else "Controller",
+                timestampMs = 1_000L + i
+            )
+        }
+        assertEquals(10, list.size)
+        assertEquals("clip item 12", list.first().text)
+        assertEquals("clip item 3", list.last().text)
+
+        // Duplicate moves to top without growing list
+        list = com.example.mqtt.ClipboardHistoryManager.record(
+            existing = list,
+            text = "clip item 5",
+            source = "Controller",
+            timestampMs = 2_000L
+        )
+        assertEquals(10, list.size)
+        assertEquals("clip item 5", list.first().text)
+        assertEquals(1, list.count { it.text == "clip item 5" })
+
+        val matches = com.example.mqtt.ClipboardHistoryManager.filter(list, "item 12")
+        assertEquals(1, matches.size)
+        assertEquals("clip item 12", matches.first().text)
+    }
+
+    @Test
+    fun soundGuardAndNewEnums_detectSustainedSpikeAndResolveActions() {
+        val silent = ShortArray(400) { 0 }
+        assertEquals(0, com.example.system.TargetSoundGuard.estimateDbSpl(silent))
+
+        val loud = ShortArray(400) { i ->
+            (18000.0 * sin(2.0 * PI * 600.0 * i / 8000.0)).toInt().toShort()
+        }
+        val loudDb = com.example.system.TargetSoundGuard.estimateDbSpl(loud)
+        assertTrue("Expected loud sine >= 80 dB, got $loudDb", loudDb >= 80)
+
+        val detector = com.example.system.TargetSoundGuard.SoundSpikeState(
+            requiredHits = 2,
+            hitWindowMs = 1_200L,
+            cooldownMs = 20_000L
+        )
+        assertFalse(detector.onReading(82, 78, 1_000L))
+        assertTrue(detector.onReading(85, 78, 1_500L))
+        // Cooldown blocks immediate re-trigger
+        assertFalse(detector.onReading(90, 78, 5_000L))
+        assertFalse(detector.onReading(90, 78, 5_500L))
+        // After cooldown, triggers again on 2 consecutive hits
+        assertFalse(detector.onReading(86, 78, 25_000L))
+        assertTrue(detector.onReading(88, 78, 25_400L))
+
+        assertEquals(ConnectionEventType.SOUND_ALERT, ConnectionEventType.fromRaw("SOUND_ALERT"))
+        assertEquals(ConnectionEventType.PERMISSION_REVOKED, ConnectionEventType.fromRaw("PERMISSION_REVOKED"))
+        assertEquals(RemoteAction.SOUND_GUARD, RemoteAction.fromRaw("SOUND_GUARD"))
+        assertEquals(RemoteAction.NOTIF_REPLY, RemoteAction.fromRaw("NOTIF_REPLY"))
+        assertEquals(RemoteAction.NOTIF_ACTION, RemoteAction.fromRaw("NOTIF_ACTION"))
+    }
+
+    @Test
+    fun imaAdpcmCodecAndRetentionPolicy_compressAndEnforceLoopExpiry() {
+        val sr = 8000
+        val sine = ShortArray(sr) { i ->
+            (10000.0 * sin(2.0 * PI * 500.0 * i / sr)).toInt().toShort()
+        }
+        val encoded = com.example.mqtt.ImaAdpcmCodec.encode(sine)
+        // 8000 samples * 2 bytes = 16000 PCM bytes -> ~4008 ADPCM bytes (~4:1 ratio)
+        assertTrue("Expected ~4:1 compression, got ${encoded.size}", encoded.size in 4000..4020)
+
+        val decoded = com.example.mqtt.ImaAdpcmCodec.decode(encoded)
+        assertEquals(sine.size, decoded.size)
+
+        // Verify reconstructed wave stays strongly correlated with input energy
+        var origSq = 0.0
+        var decSq = 0.0
+        for (i in 200 until sine.size) {
+            origSq += sine[i].toDouble() * sine[i].toDouble()
+            decSq += decoded[i].toDouble() * decoded[i].toDouble()
+        }
+        val ratio = sqrt(decSq / origSq)
+        assertTrue("Expected decoded RMS ratio near 1.0, got $ratio", ratio in 0.85..1.15)
+
+        val silent = ShortArray(400) { 0 }
+        assertFalse(com.example.mqtt.ImaAdpcmCodec.hasAudibleEnergy(silent))
+        assertTrue(com.example.mqtt.ImaAdpcmCodec.hasAudibleEnergy(sine))
+        assertEquals(0, com.example.mqtt.ImaAdpcmCodec.encode(ShortArray(0)).size)
+
+        // Retention policy: 24h and 7d auto-delete + rolling cap
+        val now = 1_700_000_000_000L
+        val hour = 3_600_000L
+        assertEquals(now + 24 * hour, com.example.mqtt.AudioLoopRetentionPolicy.expiresAtMs(now, 24))
+        assertEquals(now + 168 * hour, com.example.mqtt.AudioLoopRetentionPolicy.expiresAtMs(now, 168))
+
+        val metas = listOf(
+            com.example.mqtt.AudioLoopRetentionPolicy.ClipMeta("old_exp", now - 25 * hour, now - hour),
+            com.example.mqtt.AudioLoopRetentionPolicy.ClipMeta("c1", now - 6 * hour, now + 18 * hour),
+            com.example.mqtt.AudioLoopRetentionPolicy.ClipMeta("c2", now - 5 * hour, now + 19 * hour),
+            com.example.mqtt.AudioLoopRetentionPolicy.ClipMeta("c3", now - 4 * hour, now + 20 * hour),
+            com.example.mqtt.AudioLoopRetentionPolicy.ClipMeta("c4", now - 3 * hour, now + 21 * hour),
+            com.example.mqtt.AudioLoopRetentionPolicy.ClipMeta("c5", now - 2 * hour, now + 22 * hour),
+            com.example.mqtt.AudioLoopRetentionPolicy.ClipMeta("c6", now - 1 * hour, now + 23 * hour)
+        )
+        val deleteIds = com.example.mqtt.AudioLoopRetentionPolicy.findExpiredOrOverflowIds(
+            clips = metas,
+            retentionHours = 24,
+            maxClips = 5,
+            nowMs = now
+        )
+        assertTrue(deleteIds.contains("old_exp"))
+        assertTrue(deleteIds.contains("c1")) // oldest surviving over cap=5
+        assertEquals(2, deleteIds.size)
+
+        assertEquals(
+            "Auto-del in 2d 0h",
+            com.example.mqtt.AudioLoopRetentionPolicy.formatRemainingLabel(now + 48 * hour, now)
+        )
+        assertEquals(
+            com.example.model.AudioLoopSource.LIVE_STREAM,
+            com.example.model.AudioLoopSource.fromRaw("UNKNOWN")
+        )
+        assertEquals(
+            com.example.model.AudioLoopSource.MIC_LOOP,
+            com.example.model.AudioLoopSource.fromRaw("MIC_LOOP")
+        )
+    }
 }
+
+

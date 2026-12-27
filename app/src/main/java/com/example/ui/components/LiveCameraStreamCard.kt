@@ -11,6 +11,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,15 +35,19 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FlashlightOff
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.FlipCameraAndroid
+import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.AutoMode
+import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SpatialAudioOff
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.Button
@@ -51,16 +56,21 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -87,7 +97,10 @@ fun LiveCameraStreamCard(
     onToggleMute: () -> Unit,
     onToggleNoiseCancellation: () -> Unit = {},
     onToggleQuality: () -> Unit,
+    onToggleAdaptiveStream: () -> Unit = {},
     onToggleIntercom: () -> Unit,
+    onSetIntercomHeld: (Boolean) -> Unit = {},
+    onToggleRecordAudioClip: () -> Unit = {},
     onCycleAutoStop: () -> Unit,
     onCycleZoom: () -> Unit,
     onSendCommand: (RemoteAction, String?) -> Unit,
@@ -98,6 +111,7 @@ fun LiveCameraStreamCard(
     val streamStatus = liveState.streamStatus
     val isLive = streamStatus.videoState == StreamVideoState.STREAMING ||
         streamStatus.videoState == StreamVideoState.STARTING
+    var showFullScreen by remember { mutableStateOf(false) }
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -119,6 +133,11 @@ fun LiveCameraStreamCard(
         photo?.jpegBytes?.let { bytes ->
             runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
         }
+    }
+    val activeBitmap = when {
+        isLive && streamBitmap != null -> streamBitmap
+        streamBitmap != null && photoBitmap == null -> streamBitmap
+        else -> photoBitmap ?: streamBitmap
     }
 
     val videoBadgeColor = when (streamStatus.videoState) {
@@ -341,6 +360,25 @@ fun LiveCameraStreamCard(
                     )
                 }
 
+                FilledTonalButton(
+                    onClick = onToggleAdaptiveStream,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (liveState.adaptiveStreamEnabled) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                        } else MaterialTheme.colorScheme.secondaryContainer
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_toggle_stream_adaptive")
+                ) {
+                    Icon(Icons.Rounded.AutoMode, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(
+                        if (liveState.adaptiveStreamEnabled) "Auto FPS: On" else "Auto FPS",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+
                 val torchOn = liveState.telemetry.torchOn
                 FilledTonalButton(
                     onClick = {
@@ -427,6 +465,86 @@ fun LiveCameraStreamCard(
                     )
                 }
 
+                // Hold-to-Talk Push-to-Talk (PTT)
+                Surface(
+                    shape = RoundedCornerShape(99.dp),
+                    color = if (liveState.intercomActive) CrimsonAlert.copy(alpha = 0.22f)
+                    else MaterialTheme.colorScheme.tertiaryContainer,
+                    border = BorderStroke(
+                        1.dp,
+                        if (liveState.intercomActive) CrimsonAlert.copy(alpha = 0.7f)
+                        else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .pointerInput(context) {
+                            detectTapGestures(
+                                onPress = {
+                                    val granted = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (!granted) {
+                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        return@detectTapGestures
+                                    }
+                                    onSetIntercomHeld(true)
+                                    try {
+                                        tryAwaitRelease()
+                                    } finally {
+                                        onSetIntercomHeld(false)
+                                    }
+                                }
+                            )
+                        }
+                        .testTag("btn_ptt_hold")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.TouchApp,
+                            contentDescription = "Hold to talk push-to-talk",
+                            tint = if (liveState.intercomActive) CrimsonAlert else MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (liveState.intercomActive) "Talking..." else "Hold to Talk",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (liveState.intercomActive) CrimsonAlert else MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                    }
+                }
+
+                if (isLive) {
+                    FilledTonalButton(
+                        onClick = onToggleRecordAudioClip,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = if (liveState.isRecordingAudioClip) CrimsonAlert.copy(alpha = 0.2f)
+                            else MaterialTheme.colorScheme.secondaryContainer
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_record_audio_clip")
+                    ) {
+                        Icon(
+                            imageVector = if (liveState.isRecordingAudioClip) Icons.Rounded.Stop else Icons.Rounded.FiberManualRecord,
+                            contentDescription = null,
+                            tint = if (liveState.isRecordingAudioClip) CrimsonAlert else MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(
+                            if (liveState.isRecordingAudioClip) "Stop Rec (${liveState.recordingDurationSec}s)"
+                            else "Rec Audio",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+
                 if (isLive && onEnterPip != null) {
                     OutlinedButton(
                         onClick = onEnterPip,
@@ -438,6 +556,53 @@ fun LiveCameraStreamCard(
                         Spacer(modifier = Modifier.size(6.dp))
                         Text("PiP", style = MaterialTheme.typography.labelMedium)
                     }
+                }
+                if (isLive || streamBitmap != null || photoBitmap != null) {
+                    IconButton(
+                        onClick = { showFullScreen = true },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("btn_camera_fullscreen")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Fullscreen,
+                            contentDescription = "Open camera feed full screen"
+                        )
+                    }
+                }
+            }
+
+            // Live Audio / Intercom RMS Level Meter
+            if (isLive || liveState.intercomActive) {
+                val activeLevel = if (liveState.intercomActive) liveState.intercomLevel else liveState.audioLevel
+                val meterLabel = if (liveState.intercomActive) "MIC TX" else "AUDIO RX"
+                val meterColor = if (liveState.intercomActive) CrimsonAlert else EmeraldSignal
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = meterLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = meterColor,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    androidx.compose.material3.LinearProgressIndicator(
+                        progress = { activeLevel.coerceIn(0f, 1f) },
+                        color = meterColor,
+                        trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(99.dp))
+                            .testTag("live_audio_level_meter")
+                    )
+                    Text(
+                        text = "${(activeLevel * 100f).toInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 
@@ -465,12 +630,6 @@ fun LiveCameraStreamCard(
             }
 
             // Live Stream Frame OR Still Photo Preview
-            val activeBitmap = when {
-                isLive && streamBitmap != null -> streamBitmap
-                streamBitmap != null && photoBitmap == null -> streamBitmap
-                else -> photoBitmap ?: streamBitmap
-            }
-
             if (activeBitmap != null) {
                 Box(
                     modifier = Modifier
@@ -605,5 +764,30 @@ fun LiveCameraStreamCard(
                 }
             }
         }
+    }
+
+    if (showFullScreen) {
+        val torchOn = liveState.telemetry.torchOn
+        FullScreenMediaViewer(
+            title = if (isLive) "Live Camera • ${liveState.selectedStreamLens.label}" else "Camera Snapshot",
+            bitmap = activeBitmap,
+            isCameraMode = true,
+            muted = liveState.streamMuted,
+            torchOn = torchOn,
+            isRecording = liveState.isRecordingAudioClip,
+            recordingSec = liveState.recordingDurationSec,
+            onDismiss = { showFullScreen = false },
+            onSwitchLens = onToggleLens,
+            onToggleTorch = {
+                onSendCommand(if (torchOn) RemoteAction.TORCH_OFF else RemoteAction.TORCH_ON, null)
+            },
+            onToggleMute = onToggleMute,
+            onSnap = {
+                val lensArg = if (liveState.selectedStreamLens == CameraLensOption.FRONT) "FRONT" else "BACK"
+                onSendCommand(RemoteAction.CAMERA_SNAP, lensArg)
+            },
+            onToggleRecord = if (isLive) onToggleRecordAudioClip else null,
+            onStopStream = if (isLive) onStopStream else null
+        )
     }
 }

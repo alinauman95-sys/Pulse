@@ -68,6 +68,23 @@ class TargetLiveStreamer(
     @Volatile
     private var noiseCancellationEnabled: Boolean = true
 
+    @Volatile
+    private var dynamicFrameIntervalMs: Long = 0L
+
+    @Volatile
+    private var micDuckedUntilMs: Long = 0L
+
+    fun setDynamicFrameIntervalMs(intervalMs: Long) {
+        dynamicFrameIntervalMs = if (intervalMs <= 0L) 0L else intervalMs.coerceIn(100L, 1200L)
+    }
+
+    fun duckMicBriefly(durationMs: Long = 1800L) {
+        val target = SystemClock.elapsedRealtime() + durationMs.coerceIn(400L, 5000L)
+        if (target > micDuckedUntilMs) {
+            micDuckedUntilMs = target
+        }
+    }
+
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private var imageReader: ImageReader? = null
@@ -215,7 +232,8 @@ class TargetLiveStreamer(
                 try {
                     if (!active.get()) return@setOnImageAvailableListener
                     val now = SystemClock.elapsedRealtime()
-                    if (now - lastSentMs < quality.frameIntervalMs) {
+                    val effectiveIntervalMs = maxOf(quality.frameIntervalMs, dynamicFrameIntervalMs)
+                    if (now - lastSentMs < effectiveIntervalMs) {
                         return@setOnImageAvailableListener
                     }
                     lastSentMs = now
@@ -548,6 +566,8 @@ class TargetLiveStreamer(
         val chunkSamples = (sampleRateHz / 5).coerceAtLeast(1600) // ~200ms per packet
         val bufferBytes = maxOf(minBuf * 2, chunkSamples * 2)
 
+        var createdRecorder: AudioRecord? = null
+        var createdEffects: AudioNoiseEffectsHelper? = null
         return try {
             val preferredSource = if (noiseCancellationEnabled) {
                 MediaRecorder.AudioSource.VOICE_COMMUNICATION
@@ -577,9 +597,11 @@ class TargetLiveStreamer(
                 runCatching { recorder.release() }
                 return StreamAudioState.UNAVAILABLE
             }
+            createdRecorder = recorder
             val effects = runCatching {
                 AudioNoiseEffectsHelper(recorder.audioSessionId, noiseCancellationEnabled)
             }.getOrNull()
+            createdEffects = effects
             val reducer = LiveAudioNoiseReducer(sampleRateHz = sampleRateHz)
             audioEffects = effects
             noiseReducer = reducer
@@ -596,7 +618,12 @@ class TargetLiveStreamer(
                         -1
                     }
                     if (read > 0 && active.get()) {
-                        if (noiseCancellationEnabled) {
+                        if (SystemClock.elapsedRealtime() < micDuckedUntilMs) {
+                            // Attenuate outbound mic sharply while Controller speaks over Intercom to eliminate feedback
+                            for (i in 0 until read) {
+                                pcmBuffer[i] = (pcmBuffer[i].toInt() / 12).toShort()
+                            }
+                        } else if (noiseCancellationEnabled) {
                             reducer.processInPlace(pcmBuffer, read)
                         }
                         val ulaw = G711UlawCodec.encodePcm16ToUlaw(pcmBuffer, read)
@@ -614,8 +641,19 @@ class TargetLiveStreamer(
             audioThread = worker
             StreamAudioState.STREAMING
         } catch (_: SecurityException) {
+            runCatching { createdEffects?.release() }
+            runCatching { createdRecorder?.release() }
+            audioEffects = null
+            noiseReducer = null
+            audioRecord = null
             StreamAudioState.DENIED
         } catch (_: Exception) {
+            runCatching { createdEffects?.release() }
+            runCatching { createdRecorder?.stop() }
+            runCatching { createdRecorder?.release() }
+            audioEffects = null
+            noiseReducer = null
+            audioRecord = null
             StreamAudioState.UNAVAILABLE
         }
     }

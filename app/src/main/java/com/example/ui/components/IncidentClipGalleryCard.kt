@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.BurstMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
@@ -63,6 +64,7 @@ fun IncidentClipGalleryCard(
     clips: List<IncidentClip>,
     onDeleteClip: (String) -> Unit,
     onSaveFrame: (jpegBytes: ByteArray, label: String) -> Unit = { _, _ -> },
+    onExportZip: ((IncidentClip) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var selectedClipId by remember(clips) {
@@ -315,6 +317,20 @@ fun IncidentClipGalleryCard(
                         Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.size(4.dp))
                         Text("Save", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                if (onExportZip != null) {
+                    IconButton(
+                        onClick = { onExportZip(activeClip) },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("clip_export_zip_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Archive,
+                            contentDescription = "Export incident report ZIP"
+                        )
                     }
                 }
 

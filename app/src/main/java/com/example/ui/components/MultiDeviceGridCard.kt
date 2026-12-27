@@ -95,94 +95,128 @@ fun MultiDeviceGridCard(
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                savedTargets.chunked(2).forEach { pair ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        pair.forEach { target ->
-                            val status = multiStatuses[target.deviceId]
-                            val isActive = target.deviceId == activeTargetId
-                            val online = status?.online == true
-                            Surface(
-                                onClick = { onSelectTarget(target.deviceId) },
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (isActive) {
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-                                },
-                                border = BorderStroke(
-                                    width = if (isActive) 1.5.dp else 1.dp,
-                                    color = if (isActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
-                                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 68.dp)
-                                    .testTag("fleet_device_${target.deviceId}")
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+            androidx.compose.foundation.layout.BoxWithConstraints(
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                val columns = if (maxWidth >= 560.dp) 3 else 2
+                val nowMs = System.currentTimeMillis()
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    savedTargets.chunked(columns).forEach { rowTargets ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            rowTargets.forEach { target ->
+                                val status = multiStatuses[target.deviceId]
+                                val isActive = target.deviceId == activeTargetId
+                                val online = status?.online == true
+                                val battPct = status?.batteryPct
+                                val freshness = status?.lastSeenMs?.takeIf { it > 0L }?.let { ts ->
+                                    val sec = ((nowMs - ts) / 1000L).coerceAtLeast(0L)
+                                    when {
+                                        sec < 10L -> "now"
+                                        sec < 60L -> "${sec}s ago"
+                                        sec < 3600L -> "${sec / 60L}m ago"
+                                        else -> "${sec / 3600L}h ago"
+                                    }
+                                }
+                                Surface(
+                                    onClick = { onSelectTarget(target.deviceId) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (isActive) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                    },
+                                    border = BorderStroke(
+                                        width = if (isActive) 1.5.dp else 1.dp,
+                                        color = if (isActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                                        else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 76.dp)
+                                        .testTag("fleet_device_${target.deviceId}")
                                 ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(5.dp)
                                     ) {
                                         Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            modifier = Modifier.weight(1f)
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(8.dp)
-                                                    .clip(CircleShape)
-                                                    .background(if (online) EmeraldSignal else CrimsonAlert.copy(alpha = 0.75f))
-                                            )
-                                            Text(
-                                                text = status?.displayName?.ifBlank { target.displayName } ?: target.displayName,
-                                                style = MaterialTheme.typography.titleSmall,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(if (online) EmeraldSignal else CrimsonAlert.copy(alpha = 0.75f))
+                                                )
+                                                Text(
+                                                    text = status?.displayName?.ifBlank { target.displayName } ?: target.displayName,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (isActive) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.CheckCircle,
+                                                    contentDescription = "Active target",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
                                         }
-                                        if (isActive) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.CheckCircle,
-                                                contentDescription = "Active target",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    }
 
-                                    val summary = if (status?.batteryPct != null) {
-                                        val tempPart = if (status.tempC > 0f) {
-                                            String.format(Locale.US, " • %.0f°C", status.tempC)
-                                        } else ""
-                                        val ramPart = if (status.ramFreePct > 0) " • RAM ${status.ramFreePct}%" else ""
-                                        "${status.batteryPct}%${if (status.charging) "+" else ""}$tempPart$ramPart"
-                                    } else if (online) {
-                                        "Online • Waiting vitals"
-                                    } else {
-                                        "Offline • Tap to focus"
+                                        if (battPct != null) {
+                                            val barTint = when {
+                                                status.charging -> EmeraldSignal
+                                                battPct <= 20 -> CrimsonAlert
+                                                battPct <= 45 -> AmberReconnect
+                                                else -> EmeraldSignal
+                                            }
+                                            androidx.compose.material3.LinearProgressIndicator(
+                                                progress = { (battPct / 100f).coerceIn(0f, 1f) },
+                                                color = barTint,
+                                                trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 4.dp)
+                                                    .clip(RoundedCornerShape(99.dp))
+                                            )
+                                        }
+
+                                        val summary = if (battPct != null) {
+                                            val tempPart = if (status.tempC > 0f) {
+                                                String.format(Locale.US, " • %.0f°C", status.tempC)
+                                            } else ""
+                                            val seenPart = if (freshness != null) " • $freshness" else ""
+                                            "$battPct%${if (status.charging) "+" else ""}$tempPart$seenPart"
+                                        } else if (online) {
+                                            "Online${if (freshness != null) " • $freshness" else ""}"
+                                        } else {
+                                            "Offline${if (freshness != null) " • $freshness" else ""}"
+                                        }
+                                        Text(
+                                            text = summary,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
-                                    Text(
-                                        text = summary,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
                                 }
                             }
-                        }
-                        if (pair.size == 1) {
-                            Spacer(modifier = Modifier.weight(1f))
+                            repeat(columns - rowTargets.size) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                 }

@@ -30,6 +30,7 @@ import com.example.model.SmartAutomationRule
 import com.example.model.StreamAudioState
 import com.example.model.StreamQuality
 import com.example.model.StreamVideoState
+import com.example.model.TargetPermissionSnapshot
 import com.example.model.TargetTelemetrySnapshot
 import com.example.model.TelemetryAlertConfig
 import com.example.model.TelemetrySample
@@ -381,7 +382,9 @@ object PulseTopics {
         title: String,
         text: String,
         postedAtMs: Long,
-        secretPin: String
+        secretPin: String,
+        canReply: Boolean = false,
+        quickActions: List<String> = emptyList()
     ): String {
         val ts = System.currentTimeMillis()
         val sig = CryptoAuth.signBody(secretPin, "$notifId|NOTIFICATION_EVENT|$ts")
@@ -394,6 +397,48 @@ object PulseTopics {
             put("title", title.take(120))
             put("text", text.take(260))
             put("postedAt", postedAtMs)
+            put("canReply", canReply)
+            if (quickActions.isNotEmpty()) {
+                put("actions", JSONArray().apply { quickActions.take(3).forEach { put(it.take(24)) } })
+            }
+            put("ts", ts)
+            put("sig", sig)
+        }.toString()
+    }
+
+    fun buildSignedSoundAlertJson(
+        alertId: String,
+        dbLevel: Int,
+        thresholdDb: Int,
+        secretPin: String
+    ): String {
+        val ts = System.currentTimeMillis()
+        val sig = CryptoAuth.signBody(secretPin, "$alertId|SOUND_ALERT|$ts")
+        return JSONObject().apply {
+            put("id", alertId)
+            put("kind", "SOUND_ALERT")
+            put("db", dbLevel.coerceIn(0, 120))
+            put("threshold", thresholdDb.coerceIn(40, 110))
+            put("ts", ts)
+            put("sig", sig)
+        }.toString()
+    }
+
+    fun buildSignedPermissionStatusJson(
+        statusId: String,
+        snapshot: TargetPermissionSnapshot,
+        secretPin: String
+    ): String {
+        val ts = System.currentTimeMillis()
+        val sig = CryptoAuth.signBody(secretPin, "$statusId|PERMISSION_STATUS|$ts")
+        return JSONObject().apply {
+            put("id", statusId)
+            put("kind", "PERMISSION_STATUS")
+            put("cam", snapshot.cameraGranted)
+            put("mic", snapshot.micGranted)
+            put("loc", snapshot.locationGranted)
+            put("a11y", snapshot.accessibilityEnabled)
+            put("notif", snapshot.notificationAccessEnabled)
             put("ts", ts)
             put("sig", sig)
         }.toString()
@@ -867,6 +912,15 @@ object PulseTopics {
             val encryptedEnvelope: String,
             val timestampMs: Long
         ) : ParsedMedia()
+        data class SoundAlert(
+            val alertId: String,
+            val dbLevel: Int,
+            val thresholdDb: Int,
+            val capturedAtMs: Long
+        ) : ParsedMedia()
+        data class PermissionStatus(
+            val snapshot: TargetPermissionSnapshot
+        ) : ParsedMedia()
     }
 
     fun parseIntercomChunk(jsonRaw: String, secretPin: String): Pair<String, RemoteAudioChunk>? {
@@ -1021,6 +1075,15 @@ object PulseTopics {
                 val app = obj.optString("app", obj.optString("pkg", "App")).take(48)
                 val key = obj.optString("key", id).take(180)
                 val combined = "$title $text"
+                val actionsArr = obj.optJSONArray("actions")
+                val quickActions = if (actionsArr != null) {
+                    buildList {
+                        for (i in 0 until minOf(actionsArr.length(), 3)) {
+                            val label = actionsArr.optString(i, "").trim().take(24)
+                            if (label.isNotBlank()) add(label)
+                        }
+                    }
+                } else emptyList()
                 ParsedMedia.Notification(
                     MirroredNotification(
                         id = id,
@@ -1030,10 +1093,28 @@ object PulseTopics {
                         title = title,
                         text = text,
                         otpCode = extractOtpCode(combined),
-                        postedAtMs = obj.optLong("postedAt", ts)
+                        postedAtMs = obj.optLong("postedAt", ts),
+                        canReply = obj.optBoolean("canReply", false),
+                        quickActions = quickActions
                     )
                 )
             }
+            "SOUND_ALERT" -> ParsedMedia.SoundAlert(
+                alertId = id,
+                dbLevel = obj.optInt("db", 0).coerceIn(0, 120),
+                thresholdDb = obj.optInt("threshold", 78).coerceIn(40, 110),
+                capturedAtMs = ts
+            )
+            "PERMISSION_STATUS" -> ParsedMedia.PermissionStatus(
+                TargetPermissionSnapshot(
+                    cameraGranted = obj.optBoolean("cam", true),
+                    micGranted = obj.optBoolean("mic", true),
+                    locationGranted = obj.optBoolean("loc", true),
+                    accessibilityEnabled = obj.optBoolean("a11y", false),
+                    notificationAccessEnabled = obj.optBoolean("notif", false),
+                    updatedAtMs = ts
+                )
+            )
             "MOTION_ALERT" -> {
                 val b64 = obj.optString("base64")
                 val bytes = if (b64.isNotBlank() && b64.length <= 600_000) {
@@ -1366,6 +1447,9 @@ object PulseTopics {
         RemoteAction.SCREEN_TOUCH,
         RemoteAction.SCREEN_SWIPE,
         RemoteAction.SCREEN_TYPE,
-        RemoteAction.SCREEN_KEY
+        RemoteAction.SCREEN_KEY,
+        RemoteAction.NOTIF_REPLY,
+        RemoteAction.NOTIF_ACTION,
+        RemoteAction.SOUND_GUARD
     )
 }

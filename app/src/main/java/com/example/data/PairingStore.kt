@@ -8,6 +8,9 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.example.model.AccessScopeProfile
+import com.example.model.AlertPreferences
+import com.example.model.AudioLoopConfig
+import com.example.model.AudioLoopSource
 import com.example.model.AutomationThenAction
 import com.example.model.AutomationTrigger
 import com.example.model.BackupImportSummary
@@ -16,10 +19,14 @@ import com.example.model.CustomMacro
 import com.example.model.CustomMacroStep
 import com.example.model.DeviceRole
 import com.example.model.GeofenceConfig
+import com.example.model.GeofenceZone
 import com.example.model.GuestAccessConfig
 import com.example.model.IntruderWatchConfig
 import com.example.model.PersistentStoreSnapshot
+import com.example.model.QueuedCommand
 import com.example.model.RemoteAction
+import com.example.model.RetentionConfig
+import com.example.model.RetentionDays
 import com.example.model.SavedTargetDevice
 import com.example.model.SmartAutomationRule
 import com.example.model.TargetAutomationRules
@@ -373,6 +380,47 @@ class PairingStore(context: Context) {
         snap
     }
 
+    fun updateRetentionConfig(config: RetentionConfig): PersistentStoreSnapshot = synchronized(this) {
+        val json = JSONObject().apply {
+            put("clipsDays", config.clipsDays.days)
+            put("trailDays", config.trailDays.days)
+            put("timelineDays", config.timelineDays.days)
+        }.toString()
+        prefs.edit().putString(KEY_RETENTION_CONFIG_JSON, json).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun setAutoQueueWhenOffline(enabled: Boolean): PersistentStoreSnapshot = synchronized(this) {
+        prefs.edit().putBoolean(KEY_AUTO_QUEUE_OFFLINE, enabled).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun saveQueuedCommands(list: List<QueuedCommand>): PersistentStoreSnapshot = synchronized(this) {
+        val now = System.currentTimeMillis()
+        val active = list.filterNot { it.isExpired(now) }.take(20)
+        val arr = JSONArray()
+        active.forEach { cmd ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", cmd.id)
+                    put("targetDeviceId", cmd.targetDeviceId)
+                    put("action", cmd.action.name)
+                    put("payload", cmd.payload.orEmpty())
+                    put("createdAtMs", cmd.createdAtMs)
+                    put("expiresAtMs", cmd.expiresAtMs)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_QUEUED_COMMANDS_JSON, arr.toString()).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
     fun saveCustomMacro(name: String, steps: List<CustomMacroStep>): Result<CustomMacro> = synchronized(this) {
         val cleanName = name.trim().take(32)
         if (cleanName.length < 2) {
@@ -419,6 +467,8 @@ class PairingStore(context: Context) {
         val json = JSONObject().apply {
             put("lowBatteryPanicEnabled", clean.lowBatteryPanicEnabled)
             put("lowBatteryThresholdPct", clean.lowBatteryThresholdPct)
+            put("lowBatteryThrottleEnabled", clean.lowBatteryThrottleEnabled)
+            put("shakeSosEnabled", clean.shakeSosEnabled)
             put("nightScheduleEnabled", clean.nightScheduleEnabled)
             put("nightStartHour", clean.nightStartHour)
             put("nightStartMinute", clean.nightStartMinute)
@@ -456,6 +506,68 @@ class PairingStore(context: Context) {
         snap
     }
 
+    fun updateAlertPreferences(prefsConfig: AlertPreferences): PersistentStoreSnapshot = synchronized(this) {
+        val json = JSONObject().apply {
+            put("quietHoursEnabled", prefsConfig.quietHoursEnabled)
+            put("quietStartHour", prefsConfig.quietStartHour.coerceIn(0, 23))
+            put("quietStartMinute", prefsConfig.quietStartMinute.coerceIn(0, 59))
+            put("quietEndHour", prefsConfig.quietEndHour.coerceIn(0, 23))
+            put("quietEndMinute", prefsConfig.quietEndMinute.coerceIn(0, 59))
+            put("vibrateOnCritical", prefsConfig.vibrateOnCritical)
+            put("soundOnWarning", prefsConfig.soundOnWarning)
+            put("vibrateOnWarning", prefsConfig.vibrateOnWarning)
+            put("soundOnInfo", prefsConfig.soundOnInfo)
+            put("suppressInfoInQuietHours", prefsConfig.suppressInfoInQuietHours)
+        }.toString()
+        prefs.edit().putString(KEY_ALERT_PREFS_JSON, json).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun updateGeofenceZones(zones: List<GeofenceZone>): PersistentStoreSnapshot = synchronized(this) {
+        val arr = JSONArray()
+        zones.take(8).forEach { z ->
+            val valid = z.centerLat.isFinite() && z.centerLon.isFinite() &&
+                z.centerLat in -90.0..90.0 && z.centerLon in -180.0..180.0 &&
+                !(z.centerLat == 0.0 && z.centerLon == 0.0)
+            if (valid && z.name.isNotBlank()) {
+                arr.put(
+                    JSONObject().apply {
+                        put("id", z.id.take(40))
+                        put("name", z.name.trim().take(28))
+                        put("lat", z.centerLat)
+                        put("lon", z.centerLon)
+                        put("radius", z.radiusMeters.coerceIn(50, 50_000))
+                        put("enabled", z.enabled)
+                        put("enter", z.alertOnEnter)
+                        put("exit", z.alertOnExit)
+                    }
+                )
+            }
+        }
+        prefs.edit().putString(KEY_GEOFENCE_ZONES_JSON, arr.toString()).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
+    fun updateAudioLoopConfig(config: AudioLoopConfig): PersistentStoreSnapshot = synchronized(this) {
+        val safeRetention = if (config.retentionHours >= 168) 168 else 24
+        val safeSeg = if (config.segmentSeconds >= 60) 60 else 30
+        val safeMax = config.maxClips.coerceIn(10, 300)
+        val json = JSONObject().apply {
+            put("retentionHours", safeRetention)
+            put("segmentSeconds", safeSeg)
+            put("maxClips", safeMax)
+            put("source", config.source.name)
+        }.toString()
+        prefs.edit().putString(KEY_AUDIO_LOOP_CONFIG_JSON, json).commit()
+        val snap = readSnapshotLocked()
+        _snapshot.value = snap
+        snap
+    }
+
     fun updateIntruderWatchConfig(config: IntruderWatchConfig): PersistentStoreSnapshot = synchronized(this) {
         val json = JSONObject().apply {
             put("armed", config.armed)
@@ -474,6 +586,7 @@ class PairingStore(context: Context) {
         val json = JSONObject().apply {
             put("appLockEnabled", config.appLockEnabled)
             put("confirmSensitiveCommands", config.confirmSensitiveCommands)
+            put("autoPromptBiometric", config.autoPromptBiometric)
             put("passcodeHash", config.passcodeHash)
             put("passcodeSalt", config.passcodeSalt)
         }.toString()
@@ -833,8 +946,53 @@ class PairingStore(context: Context) {
             telemetryAlertConfig = readTelemetryAlertConfigLocked(),
             guestAccess = readGuestAccessLocked(),
             targetSharedFolderUri = prefs.getString(KEY_TARGET_SHARED_TREE_URI, "").orEmpty(),
-            locationTrailMinutes = prefs.getInt(KEY_LOCATION_TRAIL_MINUTES, 0)
+            locationTrailMinutes = prefs.getInt(KEY_LOCATION_TRAIL_MINUTES, 0),
+            retentionConfig = readRetentionConfigLocked(),
+            autoQueueWhenOffline = prefs.getBoolean(KEY_AUTO_QUEUE_OFFLINE, true),
+            queuedCommands = readQueuedCommandsLocked(),
+            alertPreferences = readAlertPreferencesLocked(),
+            geofenceZones = readGeofenceZonesLocked(),
+            audioLoopConfig = readAudioLoopConfigLocked()
         )
+    }
+
+    private fun readRetentionConfigLocked(): RetentionConfig {
+        val raw = prefs.getString(KEY_RETENTION_CONFIG_JSON, null).orEmpty()
+        if (raw.isBlank()) return RetentionConfig()
+        return runCatching {
+            val obj = JSONObject(raw)
+            RetentionConfig(
+                clipsDays = RetentionDays.fromDays(obj.optInt("clipsDays", RetentionDays.FOURTEEN.days)),
+                trailDays = RetentionDays.fromDays(obj.optInt("trailDays", RetentionDays.THIRTY.days)),
+                timelineDays = RetentionDays.fromDays(obj.optInt("timelineDays", RetentionDays.THIRTY.days))
+            )
+        }.getOrDefault(RetentionConfig())
+    }
+
+    private fun readQueuedCommandsLocked(): List<QueuedCommand> {
+        val raw = prefs.getString(KEY_QUEUED_COMMANDS_JSON, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        val now = System.currentTimeMillis()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until minOf(arr.length(), 20)) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").trim()
+                    val targetId = obj.optString("targetDeviceId").trim()
+                    if (id.isBlank() || targetId.isBlank()) continue
+                    val cmd = QueuedCommand(
+                        id = id,
+                        targetDeviceId = targetId,
+                        action = RemoteAction.fromRaw(obj.optString("action")),
+                        payload = obj.optString("payload").takeIf { it.isNotEmpty() },
+                        createdAtMs = obj.optLong("createdAtMs", now),
+                        expiresAtMs = obj.optLong("expiresAtMs", now + 30L * 60_000L)
+                    )
+                    if (!cmd.isExpired(now)) add(cmd)
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     private fun readBackupBrokersLocked(): List<String> {
@@ -934,6 +1092,8 @@ class PairingStore(context: Context) {
             TargetAutomationRules(
                 lowBatteryPanicEnabled = obj.optBoolean("lowBatteryPanicEnabled", true),
                 lowBatteryThresholdPct = obj.optInt("lowBatteryThresholdPct", 15).coerceIn(5, 35),
+                lowBatteryThrottleEnabled = obj.optBoolean("lowBatteryThrottleEnabled", true),
+                shakeSosEnabled = obj.optBoolean("shakeSosEnabled", false),
                 nightScheduleEnabled = obj.optBoolean("nightScheduleEnabled", false),
                 nightStartHour = obj.optInt("nightStartHour", 23).coerceIn(0, 23),
                 nightStartMinute = obj.optInt("nightStartMinute", 0).coerceIn(0, 59),
@@ -989,10 +1149,76 @@ class PairingStore(context: Context) {
             ControllerSecurityConfig(
                 appLockEnabled = obj.optBoolean("appLockEnabled", false),
                 confirmSensitiveCommands = obj.optBoolean("confirmSensitiveCommands", true),
+                autoPromptBiometric = obj.optBoolean("autoPromptBiometric", true),
                 passcodeHash = obj.optString("passcodeHash", ""),
                 passcodeSalt = obj.optString("passcodeSalt", "")
             )
         }.getOrDefault(ControllerSecurityConfig())
+    }
+
+    private fun readAlertPreferencesLocked(): AlertPreferences {
+        val raw = prefs.getString(KEY_ALERT_PREFS_JSON, null).orEmpty()
+        if (raw.isBlank()) return AlertPreferences()
+        return runCatching {
+            val obj = JSONObject(raw)
+            AlertPreferences(
+                quietHoursEnabled = obj.optBoolean("quietHoursEnabled", false),
+                quietStartHour = obj.optInt("quietStartHour", 23).coerceIn(0, 23),
+                quietStartMinute = obj.optInt("quietStartMinute", 0).coerceIn(0, 59),
+                quietEndHour = obj.optInt("quietEndHour", 7).coerceIn(0, 23),
+                quietEndMinute = obj.optInt("quietEndMinute", 0).coerceIn(0, 59),
+                vibrateOnCritical = obj.optBoolean("vibrateOnCritical", true),
+                soundOnWarning = obj.optBoolean("soundOnWarning", true),
+                vibrateOnWarning = obj.optBoolean("vibrateOnWarning", true),
+                soundOnInfo = obj.optBoolean("soundOnInfo", false),
+                suppressInfoInQuietHours = obj.optBoolean("suppressInfoInQuietHours", true)
+            )
+        }.getOrDefault(AlertPreferences())
+    }
+
+    private fun readGeofenceZonesLocked(): List<GeofenceZone> {
+        val raw = prefs.getString(KEY_GEOFENCE_ZONES_JSON, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until minOf(arr.length(), 8)) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val lat = obj.optDouble("lat", Double.NaN)
+                    val lon = obj.optDouble("lon", Double.NaN)
+                    val name = obj.optString("name", "").trim().take(28)
+                    if (name.isBlank() || !lat.isFinite() || !lon.isFinite() || (lat == 0.0 && lon == 0.0)) continue
+                    add(
+                        GeofenceZone(
+                            id = obj.optString("id", "zone_$i").take(40),
+                            name = name,
+                            centerLat = lat.coerceIn(-90.0, 90.0),
+                            centerLon = lon.coerceIn(-180.0, 180.0),
+                            radiusMeters = obj.optInt("radius", 350).coerceIn(50, 50_000),
+                            enabled = obj.optBoolean("enabled", true),
+                            alertOnEnter = obj.optBoolean("enter", true),
+                            alertOnExit = obj.optBoolean("exit", true)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun readAudioLoopConfigLocked(): AudioLoopConfig {
+        val raw = prefs.getString(KEY_AUDIO_LOOP_CONFIG_JSON, null).orEmpty()
+        if (raw.isBlank()) return AudioLoopConfig()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val ret = if (obj.optInt("retentionHours", 24) >= 168) 168 else 24
+            val seg = if (obj.optInt("segmentSeconds", 30) >= 60) 60 else 30
+            AudioLoopConfig(
+                retentionHours = ret,
+                segmentSeconds = seg,
+                maxClips = obj.optInt("maxClips", if (ret >= 168) 200 else 120).coerceIn(10, 300),
+                source = AudioLoopSource.fromRaw(obj.optString("source"))
+            )
+        }.getOrDefault(AudioLoopConfig())
     }
 
     private fun readSavedTargetsLocked(): List<SavedTargetDevice> {
@@ -1180,6 +1406,13 @@ class PairingStore(context: Context) {
         private const val KEY_GUEST_ACCESS_JSON = "guest_access_json"
         private const val KEY_TARGET_SHARED_TREE_URI = "target_shared_tree_uri"
         private const val KEY_LOCATION_TRAIL_MINUTES = "location_trail_minutes"
+        private const val KEY_RETENTION_CONFIG_JSON = "retention_config_json"
+        private const val KEY_AUTO_QUEUE_OFFLINE = "auto_queue_when_offline"
+        private const val KEY_QUEUED_COMMANDS_JSON = "queued_commands_json"
+        private const val KEY_ALERT_PREFS_JSON = "alert_preferences_json"
+        private const val KEY_GEOFENCE_ZONES_JSON = "geofence_zones_json"
+        private const val KEY_AUDIO_LOOP_CONFIG_JSON = "audio_loop_config_json"
+        private const val KEY_AUDIO_LOOP_CONFIG_JSON = "audio_loop_config_json"
 
         fun sanitizeDeviceId(raw: String): String {
             return raw.trim()

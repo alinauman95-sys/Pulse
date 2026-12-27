@@ -297,6 +297,79 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AudioLoopClip": {
+      "title": "AudioLoopClip",
+      "description": "Compressed IMA-ADPCM live audio loop segment synced to the authenticated Google account with automatic 24h or 7d expiry.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this synced audio clip."
+        },
+        "deviceLabel": {
+          "type": "string",
+          "description": "Human-readable source device name (1-64 chars)."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["LIVE_STREAM", "MIC_LOOP"],
+          "description": "Whether captured from incoming live stream audio or local microphone loop."
+        },
+        "codec": {
+          "type": "string",
+          "enum": ["IMA_ADPCM_8K"],
+          "description": "Audio compression codec identifier."
+        },
+        "sampleRateHz": {
+          "type": "integer",
+          "description": "Audio sample rate in Hz (8000-16000)."
+        },
+        "durationSec": {
+          "type": "integer",
+          "description": "Clip duration in seconds (1-120)."
+        },
+        "byteSize": {
+          "type": "integer",
+          "description": "Raw compressed audio byte size (16-500000)."
+        },
+        "retentionHours": {
+          "type": "integer",
+          "enum": [24, 168],
+          "description": "Auto-delete loop retention window in hours (24h or 7d)."
+        },
+        "audioBase64": {
+          "type": "string",
+          "description": "Base64-encoded compressed IMA-ADPCM audio payload (16-700000 chars)."
+        },
+        "recordedAtMs": {
+          "type": "integer",
+          "description": "Client recording start epoch timestamp in milliseconds."
+        },
+        "expiresAtMs": {
+          "type": "integer",
+          "description": "Epoch timestamp in milliseconds when the clip auto-deletes."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "deviceLabel",
+        "source",
+        "codec",
+        "sampleRateHz",
+        "durationSec",
+        "byteSize",
+        "retentionHours",
+        "audioBase64",
+        "recordedAtMs",
+        "expiresAtMs",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -315,6 +388,10 @@
     "/users/{userId}/vault/{vaultId}": {
       "schema": { "$ref": "#/entities/VaultSnapshot" },
       "description": "User-owned AES-256-GCM encrypted vault snapshots for multi-device macro & pairing sync."
+    },
+    "/users/{userId}/audioLoops/{clipId}": {
+      "schema": { "$ref": "#/entities/AudioLoopClip" },
+      "description": "User-owned compressed rolling audio loop clips synced across devices with 24h/7d auto-delete."
     }
   }
 }

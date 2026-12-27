@@ -95,7 +95,7 @@
             android:textSize="11sp" />
 
         <Button
-            android:id="@+id/widget_btn_lock"
+            android:id="@+id/widget_btn_guard"
             style="?android:attr/buttonBarButtonStyle"
             android:layout_width="0dp"
             android:layout_height="48dp"
@@ -103,7 +103,7 @@
             android:layout_weight="1"
             android:backgroundTint="#1E293B"
             android:paddingHorizontal="4dp"
-            android:text="Lock"
+            android:text="Guard"
             android:textAllCaps="false"
             android:textColor="#C4B5FD"
             android:textSize="11sp" />

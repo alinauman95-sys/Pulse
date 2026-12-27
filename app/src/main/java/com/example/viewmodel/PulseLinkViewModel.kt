@@ -23,15 +23,25 @@ import com.example.MainActivity
 import com.example.R
 import com.example.data.AuditLogExporter
 import com.example.data.BackupCrypto
+import com.example.data.AudioLoopClipDocument
+import com.example.data.CloudAudioLoopRepository
+import com.example.data.AudioLoopClipDocument
+import com.example.data.CloudAudioLoopRepository
 import com.example.data.CloudAuthManager
 import com.example.data.CloudUserProfile
 import com.example.data.CloudVaultRepository
+import com.example.data.IncidentReportExporter
 import com.example.data.PairingStore
 import com.example.data.VaultSnapshotDocument
+import com.example.model.AlertPreferences
+import com.example.model.AlertTier
+import com.example.model.AudioLoopConfig
+import com.example.model.AudioLoopSource
 import com.example.model.AutomationThenAction
 import com.example.model.AutomationTrigger
 import com.example.model.BackupImportSummary
 import com.example.model.CameraLensOption
+import com.example.model.ClipboardHistoryItem
 import com.example.model.CommandRecord
 import com.example.model.CommandStatus
 import com.example.model.ConnectionEventRecord
@@ -44,6 +54,7 @@ import com.example.model.DisplayKioskState
 import com.example.model.DndFilterMode
 import com.example.model.EncryptedDropEntry
 import com.example.model.GeofenceConfig
+import com.example.model.GeofenceZone
 import com.example.model.GuardSensitivity
 import com.example.model.GuestAccessConfig
 import com.example.model.IncidentClip
@@ -57,7 +68,9 @@ import com.example.model.MqttConnectionPhase
 import com.example.model.MqttLinkStatus
 import com.example.model.MultiTargetStatus
 import com.example.model.NetworkTransport
+import com.example.model.DiagnosticCheckItem
 import com.example.model.PersistentStoreSnapshot
+import com.example.model.QueuedCommand
 import com.example.model.RemoteAction
 import com.example.model.RemoteAppInfo
 import com.example.model.RemoteCapturedPhoto
@@ -68,6 +81,7 @@ import com.example.model.RemoteScreenFrame
 import com.example.model.RemoteScreenStatus
 import com.example.model.RemoteStreamStatus
 import com.example.model.RemoteVideoFrame
+import com.example.model.RetentionConfig
 import com.example.model.RingerModeOption
 import com.example.model.SmartAutomationRule
 import com.example.model.StreamAudioState
@@ -75,15 +89,27 @@ import com.example.model.StreamAutoStopOption
 import com.example.model.StreamQuality
 import com.example.model.StreamVideoState
 import com.example.model.TargetAutomationRules
+import com.example.model.TargetPermissionSnapshot
 import com.example.model.TargetTelemetrySnapshot
 import com.example.model.TelemetryAlertConfig
 import com.example.model.TelemetrySample
+import com.example.model.UptimeDigestSummary
+import com.example.mqtt.AlertPolicyEvaluator
+import com.example.mqtt.ClipboardHistoryManager
 import com.example.mqtt.CryptoAuth
+import com.example.mqtt.GeofenceZoneEvaluator
 import com.example.mqtt.MqttTopicSubscription
 import com.example.mqtt.MqttWebSocketClient
+import com.example.mqtt.NetworkAlertEvaluator
+import com.example.mqtt.PermissionHealthEvaluator
 import com.example.mqtt.PulseTopics
+import com.example.mqtt.UptimeDigestCalculator
+import com.example.system.AudioClipRecorder
+import com.example.system.AudioLoopRuntimeState
+import com.example.system.CloudAudioLoopController
 import com.example.system.ControllerAudioPlayer
 import com.example.system.ControllerIntercomStreamer
+import com.example.system.DiagnosticsInspector
 import com.example.system.LanFileTransferManager
 import com.example.system.PulseControlWidgetProvider
 import com.example.system.RemoteTargetService
@@ -171,7 +197,20 @@ data class ControllerLiveState(
     val remoteFilesFolder: String = "App Drops & Clips",
     val remoteFiles: List<RemoteFileItem> = emptyList(),
     val lanEndpoint: LanEndpointInfo? = null,
-    val fileTransferStatus: String = ""
+    val fileTransferStatus: String = "",
+    val audioLevel: Float = 0f,
+    val intercomLevel: Float = 0f,
+    val isRecordingAudioClip: Boolean = false,
+    val recordingDurationSec: Int = 0,
+    val adaptiveStreamEnabled: Boolean = false,
+    val diagnosticChecks: List<DiagnosticCheckItem> = emptyList(),
+    val soundGuardArmed: Boolean = false,
+    val soundGuardStatusMessage: String = "Sound Guard standby",
+    val permissionSnapshot: TargetPermissionSnapshot? = null,
+    val revokedPermissionsAlert: List<String> = emptyList(),
+    val clipboardHistory: List<ClipboardHistoryItem> = emptyList(),
+    val geofenceZoneStates: Map<String, Boolean> = emptyMap(),
+    val uptimeDigest: UptimeDigestSummary = UptimeDigestSummary()
 )
 
 class PulseLinkViewModel(
@@ -184,8 +223,33 @@ class PulseLinkViewModel(
     val targetServiceRuntime: StateFlow<TargetServiceRuntimeState> = RemoteTargetService.runtimeState
 
     private val controllerMqtt = MqttWebSocketClient()
-    private val audioPlayer = ControllerAudioPlayer()
-    private val intercomStreamer = ControllerIntercomStreamer(appContext) { seq, rateHz, b64Ulaw ->
+    private val audioClipRecorder = AudioClipRecorder()
+    private var recordingTickerJob: Job? = null
+    private var lastAudioLevelEmitMs = 0L
+    private var lastIntercomLevelEmitMs = 0L
+    private val audioPlayer = ControllerAudioPlayer(
+        onAudioLevel = { level ->
+            val now = System.currentTimeMillis()
+            if (level == 0f || now - lastAudioLevelEmitMs >= 90L) {
+                lastAudioLevelEmitMs = now
+                _controllerLive.value = _controllerLive.value.copy(audioLevel = level)
+            }
+        },
+        onPcmChunk = { samples, length, rateHz ->
+            audioClipRecorder.appendPcm16(samples, length, rateHz)
+            audioLoopController.appendStreamPcm(samples, length, rateHz)
+        }
+    )
+    private val intercomStreamer = ControllerIntercomStreamer(
+        context = appContext,
+        onMicLevel = { level ->
+            val now = System.currentTimeMillis()
+            if (level == 0f || now - lastIntercomLevelEmitMs >= 90L) {
+                lastIntercomLevelEmitMs = now
+                _controllerLive.value = _controllerLive.value.copy(intercomLevel = level)
+            }
+        }
+    ) { seq, rateHz, b64Ulaw ->
         val target = store.currentSnapshot().activeTarget ?: return@ControllerIntercomStreamer
         val json = PulseTopics.buildSignedIntercomChunkJson(
             chunkId = "ic_${seq}_${System.currentTimeMillis()}",
@@ -221,6 +285,20 @@ class PulseLinkViewModel(
     private val cloudVaultRepo = CloudVaultRepository(appContext)
     private var cloudVaultJob: Job? = null
 
+    private val cloudAudioLoopRepo = CloudAudioLoopRepository(appContext)
+    private var cloudAudioLoopJob: Job? = null
+
+    private val _cloudAudioLoopClips = MutableStateFlow<List<AudioLoopClipDocument>>(emptyList())
+    val cloudAudioLoopClips: StateFlow<List<AudioLoopClipDocument>> = _cloudAudioLoopClips.asStateFlow()
+
+    private val audioLoopController = CloudAudioLoopController(
+        context = appContext,
+        scope = viewModelScope
+    ) { segment ->
+        handleAudioLoopSegmentReady(segment.adpcmBytes, segment.sampleRateHz, segment.durationSec, segment.recordedAtMs, segment.source)
+    }
+    val audioLoopRuntime: StateFlow<AudioLoopRuntimeState> = audioLoopController.state
+
     private val _cloudUser = MutableStateFlow<CloudUserProfile?>(null)
     val cloudUser: StateFlow<CloudUserProfile?> = _cloudUser.asStateFlow()
 
@@ -238,6 +316,9 @@ class PulseLinkViewModel(
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lowBatteryAlertedForTarget: Boolean = false
     private var wasOnlineBeforeDrop: Boolean = false
+    private var lastTargetTransport: NetworkTransport? = null
+    private var lastNetworkAlertAtMs: Long = 0L
+    private var lastWidgetPushAtMs: Long = 0L
     private var fpsWindowStartMs: Long = 0L
     private var fpsFrameCounter: Int = 0
     private var screenFpsWindowStartMs: Long = 0L
@@ -251,6 +332,8 @@ class PulseLinkViewModel(
     private val pendingRttLock = Any()
     private var geofencePollJob: Job? = null
     private var geofenceBreachAlerted: Boolean = false
+    private var lastPermissionSnapshot: TargetPermissionSnapshot? = null
+    private var zoneInsideState: Map<String, Boolean> = emptyMap()
 
     private data class ChunkAssembly(
         val fileName: String,
@@ -292,8 +375,13 @@ class PulseLinkViewModel(
                 _cloudUser.value = user
                 cloudVaultJob?.cancel()
                 cloudVaultJob = null
+                cloudAudioLoopJob?.cancel()
+                cloudAudioLoopJob = null
                 if (user == null) {
                     _cloudVaultMeta.value = null
+                    _cloudAudioLoopClips.value = emptyList()
+                    audioLoopController.stop(emitIdle = true)
+                    audioLoopController.stopPlayback()
                 } else {
                     cloudVaultJob = viewModelScope.launch {
                         cloudVaultRepo.observeDefaultVault(user.uid)
@@ -303,6 +391,29 @@ class PulseLinkViewModel(
                             .collectLatest { meta ->
                                 _cloudVaultMeta.value = meta
                             }
+                    }
+                    cloudAudioLoopJob = viewModelScope.launch {
+                        cloudAudioLoopRepo.observeClips(user.uid)
+                            .catch { err ->
+                                Log.w(TAG, "Cloud Audio Loop listener paused: ${err.message}")
+                            }
+                            .collectLatest { clips ->
+                                _cloudAudioLoopClips.value = clips
+                            }
+                    }
+                    viewModelScope.launch {
+                        val cfg = store.currentSnapshot().audioLoopConfig
+                        val purged = cloudAudioLoopRepo.purgeExpiredAndOverflow(
+                            retentionHours = cfg.retentionHours,
+                            maxClips = cfg.maxClips
+                        ).getOrDefault(0)
+                        if (purged > 0) {
+                            audioLoopController.recordSyncResult(
+                                uploaded = false,
+                                purged = purged,
+                                message = "Auto-deleted $purged expired clip(s)"
+                            )
+                        }
                     }
                 }
             }
@@ -359,6 +470,11 @@ class PulseLinkViewModel(
                         lowBatteryAlertedForTarget = false
                         lastActiveTelemetryAlert = null
                         wasOnlineBeforeDrop = false
+                        lastTargetTransport = null
+                        lastNetworkAlertAtMs = 0L
+                        lastWidgetPushAtMs = 0L
+                        lastPermissionSnapshot = null
+                        zoneInsideState = emptyMap()
                         pendingFileChunks.clear()
                         synchronized(inboundDedupLock) {
                             seenInboundIds.clear()
@@ -514,12 +630,25 @@ class PulseLinkViewModel(
                 )
                 if (online) {
                     wasOnlineBeforeDrop = true
+                    if (store.currentSnapshot().queuedCommands.any { it.targetDeviceId == target.deviceId }) {
+                        flushQueuedCommands(target.deviceId)
+                    }
                 } else if (wasOnlineBeforeDrop && source == "LWT") {
                     wasOnlineBeforeDrop = false
                     postControllerAlert(
                         title = "${target.displayName} went offline",
                         body = "Unexpected disconnection detected via MQTT Last Will."
                     )
+                }
+                if (!online) {
+                    PulseControlWidgetProvider.saveWidgetTelemetry(
+                        context = appContext,
+                        online = false,
+                        batteryPct = curLive.telemetry.batteryPct,
+                        charging = curLive.telemetry.charging,
+                        transportLabel = "Offline"
+                    )
+                    lastWidgetPushAtMs = System.currentTimeMillis()
                 }
                 appendControllerEvent(
                     if (online) ConnectionEventType.TARGET_ONLINE else ConnectionEventType.LWT_OFFLINE,
@@ -596,6 +725,32 @@ class PulseLinkViewModel(
                         body = alertMsg
                     )
                 }
+                val resolvedTargetName = parsed.first?.ifBlank { null } ?: target.displayName
+                val nowMs = System.currentTimeMillis()
+                val netAlert = NetworkAlertEvaluator.evaluate(
+                    targetName = resolvedTargetName,
+                    previous = lastTargetTransport,
+                    current = telemetry.networkTransport,
+                    lastAlertAtMs = lastNetworkAlertAtMs,
+                    nowMs = nowMs
+                )
+                val transportChanged = lastTargetTransport != null && lastTargetTransport != telemetry.networkTransport
+                lastTargetTransport = telemetry.networkTransport
+                if (netAlert != null) {
+                    lastNetworkAlertAtMs = nowMs
+                    postControllerAlert(title = netAlert.title, body = netAlert.body, tier = AlertTier.INFO)
+                    appendControllerEvent(ConnectionEventType.NETWORK_CHANGE, netAlert.body)
+                }
+                if (onlineFromTelemetry && (transportChanged || nowMs - lastWidgetPushAtMs >= 15_000L)) {
+                    lastWidgetPushAtMs = nowMs
+                    PulseControlWidgetProvider.saveWidgetTelemetry(
+                        context = appContext,
+                        online = true,
+                        batteryPct = telemetry.batteryPct,
+                        charging = telemetry.charging,
+                        transportLabel = NetworkAlertEvaluator.transportLabel(telemetry.networkTransport)
+                    )
+                }
                 lastActiveTelemetryAlert = alertMsg
                 _controllerLive.value = curLive.copy(
                     telemetry = telemetry,
@@ -648,13 +803,18 @@ class PulseLinkViewModel(
                     _uiMessages.tryEmit("Secret PIN rotated for ${target.displayName}")
                 }
 
+                val pulledText = if (parsedAction == RemoteAction.CLIPBOARD_PULL && parsedStatus == CommandStatus.ACKED) {
+                    extra.ifBlank { msg }.takeIf { it.isNotBlank() && it != "(Target clipboard is empty)" }
+                } else null
+                val nextClipHistory = if (pulledText != null) {
+                    ClipboardHistoryManager.record(_controllerLive.value.clipboardHistory, pulledText, "Target")
+                } else {
+                    _controllerLive.value.clipboardHistory
+                }
                 _controllerLive.value = _controllerLive.value.copy(
                     lastRttMs = rttMs ?: _controllerLive.value.lastRttMs,
-                    pulledClipboard = if (parsedAction == RemoteAction.CLIPBOARD_PULL && parsedStatus == CommandStatus.ACKED) {
-                        extra.ifBlank { msg }
-                    } else {
-                        _controllerLive.value.pulledClipboard
-                    },
+                    pulledClipboard = pulledText ?: _controllerLive.value.pulledClipboard,
+                    clipboardHistory = nextClipHistory,
                     shellOutput = if (parsedAction == RemoteAction.SHELL_EXEC && extra.isNotBlank()) {
                         extra
                     } else {
@@ -836,19 +996,58 @@ class PulseLinkViewModel(
                             guardStatusMessage = parsedMedia.message
                         )
                     }
+                    is PulseTopics.ParsedMedia.SoundAlert -> {
+                        _controllerLive.value = _controllerLive.value.copy(
+                            soundGuardArmed = true,
+                            soundGuardStatusMessage = "Spike alert (~${parsedMedia.dbLevel} dB)"
+                        )
+                        appendControllerEvent(
+                            ConnectionEventType.SOUND_ALERT,
+                            "Loud sound on ${target.displayName} (~${parsedMedia.dbLevel} dB ≥ ${parsedMedia.thresholdDb} dB)"
+                        )
+                        postControllerAlert(
+                            title = "Sound Alert on ${target.displayName}",
+                            body = "Ambient spike detected (~${parsedMedia.dbLevel} dB).",
+                            tier = AlertTier.WARNING
+                        )
+                    }
+                    is PulseTopics.ParsedMedia.PermissionStatus -> {
+                        val incoming = parsedMedia.snapshot
+                        val revoked = PermissionHealthEvaluator.listRevoked(lastPermissionSnapshot, incoming)
+                        lastPermissionSnapshot = incoming
+                        val missingAll = PermissionHealthEvaluator.listMissing(incoming)
+                        _controllerLive.value = _controllerLive.value.copy(
+                            permissionSnapshot = incoming,
+                            revokedPermissionsAlert = missingAll
+                        )
+                        if (revoked.isNotEmpty()) {
+                            val summary = revoked.joinToString(", ")
+                            appendControllerEvent(
+                                ConnectionEventType.PERMISSION_REVOKED,
+                                "${target.displayName} lost permission(s): $summary"
+                            )
+                            postControllerAlert(
+                                title = "Permission Revoked: ${target.displayName}",
+                                body = "Re-enable on Target: $summary",
+                                tier = AlertTier.WARNING
+                            )
+                        }
+                    }
                     is PulseTopics.ParsedMedia.IntruderAlert -> {
                         val alert = parsedMedia.alert
+                        val isSos = alert.reason.contains("SOS", ignoreCase = true)
                         _controllerLive.value = _controllerLive.value.copy(
                             latestIntruderAlert = alert,
                             intruderStatusMessage = alert.message
                         )
                         appendControllerEvent(
-                            ConnectionEventType.INTRUDER_ALERT,
+                            if (isSos) ConnectionEventType.SOS_TRIGGERED else ConnectionEventType.INTRUDER_ALERT,
                             "${target.displayName}: ${alert.message}"
                         )
                         postControllerAlert(
-                            title = "Anti-Theft Alert: ${target.displayName}",
-                            body = alert.message
+                            title = if (isSos) "SOS EMERGENCY: ${target.displayName}" else "Anti-Theft Alert: ${target.displayName}",
+                            body = alert.message,
+                            tier = AlertTier.CRITICAL
                         )
                     }
                     is PulseTopics.ParsedMedia.IntruderStatus -> {
@@ -1034,6 +1233,28 @@ class PulseLinkViewModel(
         val target = storeSnapshot.value.activeTarget
         if (target == null) {
             _uiMessages.tryEmit("Pair a Target phone first")
+            return
+        }
+        val queueableWhenOffline = action !in setOf(
+            RemoteAction.STREAM_START,
+            RemoteAction.STREAM_STOP,
+            RemoteAction.SCREEN_START,
+            RemoteAction.SCREEN_STOP,
+            RemoteAction.CAMERA_SNAP,
+            RemoteAction.PING,
+            RemoteAction.STREAM_ZOOM,
+            RemoteAction.STREAM_NC
+        )
+        val snap = store.currentSnapshot()
+        if (!_controllerLive.value.targetOnline && snap.autoQueueWhenOffline && queueableWhenOffline) {
+            val queued = QueuedCommand(
+                id = "q_${UUID.randomUUID().toString().take(8)}",
+                targetDeviceId = target.deviceId,
+                action = action,
+                payload = payload
+            )
+            store.saveQueuedCommands(listOf(queued) + snap.queuedCommands)
+            _uiMessages.tryEmit("Target offline — queued ${action.title} (30m expiry)")
             return
         }
         if (action == RemoteAction.CAMERA_SNAP) {
@@ -1524,6 +1745,146 @@ class PulseLinkViewModel(
         _uiMessages.tryEmit(msg)
     }
 
+    fun setIntercomHeld(held: Boolean) {
+        val cur = _controllerLive.value
+        if (held) {
+            if (!cur.intercomActive) {
+                if (storeSnapshot.value.activeTarget == null) {
+                    _uiMessages.tryEmit("Pair a Target phone first")
+                    return
+                }
+                val (ok, msg) = intercomStreamer.start(noiseCancellation = cur.noiseCancellationEnabled)
+                _controllerLive.value = _controllerLive.value.copy(intercomActive = ok)
+                if (!ok) _uiMessages.tryEmit(msg)
+            }
+        } else if (cur.intercomActive) {
+            intercomStreamer.stop()
+            _controllerLive.value = _controllerLive.value.copy(intercomActive = false, intercomLevel = 0f)
+        }
+    }
+
+    fun toggleAdaptiveStream() {
+        val next = !_controllerLive.value.adaptiveStreamEnabled
+        _controllerLive.value = _controllerLive.value.copy(adaptiveStreamEnabled = next)
+        _uiMessages.tryEmit(if (next) "Adaptive FPS enabled" else "Manual stream pacing")
+    }
+
+    fun toggleRecordAudioClip() {
+        if (audioClipRecorder.isRecording) {
+            recordingTickerJob?.cancel()
+            recordingTickerJob = null
+            val res = audioClipRecorder.stopAndSave(appContext)
+            _controllerLive.value = _controllerLive.value.copy(
+                isRecordingAudioClip = false,
+                recordingDurationSec = 0
+            )
+            res.fold(
+                onSuccess = { msg -> _uiMessages.tryEmit(msg) },
+                onFailure = { err -> _uiMessages.tryEmit(err.localizedMessage ?: "Audio clip save failed") }
+            )
+            return
+        }
+        val cur = _controllerLive.value
+        if (cur.streamMuted) {
+            _uiMessages.tryEmit("Unmute live stream audio before recording")
+            return
+        }
+        audioClipRecorder.start(cur.selectedStreamQuality.audioSampleRateHz)
+        _controllerLive.value = cur.copy(isRecordingAudioClip = true, recordingDurationSec = 0)
+        recordingTickerJob?.cancel()
+        recordingTickerJob = viewModelScope.launch {
+            while (isActive && audioClipRecorder.isRecording) {
+                delay(1000L)
+                _controllerLive.value = _controllerLive.value.copy(
+                    recordingDurationSec = audioClipRecorder.durationSeconds
+                )
+            }
+        }
+        _uiMessages.tryEmit("Recording live audio clip...")
+    }
+
+    fun setAutoQueueWhenOffline(enabled: Boolean) {
+        store.setAutoQueueWhenOffline(enabled)
+        _uiMessages.tryEmit(if (enabled) "Offline command queue enabled" else "Offline command queue paused")
+    }
+
+    fun removeQueuedCommand(cmdId: String) {
+        val updated = store.currentSnapshot().queuedCommands.filterNot { it.id == cmdId }
+        store.saveQueuedCommands(updated)
+    }
+
+    fun clearQueuedCommands() {
+        store.saveQueuedCommands(emptyList())
+        _uiMessages.tryEmit("Cleared offline command queue")
+    }
+
+    fun flushQueuedCommands(targetDeviceId: String? = store.currentSnapshot().activeTarget?.deviceId) {
+        val snap = store.currentSnapshot()
+        if (targetDeviceId.isNullOrBlank()) return
+        val now = System.currentTimeMillis()
+        val (toSend, remaining) = snap.queuedCommands
+            .filterNot { it.isExpired(now) }
+            .partition { it.targetDeviceId == targetDeviceId }
+        if (toSend.isEmpty()) {
+            store.saveQueuedCommands(remaining)
+            return
+        }
+        store.saveQueuedCommands(remaining)
+        val target = snap.savedTargets.firstOrNull { it.deviceId == targetDeviceId } ?: return
+        toSend.reversed().forEach { cmd ->
+            val json = PulseTopics.buildSignedCommandJson(
+                commandId = "cmd-${UUID.randomUUID().toString().take(8)}",
+                action = cmd.action,
+                payload = cmd.payload,
+                secretPin = target.secretPin
+            )
+            controllerMqtt.publish(PulseTopics.command(target.deviceId), json, qos = 1, retain = false)
+        }
+        _uiMessages.tryEmit("Sent ${toSend.size} queued command(s) to ${target.displayName}")
+    }
+
+    fun updateRetentionConfig(config: RetentionConfig) {
+        store.updateRetentionConfig(config)
+        pruneExpiredData(config, emitToast = false)
+    }
+
+    fun runRetentionCleanupNow() {
+        pruneExpiredData(store.currentSnapshot().retentionConfig, emitToast = true)
+    }
+
+    private fun pruneExpiredData(config: RetentionConfig, emitToast: Boolean) {
+        val now = System.currentTimeMillis()
+        val curLive = _controllerLive.value
+        val keptClips = curLive.incidentClips.filterNot { config.isExpired(it.capturedAtMs, config.clipsDays, now) }
+        val keptTrail = curLive.locationTrail.filterNot { config.isExpired(it.capturedAtMs, config.trailDays, now) }
+        val keptEvents = _controllerEvents.value.filterNot { config.isExpired(it.timestampMs, config.timelineDays, now) }
+        val removed = (curLive.incidentClips.size - keptClips.size) +
+            (curLive.locationTrail.size - keptTrail.size) +
+            (_controllerEvents.value.size - keptEvents.size)
+        if (removed > 0) {
+            _controllerLive.value = curLive.copy(
+                incidentClips = keptClips,
+                locationTrail = keptTrail
+            )
+            _controllerEvents.value = keptEvents
+        }
+        if (emitToast) {
+            _uiMessages.tryEmit(
+                if (removed == 0) "Everything is within retention rules"
+                else "Cleaned $removed expired item(s)"
+            )
+        }
+    }
+
+    fun runDiagnostics() {
+        val checks = DiagnosticsInspector.runChecks(
+            context = appContext,
+            mqttStatus = controllerMqttStatus.value,
+            lastRttMs = _controllerLive.value.lastRttMs
+        )
+        _controllerLive.value = _controllerLive.value.copy(diagnosticChecks = checks)
+    }
+
     fun toggleGuardMode() {
         val cur = _controllerLive.value
         val nextArmed = !cur.guardArmed
@@ -1669,6 +2030,29 @@ class PulseLinkViewModel(
             )
         } else if (!breached) {
             geofenceBreachAlerted = false
+        }
+
+        // Evaluate multi-zone named geofences
+        val zones = storeSnapshot.value.geofenceZones
+        if (zones.isNotEmpty()) {
+            val (nextMap, zoneEvents) = GeofenceZoneEvaluator.evaluate(
+                zones = zones,
+                previousInsideByZoneId = zoneInsideState,
+                lat = fix.latitude,
+                lon = fix.longitude
+            )
+            zoneInsideState = nextMap
+            _controllerLive.value = _controllerLive.value.copy(geofenceZoneStates = nextMap)
+            zoneEvents.forEach { evt ->
+                val verb = if (evt.transition == GeofenceZoneEvaluator.Transition.ENTERED) "entered" else "exited"
+                val detail = "$targetName $verb ${evt.zone.name} (${evt.distanceMeters.roundToInt()}m)"
+                appendControllerEvent(ConnectionEventType.GEOFENCE_ALERT, detail)
+                postControllerAlert(
+                    title = "Zone ${evt.transition.name.lowercase().replaceFirstChar { it.uppercase() }}: ${evt.zone.name}",
+                    body = detail,
+                    tier = AlertTier.WARNING
+                )
+            }
         }
     }
 
@@ -2194,6 +2578,31 @@ class PulseLinkViewModel(
         }
     }
 
+    fun exportIncidentReportZip(clip: IncidentClip?): Result<Uri> {
+        val snap = storeSnapshot.value
+        val events = if (snap.role == DeviceRole.TARGET) targetServiceRuntime.value.recentEvents else _controllerEvents.value
+        val cmds = if (snap.role == DeviceRole.TARGET) targetServiceRuntime.value.recentCommands else _controllerCommands.value
+        val activeUrl = if (snap.role == DeviceRole.TARGET) {
+            targetServiceRuntime.value.mqttStatus.activeBrokerUrl
+        } else {
+            controllerMqttStatus.value.activeBrokerUrl
+        }
+        val live = _controllerLive.value
+        val selectedClip = clip ?: live.incidentClips.firstOrNull()
+        return IncidentReportExporter.exportToShareUri(
+            context = appContext,
+            clip = selectedClip,
+            trail = live.locationTrail,
+            snapshot = snap,
+            events = events,
+            commands = cmds,
+            telemetryHistory = if (snap.role == DeviceRole.CONTROLLER) live.telemetryHistory else emptyList(),
+            activeBrokerUrl = activeUrl
+        ).onFailure { err ->
+            _uiMessages.tryEmit(err.localizedMessage ?: "Incident ZIP export failed")
+        }
+    }
+
     private fun handleIncomingFileChunk(
         chunk: PulseTopics.ParsedMedia.FileChunk,
         secretPin: String,
@@ -2388,6 +2797,256 @@ class PulseLinkViewModel(
         _controllerLive.value = _controllerLive.value.copy(mirroredNotifications = emptyList())
     }
 
+    fun replyToMirroredNotification(item: MirroredNotification, replyText: String) {
+        val clean = replyText.trim().take(500)
+        if (clean.isBlank()) return
+        val payload = JSONObject().apply {
+            put("key", item.key)
+            put("text", clean)
+        }.toString()
+        sendRemoteCommand(RemoteAction.NOTIF_REPLY, payload)
+        _uiMessages.tryEmit("Sending reply to ${item.appName}...")
+    }
+
+    fun triggerMirroredNotificationAction(item: MirroredNotification, actionLabel: String) {
+        val payload = JSONObject().apply {
+            put("key", item.key)
+            put("label", actionLabel.take(24))
+        }.toString()
+        sendRemoteCommand(RemoteAction.NOTIF_ACTION, payload)
+        _uiMessages.tryEmit("Triggered '$actionLabel' on ${item.appName}")
+    }
+
+    fun toggleSoundGuard(enabled: Boolean, thresholdDb: Int = 78) {
+        val payload = JSONObject().apply {
+            put("enabled", enabled)
+            put("thresholdDb", thresholdDb.coerceIn(55, 95))
+        }.toString()
+        sendRemoteCommand(RemoteAction.SOUND_GUARD, payload)
+        _controllerLive.value = _controllerLive.value.copy(
+            soundGuardArmed = enabled,
+            soundGuardStatusMessage = if (enabled) "Arming Sound Guard (≥$thresholdDb dB)..." else "Disarming Sound Guard..."
+        )
+    }
+
+    fun pushClipboardWithHistory(text: String) {
+        val clean = text.trim().take(2_000)
+        if (clean.isBlank()) return
+        sendRemoteCommand(RemoteAction.CLIPBOARD_PUSH, clean)
+        _controllerLive.value = _controllerLive.value.copy(
+            clipboardHistory = ClipboardHistoryManager.record(
+                _controllerLive.value.clipboardHistory,
+                clean,
+                "Controller"
+            )
+        )
+    }
+
+    fun updateAlertPreferences(prefs: AlertPreferences) {
+        store.updateAlertPreferences(prefs)
+        _uiMessages.tryEmit(
+            if (prefs.quietHoursEnabled) "Quiet Hours saved (SOS always breaks through)"
+            else "Alert preferences updated"
+        )
+    }
+
+    fun addGeofenceZoneAtCurrentLocation(name: String, radiusMeters: Int) {
+        val cleanName = name.trim().take(28)
+        if (cleanName.isBlank()) {
+            _uiMessages.tryEmit("Enter a zone name (e.g., Home or Office)")
+            return
+        }
+        val fix = _controllerLive.value.lastLocation
+        if (fix == null || (fix.latitude == 0.0 && fix.longitude == 0.0)) {
+            _uiMessages.tryEmit("Tap Locate Target first to capture coordinates")
+            return
+        }
+        val zone = GeofenceZone(
+            id = "gz_${System.currentTimeMillis()}",
+            name = cleanName,
+            centerLat = fix.latitude,
+            centerLon = fix.longitude,
+            radiusMeters = radiusMeters.coerceIn(50, 50_000),
+            enabled = true,
+            alertOnEnter = true,
+            alertOnExit = true
+        )
+        val updated = (storeSnapshot.value.geofenceZones + zone).take(8)
+        store.updateGeofenceZones(updated)
+        _uiMessages.tryEmit("Added zone '$cleanName' (${zone.radiusMeters}m)")
+    }
+
+    fun toggleGeofenceZone(zoneId: String) {
+        val updated = storeSnapshot.value.geofenceZones.map { z ->
+            if (z.id == zoneId) z.copy(enabled = !z.enabled) else z
+        }
+        store.updateGeofenceZones(updated)
+    }
+
+    fun deleteGeofenceZone(zoneId: String) {
+        val updated = storeSnapshot.value.geofenceZones.filterNot { it.id == zoneId }
+        store.updateGeofenceZones(updated)
+        zoneInsideState = zoneInsideState - zoneId
+        _controllerLive.value = _controllerLive.value.copy(geofenceZoneStates = zoneInsideState)
+    }
+
+    fun refreshUptimeDigest() {
+        val snap = storeSnapshot.value
+        val events = if (snap.role == DeviceRole.TARGET) targetServiceRuntime.value.recentEvents else _controllerEvents.value
+        val digest = UptimeDigestCalculator.compute(
+            events = events,
+            telemetry = _controllerLive.value.telemetryHistory
+        )
+        _controllerLive.value = _controllerLive.value.copy(uptimeDigest = digest)
+    }
+
+    fun updateAudioLoopConfig(config: AudioLoopConfig) {
+        val safeRetention = if (config.retentionHours >= 168) 168 else 24
+        val normalized = config.copy(
+            retentionHours = safeRetention,
+            segmentSeconds = if (config.segmentSeconds >= 60) 60 else 30,
+            maxClips = if (safeRetention >= 168) 200 else 120
+        )
+        store.updateAudioLoopConfig(normalized)
+        _uiMessages.tryEmit("Audio loop set to ${if (normalized.retentionHours >= 168) "7 Days" else "24 Hours"} • ${normalized.segmentSeconds}s segments")
+    }
+
+    fun toggleCloudAudioLoop() {
+        if (audioLoopRuntime.value.active) {
+            audioLoopController.stop(emitIdle = true)
+            _uiMessages.tryEmit("Cloud audio loop paused")
+            return
+        }
+        val user = _cloudUser.value
+        if (user == null) {
+            _uiMessages.tryEmit("Sign in with your Google/Gmail account first")
+            return
+        }
+        val cfg = store.currentSnapshot().audioLoopConfig
+        val (ok, msg) = audioLoopController.start(cfg.source, cfg.segmentSeconds)
+        if (!ok) {
+            _uiMessages.tryEmit(msg)
+        } else {
+            _uiMessages.tryEmit(msg)
+        }
+    }
+
+    private suspend fun handleAudioLoopSegmentReady(
+        adpcmBytes: ByteArray,
+        sampleRateHz: Int,
+        durationSec: Int,
+        recordedAtMs: Long,
+        source: AudioLoopSource
+    ) {
+        val user = _cloudUser.value
+        if (user == null) {
+            audioLoopController.recordSyncResult(false, 0, "Sign in with Google to upload segment")
+            return
+        }
+        val snap = store.currentSnapshot()
+        val cfg = snap.audioLoopConfig
+        val deviceLabel = if (snap.role == DeviceRole.TARGET) {
+            snap.targetIdentity.displayName
+        } else {
+            snap.activeTarget?.displayName ?: "Controller"
+        }
+        val uploadRes = cloudAudioLoopRepo.uploadSegment(
+            deviceLabel = deviceLabel,
+            source = source.name,
+            encodedAdpcm = adpcmBytes,
+            sampleRateHz = sampleRateHz,
+            durationSec = durationSec,
+            recordedAtMs = recordedAtMs,
+            retentionHours = cfg.retentionHours
+        )
+        uploadRes.fold(
+            onSuccess = {
+                val purged = cloudAudioLoopRepo.purgeExpiredAndOverflow(
+                    retentionHours = cfg.retentionHours,
+                    maxClips = cfg.maxClips
+                ).getOrDefault(0)
+                val suffix = if (purged > 0) " • purged $purged old" else ""
+                val retLabel = if (cfg.retentionHours >= 168) "7d" else "24h"
+                audioLoopController.recordSyncResult(
+                    uploaded = true,
+                    purged = purged,
+                    message = "Synced ${durationSec}s (${adpcmBytes.size / 1024} KB) to ${user.email} • $retLabel loop$suffix"
+                )
+            },
+            onFailure = { err ->
+                audioLoopController.recordSyncResult(
+                    uploaded = false,
+                    purged = 0,
+                    message = err.localizedMessage ?: "Cloud audio sync failed"
+                )
+            }
+        )
+    }
+
+    fun playCloudAudioClip(clip: AudioLoopClipDocument) {
+        if (audioLoopRuntime.value.playingClipId == clip.id) {
+            audioLoopController.stopPlayback()
+            return
+        }
+        audioLoopController.playClip(clip) { err ->
+            _uiMessages.tryEmit(err)
+        }
+    }
+
+    fun saveCloudAudioClip(clip: AudioLoopClipDocument) {
+        viewModelScope.launch {
+            CloudAudioLoopRepository.saveClipToDownloads(appContext, clip).fold(
+                onSuccess = { msg -> _uiMessages.tryEmit(msg) },
+                onFailure = { err -> _uiMessages.tryEmit(err.localizedMessage ?: "Save failed") }
+            )
+        }
+    }
+
+    fun deleteCloudAudioClip(clipId: String) {
+        viewModelScope.launch {
+            if (audioLoopRuntime.value.playingClipId == clipId) {
+                audioLoopController.stopPlayback()
+            }
+            cloudAudioLoopRepo.deleteClip(clipId).fold(
+                onSuccess = { _uiMessages.tryEmit("Deleted cloud clip") },
+                onFailure = { err -> _uiMessages.tryEmit(err.localizedMessage ?: "Delete failed") }
+            )
+        }
+    }
+
+    fun purgeExpiredCloudAudioClips() {
+        val cfg = store.currentSnapshot().audioLoopConfig
+        viewModelScope.launch {
+            cloudAudioLoopRepo.purgeExpiredAndOverflow(
+                retentionHours = cfg.retentionHours,
+                maxClips = cfg.maxClips
+            ).fold(
+                onSuccess = { count ->
+                    audioLoopController.recordSyncResult(
+                        uploaded = false,
+                        purged = count,
+                        message = if (count > 0) "Purged $count expired clip(s)" else "No expired clips yet"
+                    )
+                    _uiMessages.tryEmit(if (count > 0) "Deleted $count expired clip(s)" else "All clips still within retention window")
+                },
+                onFailure = { err -> _uiMessages.tryEmit(err.localizedMessage ?: "Purge failed") }
+            )
+        }
+    }
+
+    fun deleteAllCloudAudioClips() {
+        audioLoopController.stopPlayback()
+        viewModelScope.launch {
+            cloudAudioLoopRepo.deleteAllClips().fold(
+                onSuccess = { count ->
+                    _uiMessages.tryEmit("Cleared $count cloud audio clip(s)")
+                    audioLoopController.recordSyncResult(false, count, "Cleared $count clip(s)")
+                },
+                onFailure = { err -> _uiMessages.tryEmit(err.localizedMessage ?: "Clear failed") }
+            )
+        }
+    }
+
     fun saveCustomMacro(name: String, steps: List<CustomMacroStep>) {
         store.saveCustomMacro(name, steps)
             .onSuccess { macro ->
@@ -2484,20 +3143,68 @@ class PulseLinkViewModel(
         }
     }
 
-    private fun postControllerAlert(title: String, body: String) {
+    private fun postControllerAlert(
+        title: String,
+        body: String,
+        tier: AlertTier = AlertTier.WARNING
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             return
         }
+        val cal = java.util.Calendar.getInstance()
+        val decision = AlertPolicyEvaluator.evaluate(
+            tier = tier,
+            prefs = storeSnapshot.value.alertPreferences,
+            nowHour = cal.get(java.util.Calendar.HOUR_OF_DAY),
+            nowMinute = cal.get(java.util.Calendar.MINUTE)
+        )
+        if (!decision.shouldNotify) return
+
         val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channelId = when (decision.channelKey) {
+            "CRITICAL" -> ALERT_CHANNEL_CRITICAL
+            "QUIET" -> ALERT_CHANNEL_QUIET
+            "INFO" -> ALERT_CHANNEL_INFO
+            else -> ALERT_CHANNEL_ID
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                ALERT_CHANNEL_ID,
-                "PulseLink Smart Alerts",
-                NotificationManager.IMPORTANCE_HIGH
-            )
+            val channel = when (channelId) {
+                ALERT_CHANNEL_CRITICAL -> NotificationChannel(
+                    ALERT_CHANNEL_CRITICAL,
+                    "PulseLink Critical SOS & Anti-Theft",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    enableVibration(decision.vibrate)
+                    vibrationPattern = longArrayOf(0, 350, 150, 350, 150, 500)
+                }
+                ALERT_CHANNEL_QUIET -> NotificationChannel(
+                    ALERT_CHANNEL_QUIET,
+                    "PulseLink Quiet Hours Alerts",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    setSound(null, null)
+                    enableVibration(false)
+                }
+                ALERT_CHANNEL_INFO -> NotificationChannel(
+                    ALERT_CHANNEL_INFO,
+                    "PulseLink Status & Network Info",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    if (decision.silent) setSound(null, null)
+                    enableVibration(false)
+                }
+                else -> NotificationChannel(
+                    ALERT_CHANNEL_ID,
+                    "PulseLink Smart Alerts",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    if (decision.silent) setSound(null, null)
+                    enableVibration(decision.vibrate)
+                }
+            }
             nm.createNotificationChannel(channel)
         }
         val intent = PendingIntent.getActivity(
@@ -2506,10 +3213,17 @@ class PulseLinkViewModel(
             Intent(appContext, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val notification = NotificationCompat.Builder(appContext, ALERT_CHANNEL_ID)
+        val priority = when (tier) {
+            AlertTier.CRITICAL -> NotificationCompat.PRIORITY_MAX
+            AlertTier.WARNING -> if (decision.silent) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH
+            AlertTier.INFO -> NotificationCompat.PRIORITY_DEFAULT
+        }
+        val notification = NotificationCompat.Builder(appContext, channelId)
             .setSmallIcon(R.mipmap.ic_launcher_round)
             .setContentTitle(title)
             .setContentText(body)
+            .setPriority(priority)
+            .setSilent(decision.silent)
             .setAutoCancel(true)
             .setContentIntent(intent)
             .build()
@@ -2644,6 +3358,10 @@ class PulseLinkViewModel(
         super.onCleared()
         geofencePollJob?.cancel()
         cloudVaultJob?.cancel()
+        cloudAudioLoopJob?.cancel()
+        audioLoopController.release()
+        recordingTickerJob?.cancel()
+        audioClipRecorder.cancel()
         intercomStreamer.stop()
         audioPlayer.release()
         controllerMqtt.shutdown()
@@ -2656,6 +3374,9 @@ class PulseLinkViewModel(
     private companion object {
         const val TAG = "PulseLinkVM"
         const val ALERT_CHANNEL_ID = "pulselink_smart_alerts"
+        const val ALERT_CHANNEL_CRITICAL = "pulselink_critical_alerts"
+        const val ALERT_CHANNEL_QUIET = "pulselink_quiet_alerts"
+        const val ALERT_CHANNEL_INFO = "pulselink_info_alerts"
         const val MAX_INBOUND_NONCE_CACHE = 600
         const val MAX_DROP_BYTES = 225_000
         const val MAX_TELEMETRY_HISTORY = 40

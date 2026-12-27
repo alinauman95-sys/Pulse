@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CastConnected
+import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -46,6 +47,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -104,6 +106,7 @@ fun RemoteDisplayCard(
         }
     }
     var touchControlEnabled by remember { mutableStateOf(false) }
+    var showFullScreen by remember { mutableStateOf(false) }
     var lastTapMarker by remember { mutableStateOf<Offset?>(null) }
     var keyboardDraft by remember { mutableStateOf("") }
 
@@ -252,6 +255,19 @@ fun RemoteDisplayCard(
                         Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.size(4.dp))
                         Text("PiP", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                if (isLive && bitmap != null) {
+                    IconButton(
+                        onClick = { showFullScreen = true },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("btn_screen_fullscreen")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Fullscreen,
+                            contentDescription = "Open screen mirror full screen"
+                        )
                     }
                 }
             }
@@ -518,5 +534,15 @@ fun RemoteDisplayCard(
                 }
             }
         }
+    }
+
+    if (showFullScreen) {
+        FullScreenMediaViewer(
+            title = "Remote Display • ${liveState.selectedScreenQuality.label}",
+            bitmap = bitmap,
+            isCameraMode = false,
+            onDismiss = { showFullScreen = false },
+            onStopStream = if (isLive) onStopMirror else null
+        )
     }
 }

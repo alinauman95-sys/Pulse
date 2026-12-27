@@ -271,6 +271,7 @@ class MqttWebSocketClient(
     fun shutdown() {
         disconnectCleanly()
         scope.cancel()
+        runCatching { httpClient.connectionPool.evictAll() }
         httpClient.dispatcher.executorService.shutdown()
     }
 
@@ -443,7 +444,7 @@ class MqttWebSocketClient(
                     t is SSLException -> "TLS / Port blocked"
                     t is SocketTimeoutException -> "Broker timeout"
                     httpCode != null -> "HTTP $httpCode from broker"
-                    !t.message.isNullOrBlank() -> t.message!!.take(38)
+                    !t.message.isNullOrBlank() -> t.message.orEmpty().take(38)
                     else -> "Socket failed"
                 }
                 if (lastFailureReason == null) {
@@ -685,11 +686,9 @@ class MqttWebSocketClient(
     }
 
     private fun nextPacketId(): Int {
-        val next = packetIdGen.getAndIncrement()
-        return if (next > 0xFFFF) {
-            packetIdGen.set(1)
-            1
-        } else next
+        return packetIdGen.updateAndGet { current ->
+            if (current >= 0xFFFF || current < 1) 1 else current + 1
+        }
     }
 
     private fun computeBackoffMs(attempt: Int): Long {
@@ -817,13 +816,18 @@ class MqttWebSocketClient(
 
         fun normalizeBrokerList(primary: String, backups: List<String> = emptyList()): List<String> {
             val out = LinkedHashSet<String>()
-            val p = primary.trim().ifBlank { DEFAULT_BROKER_URL }
-            out.add(p)
+            val cleanPrimary = primary.trim()
+            if (cleanPrimary.startsWith("wss://", ignoreCase = true) && cleanPrimary.none { it.isWhitespace() }) {
+                out.add(cleanPrimary)
+            }
             backups.forEach { b ->
                 val clean = b.trim()
-                if (clean.startsWith("wss://", ignoreCase = true)) {
+                if (clean.startsWith("wss://", ignoreCase = true) && clean.none { it.isWhitespace() }) {
                     out.add(clean)
                 }
+            }
+            if (out.isEmpty()) {
+                out.add(DEFAULT_BROKER_URL)
             }
             return out.toList()
         }

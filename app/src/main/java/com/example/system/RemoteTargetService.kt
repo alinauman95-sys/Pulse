@@ -101,7 +101,9 @@ data class TargetServiceRuntimeState(
     val receivedDrops: List<EncryptedDropEntry> = emptyList(),
     val screenCasting: Boolean = false,
     val lanServerEndpoint: String = "",
-    val locationTrailActive: Boolean = false
+    val locationTrailActive: Boolean = false,
+    val soundGuardArmed: Boolean = false,
+    val soundGuardStatusMessage: String = "Sound Guard standby"
 )
 
 class RemoteTargetService : Service() {
@@ -112,6 +114,8 @@ class RemoteTargetService : Service() {
     private lateinit var lanFileManager: LanFileTransferManager
     private lateinit var liveStreamer: TargetLiveStreamer
     private lateinit var motionGuard: TargetMotionGuard
+    private lateinit var soundGuard: TargetSoundGuard
+    private lateinit var shakeSosDetector: ShakeSosDetector
     private lateinit var intercomPlayer: ControllerAudioPlayer
     private lateinit var executor: TargetCommandExecutor
     private lateinit var mqttClient: MqttWebSocketClient
@@ -153,6 +157,8 @@ class RemoteTargetService : Service() {
     private var lowBatteryPanicDispatched = false
     private var nightScheduleAppliedWindowActive: Boolean? = null
     private var nightScheduleAutoArmedGuard = false
+    private var lastPublishedPermissions: com.example.model.TargetPermissionSnapshot? = null
+    private var lastPermissionPushAtMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -161,6 +167,9 @@ class RemoteTargetService : Service() {
         inspector = TargetDeviceInspector(applicationContext)
         mqttClient = MqttWebSocketClient()
         intercomPlayer = ControllerAudioPlayer()
+        shakeSosDetector = ShakeSosDetector(applicationContext) {
+            triggerEmergencySos("SHAKE_SOS")
+        }
         lanFileManager = LanFileTransferManager(
             context = applicationContext,
             onUploadedViaLan = { name, sizeBytes, savedPath ->
@@ -285,6 +294,31 @@ class RemoteTargetService : Service() {
                 )
             }
         )
+        soundGuard = TargetSoundGuard(
+            context = applicationContext,
+            scope = serviceScope,
+            onSoundSpike = { db ->
+                if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return@TargetSoundGuard
+                val alertJson = PulseTopics.buildSignedSoundAlertJson(
+                    alertId = "snd_${UUID.randomUUID().toString().take(8)}",
+                    dbLevel = db,
+                    thresholdDb = TargetSoundGuard.DEFAULT_THRESHOLD_DB,
+                    secretPin = activeSecretPin
+                )
+                mqttClient.publish(PulseTopics.media(activeDeviceId), alertJson, qos = 1, retain = false)
+                appendEvent(ConnectionEventType.SOUND_ALERT, "Loud ambient sound detected (~$db dB)")
+                _runtimeState.value = _runtimeState.value.copy(
+                    soundGuardStatusMessage = "Spike alert (~$db dB)",
+                    lastCommandFeedback = "Sound Guard alert: ~$db dB"
+                )
+            },
+            onStatusChanged = { armed, message ->
+                _runtimeState.value = _runtimeState.value.copy(
+                    soundGuardArmed = armed,
+                    soundGuardStatusMessage = message
+                )
+            }
+        )
         PulseNotificationListenerService.setNotificationCallback { captured ->
             if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return@setNotificationCallback
             val snap = store.currentSnapshot()
@@ -302,7 +336,9 @@ class RemoteTargetService : Service() {
                 title = captured.title,
                 text = captured.text,
                 postedAtMs = captured.postedAtMs,
-                secretPin = activeSecretPin
+                secretPin = activeSecretPin,
+                canReply = captured.canReply,
+                quickActions = captured.quickActions
             )
             mqttClient.publish(PulseTopics.media(activeDeviceId), payload, qos = 1, retain = false)
         }
@@ -457,6 +493,14 @@ class RemoteTargetService : Service() {
                 return true to "Synced ${rules.size} smart automation rule(s)"
             }
         }
+        val soundGuardController = object : SoundGuardController {
+            override fun isArmed(): Boolean = soundGuard.isArmed
+            override fun startGuard(thresholdDb: Int): Pair<Boolean, String> = soundGuard.start(thresholdDb)
+            override fun stopGuard(reason: String): Pair<Boolean, String> {
+                soundGuard.stop(reason)
+                return true to reason
+            }
+        }
         executor = TargetCommandExecutor(
             context = applicationContext,
             inspector = inspector,
@@ -466,7 +510,8 @@ class RemoteTargetService : Service() {
             screenCastController = screenCastController,
             smartRulesController = smartRulesController,
             lanFileManager = lanFileManager,
-            sharedFolderUriProvider = { store.currentSnapshot().targetSharedFolderUri }
+            sharedFolderUriProvider = { store.currentSnapshot().targetSharedFolderUri },
+            soundGuardController = soundGuardController
         )
         createSilentNotificationChannel()
     }
@@ -491,6 +536,7 @@ class RemoteTargetService : Service() {
                 serviceScope.launch {
                     initializeTargetMqtt(fromBoot)
                     refreshSmartPowerReceiver()
+                    shakeSosDetector.setEnabled(store.currentSnapshot().targetAutomationRules.shakeSosEnabled)
                 }
             }
             ACTION_FORCE_RECONNECT -> {
@@ -710,6 +756,7 @@ class RemoteTargetService : Service() {
             }
         }
         if (!isFresh) return
+        liveStreamer.duckMicBriefly(1800L)
         intercomPlayer.enqueueUlawChunk(chunk.sampleRateHz, chunk.ulawBytes)
     }
 
@@ -1027,6 +1074,53 @@ class RemoteTargetService : Service() {
         }
     }
 
+    private fun triggerEmergencySos(reason: String) {
+        if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return
+        val now = System.currentTimeMillis()
+        if (reason != "MANUAL_SOS" && now - lastIntruderAlertMs < 20_000L) return
+        lastIntruderAlertMs = now
+
+        serviceScope.launch {
+            val locRes = runCatching { executor.execute(RemoteAction.LOCATE_PING, null, activeSecretPin) }.getOrNull()
+            locRes?.mediaLocationFix?.let { fix ->
+                val locJson = PulseTopics.buildSignedLocationMediaJson(
+                    commandId = "sos_${System.currentTimeMillis()}",
+                    location = fix,
+                    secretPin = activeSecretPin,
+                    guestPin = activeGuestPinOrNull()
+                )
+                mqttClient.publish(PulseTopics.media(activeDeviceId), locJson, qos = 1, retain = false)
+            }
+            val snapB64 = if (!liveStreamer.isStreaming && !motionGuard.isArmed) {
+                executor.captureFrontSnapBase64()
+            } else null
+
+            val label = if (reason == "SHAKE_SOS") {
+                "Emergency SOS triggered by 3x shake!"
+            } else {
+                "Manual Emergency SOS triggered on Target!"
+            }
+            val detail = buildString {
+                append(label)
+                locRes?.mediaLocationFix?.let { fix ->
+                    append(" Fix: ${String.format(java.util.Locale.US, "%.5f, %.5f", fix.latitude, fix.longitude)}")
+                }
+            }
+            val alertJson = PulseTopics.buildSignedIntruderAlertJson(
+                alertId = "sos_${UUID.randomUUID().toString().take(8)}",
+                reason = reason,
+                message = detail,
+                base64Jpeg = snapB64,
+                secretPin = activeSecretPin
+            )
+            mqttClient.publish(PulseTopics.media(activeDeviceId), alertJson, qos = 1, retain = false)
+            appendEvent(ConnectionEventType.SOS_TRIGGERED, detail)
+            _runtimeState.value = _runtimeState.value.copy(
+                lastCommandFeedback = "SOS Alert sent ($reason)"
+            )
+        }
+    }
+
     private fun publishIntruderStatus(config: IntruderWatchConfig, message: String) {
         _runtimeState.value = _runtimeState.value.copy(
             intruderWatchArmed = config.armed,
@@ -1162,7 +1256,13 @@ class RemoteTargetService : Service() {
         _runtimeState.value = _runtimeState.value.copy(locationTrailActive = true)
         locationTrailJob = serviceScope.launch {
             while (isActive && activeTrailMinutes > 0) {
-                delay(activeTrailMinutes.toLong() * 60_000L)
+                val rules = store.currentSnapshot().targetAutomationRules
+                val latestBatt = inspector.captureTelemetry(torchOn = false, ringing = false)
+                val throttleActive = rules.lowBatteryThrottleEnabled &&
+                    !latestBatt.charging &&
+                    latestBatt.batteryPct in 1..20
+                val effectiveMinutes = if (throttleActive) maxOf(activeTrailMinutes, 15) else activeTrailMinutes
+                delay(effectiveMinutes.toLong() * 60_000L)
                 if (!isActive || activeDeviceId.isBlank() || activeSecretPin.isBlank()) break
                 if (mqttClient.linkStatus.value.phase == MqttConnectionPhase.CONNECTED) {
                     val res = executor.execute(RemoteAction.LOCATE_PING, null, activeSecretPin)
@@ -1213,12 +1313,56 @@ class RemoteTargetService : Service() {
             qos = 1,
             retain = true
         )
+        val permSnap = capturePermissionSnapshot()
+        val nowMs = System.currentTimeMillis()
+        if (permSnap != lastPublishedPermissions || nowMs - lastPermissionPushAtMs >= 30_000L) {
+            lastPublishedPermissions = permSnap
+            lastPermissionPushAtMs = nowMs
+            mqttClient.publish(
+                topic = PulseTopics.media(activeDeviceId),
+                payload = PulseTopics.buildSignedPermissionStatusJson(
+                    statusId = "prm_${UUID.randomUUID().toString().take(8)}",
+                    snapshot = permSnap,
+                    secretPin = activeSecretPin
+                ),
+                qos = 1,
+                retain = false
+            )
+        }
         evaluateTargetAutomationRules(snap)
+    }
+
+    private fun capturePermissionSnapshot(): com.example.model.TargetPermissionSnapshot {
+        val cam = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        val mic = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val loc = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        val a11y = PulseAccessibilityService.isServiceEnabled(applicationContext)
+        val notif = PulseNotificationListenerService.isListenerEnabled(applicationContext)
+        return com.example.model.TargetPermissionSnapshot(
+            cameraGranted = cam,
+            micGranted = mic,
+            locationGranted = loc,
+            accessibilityEnabled = a11y,
+            notificationAccessEnabled = notif
+        )
     }
 
     private fun evaluateTargetAutomationRules(telemetrySnap: TargetTelemetrySnapshot) {
         if (activeDeviceId.isBlank() || activeSecretPin.isBlank()) return
         val rules = store.currentSnapshot().targetAutomationRules
+        shakeSosDetector.setEnabled(rules.shakeSosEnabled)
+
+        // 0. Battery-Aware Smart Throttling (<= 20% unplugged)
+        if (rules.lowBatteryThrottleEnabled && !telemetrySnap.charging && telemetrySnap.batteryPct in 1..20) {
+            liveStreamer.setDynamicFrameIntervalMs(500L)
+        } else if (telemetrySnap.charging || telemetrySnap.batteryPct >= 25 || !rules.lowBatteryThrottleEnabled) {
+            liveStreamer.setDynamicFrameIntervalMs(0L)
+        }
 
         // 1. Low-Battery Panic Auto-Locate
         if (telemetrySnap.charging || telemetrySnap.batteryPct >= rules.lowBatteryThresholdPct + 8) {
@@ -1387,7 +1531,9 @@ class RemoteTargetService : Service() {
         smartPowerReceiver?.let { r -> runCatching { unregisterReceiver(r) } }
         smartPowerReceiver = null
 
-        val rules = store.currentSnapshot().smartRules
+        val snap = store.currentSnapshot()
+        shakeSosDetector.setEnabled(snap.targetAutomationRules.shakeSosEnabled)
+        val rules = snap.smartRules
         val needsPower = rules.any {
             it.enabled && (it.trigger == AutomationTrigger.CHARGER_UNPLUGGED || it.trigger == AutomationTrigger.CHARGER_PLUGGED)
         }
@@ -1652,11 +1798,13 @@ class RemoteTargetService : Service() {
         deterrentJob?.cancel()
         locationTrailJob?.cancel()
         PulseNotificationListenerService.setNotificationCallback(null)
-        runCatching { lanFileManager.stop() }
+        runCatching { lanFileManager.release() }
         runCatching { liveStreamer.stop("Target service stopped") }
         runCatching { motionGuard.stop("Target service stopped") }
+        runCatching { soundGuard.stop("Target service stopped") }
         runCatching { ScreenCastService.stopCastIfRunning("Target service stopped") }
         runCatching { intercomPlayer.release() }
+        runCatching { shakeSosDetector.release() }
         if (activeDeviceId.isNotBlank() && activeSecretPin.isNotBlank()) {
             mqttClient.publish(
                 topic = PulseTopics.presence(activeDeviceId),
@@ -1740,6 +1888,13 @@ class RemoteTargetService : Service() {
         fun cancelScreenConsentPrompt(context: Context) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             nm.cancel(CONSENT_NOTIFICATION_ID)
+        }
+
+        fun triggerManualSos(context: Context): Boolean {
+            val instance = activeServiceInstance ?: return false
+            if (instance.activeDeviceId.isBlank() || instance.activeSecretPin.isBlank()) return false
+            instance.triggerEmergencySos("MANUAL_SOS")
+            return true
         }
 
         fun createStartIntent(context: Context, fromBoot: Boolean = false): Intent {

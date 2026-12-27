@@ -10,6 +10,7 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -50,8 +51,10 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -93,6 +96,7 @@ import com.example.model.TargetAutomationRules
 import com.example.model.TargetLocalIdentity
 import com.example.system.PulseAccessibilityService
 import com.example.system.PulseNotificationListenerService
+import com.example.system.RemoteTargetService
 import com.example.system.ScreenCastService
 import com.example.system.TargetServiceRuntimeState
 import java.util.Locale
@@ -441,6 +445,13 @@ fun TargetDashboardScreen(
                                 accentColor = AmberReconnect
                             )
                         }
+                        if (serviceRuntime.soundGuardArmed) {
+                            TelemetryChip(
+                                icon = Icons.Rounded.Security,
+                                label = "SOUND GUARD ACTIVE",
+                                accentColor = AmberReconnect
+                            )
+                        }
                         if (serviceRuntime.intruderWatchArmed) {
                             TelemetryChip(
                                 icon = Icons.Rounded.Security,
@@ -695,6 +706,76 @@ fun TargetDashboardScreen(
                             },
                             modifier = Modifier.testTag("target_low_batt_panic_switch")
                         )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Battery-Aware Smart Throttling", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Automatically lower GPS trail frequency (≥15m) and stream frame rate when unplugged at ≤20% battery.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Switch(
+                            checked = automationRules.lowBatteryThrottleEnabled,
+                            onCheckedChange = {
+                                onUpdateAutomationRules(automationRules.copy(lowBatteryThrottleEnabled = it))
+                            },
+                            modifier = Modifier.testTag("target_low_batt_throttle_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Shake-to-SOS Emergency Trigger", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Shake this Target phone 3 times firmly to send an urgent signed SOS alert with GPS location and front snapshot.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Switch(
+                            checked = automationRules.shakeSosEnabled,
+                            onCheckedChange = {
+                                onUpdateAutomationRules(automationRules.copy(shakeSosEnabled = it))
+                            },
+                            modifier = Modifier.testTag("target_shake_sos_switch")
+                        )
+                    }
+
+                    Button(
+                        onClick = {
+                            val sent = RemoteTargetService.triggerManualSos(context)
+                            Toast.makeText(
+                                context,
+                                if (sent) "Emergency SOS alert dispatched!" else "Arm Target listener first to send SOS",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CrimsonAlert,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("target_manual_sos_button")
+                    ) {
+                        Icon(Icons.Rounded.Warning, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text("Send SOS Alert Now")
                     }
 
                     Row(

@@ -262,5 +262,45 @@ service cloud.firestore {
 
       allow delete: if isSignedIn() && isValidId(userId) && isValidId(vaultId) && request.auth.uid == userId;
     }
+
+    function isValidAudioLoopClip(data) {
+      return data.userId is string && isValidId(data.userId) &&
+             data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 64 &&
+             data.source in ['LIVE_STREAM', 'MIC_LOOP'] &&
+             data.codec == 'IMA_ADPCM_8K' &&
+             data.sampleRateHz is int && data.sampleRateHz >= 8000 && data.sampleRateHz <= 16000 &&
+             data.durationSec is int && data.durationSec >= 1 && data.durationSec <= 120 &&
+             data.byteSize is int && data.byteSize >= 16 && data.byteSize <= 500000 &&
+             data.retentionHours in [24, 168] &&
+             data.audioBase64 is string && data.audioBase64.size() >= 16 && data.audioBase64.size() <= 700000 &&
+             data.recordedAtMs is int && data.recordedAtMs > 0 &&
+             data.expiresAtMs is int && data.expiresAtMs > data.recordedAtMs &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /users/{userId}/audioLoops/{clipId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(clipId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidId(clipId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'userId', 'deviceLabel', 'source', 'codec', 'sampleRateHz',
+                         'durationSec', 'byteSize', 'retentionHours', 'audioBase64',
+                         'recordedAtMs', 'expiresAtMs', 'createdAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'deviceLabel', 'source', 'codec', 'sampleRateHz',
+                         'durationSec', 'byteSize', 'retentionHours', 'audioBase64',
+                         'recordedAtMs', 'expiresAtMs', 'createdAt'
+                       ]) &&
+                       isValidAudioLoopClip(incoming());
+
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(userId) && isValidId(clipId) && request.auth.uid == userId;
+    }
   }
 }

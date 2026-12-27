@@ -119,6 +119,12 @@ interface SmartRulesController {
     fun syncRules(rules: List<SmartAutomationRule>): Pair<Boolean, String>
 }
 
+interface SoundGuardController {
+    fun isArmed(): Boolean
+    fun startGuard(thresholdDb: Int): Pair<Boolean, String>
+    fun stopGuard(reason: String): Pair<Boolean, String>
+}
+
 data class CommandExecutionResult(
     val success: Boolean,
     val message: String,
@@ -147,7 +153,8 @@ class TargetCommandExecutor(
     private val screenCastController: ScreenCastController? = null,
     private val smartRulesController: SmartRulesController? = null,
     private val lanFileManager: LanFileTransferManager? = null,
-    private val sharedFolderUriProvider: () -> String = { "" }
+    private val sharedFolderUriProvider: () -> String = { "" },
+    private val soundGuardController: SoundGuardController? = null
 ) {
     @Volatile
     var torchOn: Boolean = false
@@ -316,8 +323,36 @@ class TargetCommandExecutor(
                     }
                 }
             }
+            RemoteAction.SOUND_GUARD -> {
+                val guard = soundGuardController
+                if (guard == null) {
+                    false to "Sound Guard controller unavailable"
+                } else {
+                    val obj = payload?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    val enabled = obj?.optBoolean("enabled", false) ?: payload.equals("ON", ignoreCase = true)
+                    val threshold = obj?.optInt("thresholdDb", TargetSoundGuard.DEFAULT_THRESHOLD_DB)
+                        ?: TargetSoundGuard.DEFAULT_THRESHOLD_DB
+                    if (enabled) {
+                        guard.startGuard(threshold)
+                    } else {
+                        guard.stopGuard("Sound Guard disarmed by controller")
+                    }
+                }
+            }
             RemoteAction.NOTIF_DISMISS -> {
                 PulseNotificationListenerService.dismissByKey(payload.orEmpty())
+            }
+            RemoteAction.NOTIF_REPLY -> {
+                val obj = payload?.let { runCatching { JSONObject(it) }.getOrNull() }
+                val key = obj?.optString("key", "").orEmpty()
+                val text = obj?.optString("text", "").orEmpty()
+                PulseNotificationListenerService.sendReplyByKey(key, text)
+            }
+            RemoteAction.NOTIF_ACTION -> {
+                val obj = payload?.let { runCatching { JSONObject(it) }.getOrNull() }
+                val key = obj?.optString("key", "").orEmpty()
+                val label = obj?.optString("label", "").orEmpty()
+                PulseNotificationListenerService.triggerQuickActionByKey(key, label)
             }
             RemoteAction.SHELL_EXEC -> {
                 val (ok, summary, fullOut) = executeSafeDiagnostic(payload)
@@ -545,7 +580,10 @@ class TargetCommandExecutor(
                     RemoteAction.STREAM_ZOOM,
                     RemoteAction.STREAM_NC,
                     RemoteAction.GUARD_MODE,
+                    RemoteAction.SOUND_GUARD,
                     RemoteAction.NOTIF_DISMISS,
+                    RemoteAction.NOTIF_REPLY,
+                    RemoteAction.NOTIF_ACTION,
                     RemoteAction.SHELL_EXEC,
                     RemoteAction.LOCATE_PING,
                     RemoteAction.APP_LIST,

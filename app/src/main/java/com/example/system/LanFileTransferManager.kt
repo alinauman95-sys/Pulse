@@ -17,6 +17,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -32,7 +33,9 @@ class LanFileTransferManager(
     private val serverRunning = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
-    private val workerPool = Executors.newCachedThreadPool()
+    private val workerPool = Executors.newFixedThreadPool(MAX_LAN_WORKERS) { r ->
+        Thread(r, "PulseLanWorker").apply { isDaemon = true }
+    }
 
     @Volatile
     private var currentToken: String = ""
@@ -255,9 +258,17 @@ class LanFileTransferManager(
 
     fun stop() {
         serverRunning.set(false)
+        currentToken = ""
+        tokenExpiresAtMs = 0L
+        currentPin = ""
         runCatching { serverSocket?.close() }
         serverSocket = null
         acceptThread = null
+    }
+
+    fun release() {
+        stop()
+        runCatching { workerPool.shutdownNow() }
     }
 
     private fun handleHttpClient(socket: Socket) {
@@ -272,19 +283,33 @@ class LanFileTransferManager(
             val fullPath = parts[1]
 
             var contentLength = 0
-            while (true) {
+            var headerCount = 0
+            while (headerCount < MAX_HEADERS) {
                 val header = readAsciiLine(input) ?: break
                 if (header.isEmpty()) break
+                headerCount++
                 if (header.startsWith("Content-Length:", ignoreCase = true)) {
-                    contentLength = header.substringAfter(":").trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    val parsedLen = header.substringAfter(":").trim().toIntOrNull()
+                    if (parsedLen == null || parsedLen < 0) {
+                        writeHttpError(out, 400, "Invalid Content-Length")
+                        return
+                    }
+                    contentLength = parsedLen
                 }
             }
 
             val pathOnly = fullPath.substringBefore("?")
             val queryParams = parseQueryParams(fullPath.substringAfter("?", ""))
             val token = queryParams["token"].orEmpty()
+            val expectedToken = currentToken
             val now = System.currentTimeMillis()
-            if (token.isBlank() || token != currentToken || now > tokenExpiresAtMs || currentPin.isBlank()) {
+            val tokenValid = token.isNotBlank() &&
+                expectedToken.isNotBlank() &&
+                MessageDigest.isEqual(
+                    token.toByteArray(StandardCharsets.UTF_8),
+                    expectedToken.toByteArray(StandardCharsets.UTF_8)
+                )
+            if (!tokenValid || now > tokenExpiresAtMs || currentPin.isBlank()) {
                 writeHttpError(out, 401, "Unauthorized")
                 return
             }
@@ -423,6 +448,8 @@ class LanFileTransferManager(
 
     companion object {
         private const val TAG = "LanFileTransfer"
+        private const val MAX_LAN_WORKERS = 4
+        private const val MAX_HEADERS = 64
         private const val TOKEN_TTL_MS = 10 * 60_000L
         const val MAX_TRANSFER_BYTES = 12 * 1024 * 1024L
         private const val MAX_ENCRYPTED_BODY_BYTES = 20 * 1024 * 1024

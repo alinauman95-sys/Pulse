@@ -241,7 +241,9 @@ private fun CameraQrPreview(
     DisposableEffect(lifecycleOwner) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         var activeAnalysis: ImageAnalysis? = null
+        var disposed = false
         val listener = Runnable {
+            if (disposed) return@Runnable
             val provider = runCatching { cameraProviderFuture.get() }.getOrNull() ?: return@Runnable
             val preview = Preview.Builder().build().also {
                 it.surfaceProvider = previewView.surfaceProvider
@@ -267,7 +269,7 @@ private fun CameraQrPreview(
             activeAnalysis = analysis
 
             analysis.setAnalyzer(executor) { imageProxy ->
-                if (alreadyDecoded) {
+                if (disposed || alreadyDecoded) {
                     imageProxy.close()
                     return@setAnalyzer
                 }
@@ -291,10 +293,10 @@ private fun CameraQrPreview(
                         )
                         val bitmap = BinaryBitmap(HybridBinarizer(source))
                         val result = runCatching { reader.decodeWithState(bitmap) }.getOrNull()
-                        if (result != null && result.text.isNotBlank()) {
+                        if (result != null && result.text.isNotBlank() && !disposed) {
                             alreadyDecoded = true
                             ContextCompat.getMainExecutor(context).execute {
-                                onCodeDetected(result.text)
+                                if (!disposed) onCodeDetected(result.text)
                             }
                         }
                     }
@@ -318,6 +320,7 @@ private fun CameraQrPreview(
         cameraProviderFuture.addListener(listener, ContextCompat.getMainExecutor(context))
 
         onDispose {
+            disposed = true
             runCatching { activeAnalysis?.clearAnalyzer() }
             runCatching {
                 if (cameraProviderFuture.isDone) {

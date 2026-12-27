@@ -83,7 +83,11 @@ enum class ConnectionEventType(val label: String) {
     SCREEN_CAST("Remote Display Session"),
     AUTOMATION_TRIGGERED("Automation Rule Fired"),
     ACCESS_DENIED("Scoped Access Denied"),
-    BROKER_FAILOVER("Broker Failover Switched");
+    BROKER_FAILOVER("Broker Failover Switched"),
+    NETWORK_CHANGE("Target Network Changed"),
+    SOUND_ALERT("Ambient Sound Spike Alert"),
+    PERMISSION_REVOKED("Target Permission Revoked"),
+    SOS_TRIGGERED("Shake-to-SOS Emergency Alert");
 
     companion object {
         fun fromRaw(raw: String?): ConnectionEventType =
@@ -116,7 +120,10 @@ enum class RemoteAction(val title: String) {
     STREAM_ZOOM("Stream Zoom"),
     STREAM_NC("Audio Noise Cancel"),
     GUARD_MODE("Motion Guard Mode"),
+    SOUND_GUARD("Ambient Sound Guard"),
     NOTIF_DISMISS("Dismiss Notification"),
+    NOTIF_REPLY("Reply to Notification"),
+    NOTIF_ACTION("Run Notification Action"),
     SHELL_EXEC("Shell / Diagnostics"),
     LOCATE_PING("Locate Target"),
     NAV_BACK("Back"),
@@ -278,7 +285,9 @@ data class MirroredNotification(
     val title: String,
     val text: String,
     val otpCode: String?,
-    val postedAtMs: Long
+    val postedAtMs: Long,
+    val canReply: Boolean = false,
+    val quickActions: List<String> = emptyList()
 )
 
 data class MotionAlertEvent(
@@ -307,6 +316,8 @@ data class TargetLocalIdentity(
 data class TargetAutomationRules(
     val lowBatteryPanicEnabled: Boolean = true,
     val lowBatteryThresholdPct: Int = 15,
+    val lowBatteryThrottleEnabled: Boolean = true,
+    val shakeSosEnabled: Boolean = false,
     val nightScheduleEnabled: Boolean = false,
     val nightStartHour: Int = 23,
     val nightStartMinute: Int = 0,
@@ -322,6 +333,79 @@ data class GeofenceConfig(
     val centerLon: Double = 0.0,
     val radiusMeters: Int = 500,
     val autoPollMinutes: Int = 0
+)
+
+data class GeofenceZone(
+    val id: String,
+    val name: String,
+    val centerLat: Double,
+    val centerLon: Double,
+    val radiusMeters: Int = 350,
+    val enabled: Boolean = true,
+    val alertOnEnter: Boolean = true,
+    val alertOnExit: Boolean = true
+)
+
+enum class AlertTier(val label: String) {
+    CRITICAL("Critical (SOS / Intruder)"),
+    WARNING("Warning (Motion / Sound / Fence)"),
+    INFO("Info (Network / Status)")
+}
+
+data class AlertPreferences(
+    val quietHoursEnabled: Boolean = false,
+    val quietStartHour: Int = 23,
+    val quietStartMinute: Int = 0,
+    val quietEndHour: Int = 7,
+    val quietEndMinute: Int = 0,
+    val vibrateOnCritical: Boolean = true,
+    val soundOnWarning: Boolean = true,
+    val vibrateOnWarning: Boolean = true,
+    val soundOnInfo: Boolean = false,
+    val suppressInfoInQuietHours: Boolean = true
+)
+
+data class TargetPermissionSnapshot(
+    val cameraGranted: Boolean = true,
+    val micGranted: Boolean = true,
+    val locationGranted: Boolean = true,
+    val accessibilityEnabled: Boolean = false,
+    val notificationAccessEnabled: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+data class ClipboardHistoryItem(
+    val id: String,
+    val text: String,
+    val source: String,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+data class UptimeDigestSummary(
+    val uptimePct: Float = 100f,
+    val disconnectCount: Int = 0,
+    val batteryDrainPctPerHour: Float = 0f,
+    val peakTempC: Float = 0f,
+    val minBatteryPct: Int = -1,
+    val topAlertLabel: String = "None",
+    val sampleCount: Int = 0
+)
+
+enum class AudioLoopSource(val label: String) {
+    LIVE_STREAM("Live Stream Audio"),
+    MIC_LOOP("Local Mic Loop");
+
+    companion object {
+        fun fromRaw(raw: String?): AudioLoopSource =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: LIVE_STREAM
+    }
+}
+
+data class AudioLoopConfig(
+    val retentionHours: Int = 24,
+    val segmentSeconds: Int = 30,
+    val maxClips: Int = 120,
+    val source: AudioLoopSource = AudioLoopSource.LIVE_STREAM
 )
 
 data class BackupImportSummary(
@@ -367,6 +451,7 @@ data class EncryptedDropEntry(
 data class ControllerSecurityConfig(
     val appLockEnabled: Boolean = false,
     val confirmSensitiveCommands: Boolean = true,
+    val autoPromptBiometric: Boolean = true,
     val passcodeHash: String = "",
     val passcodeSalt: String = ""
 ) {
@@ -543,6 +628,65 @@ data class LanEndpointInfo(
     val expiresAtMs: Long
 )
 
+enum class RetentionDays(val days: Int, val label: String) {
+    SEVEN(7, "7d"),
+    FOURTEEN(14, "14d"),
+    THIRTY(30, "30d"),
+    NEVER(0, "Never");
+
+    companion object {
+        fun fromDays(days: Int): RetentionDays =
+            entries.firstOrNull { it.days == days } ?: THIRTY
+    }
+}
+
+data class RetentionConfig(
+    val clipsDays: RetentionDays = RetentionDays.FOURTEEN,
+    val trailDays: RetentionDays = RetentionDays.THIRTY,
+    val timelineDays: RetentionDays = RetentionDays.THIRTY
+) {
+    fun isExpired(timestampMs: Long, rule: RetentionDays, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (rule.days <= 0 || timestampMs <= 0L) return false
+        val maxAgeMs = rule.days.toLong() * 86_400_000L
+        return (nowMs - timestampMs) > maxAgeMs
+    }
+}
+
+data class QueuedCommand(
+    val id: String,
+    val targetDeviceId: String,
+    val action: RemoteAction,
+    val payload: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val expiresAtMs: Long = System.currentTimeMillis() + 30L * 60_000L
+) {
+    fun isExpired(nowMs: Long = System.currentTimeMillis()): Boolean =
+        expiresAtMs in 1..nowMs
+}
+
+enum class DiagnosticSeverity {
+    OK,
+    WARN,
+    ERROR
+}
+
+enum class DiagnosticAction {
+    NONE,
+    RECONNECT,
+    BATTERY_SETTINGS,
+    APP_SETTINGS,
+    NOTIFICATION_ACCESS,
+    ACCESSIBILITY_SETTINGS
+}
+
+data class DiagnosticCheckItem(
+    val id: String,
+    val title: String,
+    val detail: String,
+    val severity: DiagnosticSeverity,
+    val action: DiagnosticAction = DiagnosticAction.NONE
+)
+
 data class PersistentStoreSnapshot(
     val role: DeviceRole = DeviceRole.UNSET,
     val activeTargetId: String = "",
@@ -564,7 +708,13 @@ data class PersistentStoreSnapshot(
     val telemetryAlertConfig: TelemetryAlertConfig = TelemetryAlertConfig(),
     val guestAccess: GuestAccessConfig = GuestAccessConfig(),
     val targetSharedFolderUri: String = "",
-    val locationTrailMinutes: Int = 0
+    val locationTrailMinutes: Int = 0,
+    val retentionConfig: RetentionConfig = RetentionConfig(),
+    val autoQueueWhenOffline: Boolean = true,
+    val queuedCommands: List<QueuedCommand> = emptyList(),
+    val alertPreferences: AlertPreferences = AlertPreferences(),
+    val geofenceZones: List<GeofenceZone> = emptyList(),
+    val audioLoopConfig: AudioLoopConfig = AudioLoopConfig()
 ) {
     val activeTarget: SavedTargetDevice?
         get() = savedTargets.firstOrNull { it.deviceId == activeTargetId } ?: savedTargets.firstOrNull()

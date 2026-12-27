@@ -18,5 +18,6 @@
     <string name="unpair_confirm_title">Unpair Saved Device?</string>
     <string name="unpair_confirm_body">This removes the saved Device_ID and Secret_PIN from local storage. You can pair again anytime.</string>
     <string name="widget_name">PulseLink Quick Control</string>
-    <string name="widget_desc">Trigger Ring, Torch, Locate, or Lock on your active Target phone in one tap.</string>
+    <string name="widget_desc">Live status + one-tap Ring, Torch, Locate, or Guard on your active Target phone.</string>
+    <string name="quick_tile_label">PulseLink</string>
 </resources>

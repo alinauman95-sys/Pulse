@@ -294,7 +294,11 @@ object BackupCrypto {
         val clean = input.trim().filterNot { it.isWhitespace() }
         if (clean.isEmpty()) return ByteArray(0)
         if (clean.length % 4 != 0) throw IllegalArgumentException("Invalid Base64 length.")
-        val padding = clean.count { it == '=' }
+        val firstPad = clean.indexOf('=')
+        if (firstPad >= 0 && (firstPad < clean.length - 2 || (firstPad == clean.length - 2 && clean.last() != '='))) {
+            throw IllegalArgumentException("Invalid Base64 padding.")
+        }
+        val padding = if (firstPad >= 0) clean.length - firstPad else 0
         val outLen = (clean.length / 4) * 3 - padding
         val out = ByteArray(outLen.coerceAtLeast(0))
         var outIdx = 0

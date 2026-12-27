@@ -354,3 +354,88 @@ test("Cloud Vault enforces user ownership, schema validation, immutable createdA
   // Owner delete succeeds
   await assertSucceeds(aliceVaultRef.delete());
 });
+
+test("Audio Loop Clips enforce user ownership, strict schema, immutable segments, retention bounds, and auto-purge delete", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+
+  const recordedMs = Date.now() - 35_000;
+  const validClip = {
+    userId: ALICE_UID,
+    deviceLabel: "Pixel 9 Target",
+    source: "LIVE_STREAM",
+    codec: "IMA_ADPCM_8K",
+    sampleRateHz: 8000,
+    durationSec: 30,
+    byteSize: 120008,
+    retentionHours: 24,
+    audioBase64: "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB",
+    recordedAtMs: recordedMs,
+    expiresAtMs: recordedMs + 24 * 3_600_000,
+    createdAt: new Date(Date.now() - 1500),
+  };
+
+  const aliceClipRef = aliceDb.collection("users").doc(ALICE_UID).collection("audioLoops").doc("clip_001");
+  const bobAsAliceRef = bobDb.collection("users").doc(ALICE_UID).collection("audioLoops").doc("clip_001");
+
+  // Unauthenticated denied
+  await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("audioLoops").get());
+  await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("audioLoops").doc("clip_001").set(validClip));
+
+  // Owner empty list, create, get, and list succeed
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("audioLoops").get());
+  await assertSucceeds(aliceClipRef.set(validClip));
+  await assertSucceeds(aliceClipRef.get());
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("audioLoops").orderBy("recordedAtMs", "desc").get());
+
+  // 7-day retention allowed
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("audioLoops").doc("clip_7d").set({
+      ...validClip,
+      source: "MIC_LOOP",
+      retentionHours: 168,
+      expiresAtMs: recordedMs + 168 * 3_600_000,
+      createdAt: new Date(Date.now() - 1200),
+    })
+  );
+
+  // Cross-user read/list/create/delete denied
+  await assertFails(bobAsAliceRef.get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("audioLoops").get());
+  await assertFails(bobAsAliceRef.set({ ...validClip, userId: BOB_UID }));
+  await assertFails(bobAsAliceRef.delete());
+
+  // Updates forbidden (immutable audio loop segments)
+  await assertFails(aliceClipRef.update({ deviceLabel: "Tampered" }));
+
+  // Invalid retentionHours, expiresAtMs <= recordedAtMs, shadow key, @DocumentId `id`, future timestamp fail
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("audioLoops").doc("bad_ret").set({
+      ...validClip,
+      retentionHours: 48,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("audioLoops").doc("bad_exp").set({
+      ...validClip,
+      expiresAtMs: recordedMs - 10,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("audioLoops").doc("bad_id").set({
+      ...validClip,
+      id: "bad_id",
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("audioLoops").doc("bad_future").set({
+      ...validClip,
+      createdAt: new Date(Date.now() + 60_000),
+    })
+  );
+
+  // Owner delete succeeds (supports 24h / 7d auto-loop purge)
+  await assertSucceeds(aliceClipRef.delete());
+});
+

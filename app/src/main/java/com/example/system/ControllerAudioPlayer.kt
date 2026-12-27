@@ -5,17 +5,23 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import com.example.mqtt.G711UlawCodec
 import com.example.mqtt.LiveAudioNoiseReducer
+import com.example.mqtt.StreamAdaptiveController
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Streams incoming G.711 mu-law audio chunks cleanly through the Controller device speaker
- * on a dedicated single-thread executor with instant mute/unmute, optional DSP noise reduction,
- * and clean release.
+ * on a dedicated single-thread executor with bounded low-latency backpressure, instant mute/unmute,
+ * optional DSP noise reduction, live RMS metering, and PCM recording hook.
  */
-class ControllerAudioPlayer {
+class ControllerAudioPlayer(
+    private val onAudioLevel: ((Float) -> Unit)? = null,
+    private val onPcmChunk: ((samples: ShortArray, length: Int, sampleRateHz: Int) -> Unit)? = null
+) {
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "PulseControllerAudio").apply { isDaemon = true }
     }
+    private val pendingChunks = AtomicInteger(0)
 
     @Volatile
     private var muted: Boolean = false
@@ -51,6 +57,8 @@ class ControllerAudioPlayer {
     fun setMuted(isMuted: Boolean) {
         muted = isMuted
         if (isMuted) {
+            pendingChunks.set(0)
+            onAudioLevel?.invoke(0f)
             runOnAudioThread {
                 runCatching {
                     noiseReducer?.reset()
@@ -72,37 +80,59 @@ class ControllerAudioPlayer {
 
     fun enqueueUlawChunk(sampleRateHz: Int, ulawBytes: ByteArray) {
         if (muted || released || ulawBytes.isEmpty()) return
+        if (pendingChunks.incrementAndGet() > MAX_QUEUED_CHUNKS) {
+            pendingChunks.decrementAndGet()
+            return
+        }
         val rate = sampleRateHz.coerceIn(8000, 16000)
         val pcmSamples = G711UlawCodec.decodeUlawToPcm16(ulawBytes)
-        runOnAudioThread {
-            if (muted || released) return@runOnAudioThread
-            ensureTrack(rate)
-            if (noiseCancellationEnabled) {
-                val reducer = if (noiseReducer != null && reducerRateHz == rate) {
-                    noiseReducer!!
-                } else {
-                    LiveAudioNoiseReducer(
-                        sampleRateHz = rate,
-                        highPassCutoffHz = 110f,
-                        enableLowPassDeHiss = true
-                    ).also {
-                        noiseReducer = it
-                        reducerRateHz = rate
+        if (released || executor.isShutdown) {
+            pendingChunks.decrementAndGet()
+            return
+        }
+        val submitted = runCatching {
+            executor.execute {
+                try {
+                    if (muted || released) return@execute
+                    ensureTrack(rate)
+                    if (noiseCancellationEnabled) {
+                        val existing = noiseReducer
+                        val reducer = if (existing != null && reducerRateHz == rate) {
+                            existing
+                        } else {
+                            LiveAudioNoiseReducer(
+                                sampleRateHz = rate,
+                                highPassCutoffHz = 110f,
+                                enableLowPassDeHiss = true
+                            ).also {
+                                noiseReducer = it
+                                reducerRateHz = rate
+                            }
+                        }
+                        reducer.processInPlace(pcmSamples)
                     }
+                    onAudioLevel?.invoke(StreamAdaptiveController.computeNormalizedRms(pcmSamples))
+                    onPcmChunk?.invoke(pcmSamples, pcmSamples.size, rate)
+                    val track = audioTrack ?: return@execute
+                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        runCatching { track.play() }
+                    }
+                    runCatching {
+                        track.write(pcmSamples, 0, pcmSamples.size, AudioTrack.WRITE_BLOCKING)
+                    }
+                } finally {
+                    pendingChunks.decrementAndGet()
                 }
-                reducer.processInPlace(pcmSamples)
             }
-            val track = audioTrack ?: return@runOnAudioThread
-            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                runCatching { track.play() }
-            }
-            runCatching {
-                track.write(pcmSamples, 0, pcmSamples.size, AudioTrack.WRITE_BLOCKING)
-            }
+        }.isSuccess
+        if (!submitted) {
+            pendingChunks.decrementAndGet()
         }
     }
 
     fun stopPlayback() {
+        pendingChunks.set(0)
+        onAudioLevel?.invoke(0f)
         runOnAudioThread {
             releaseTrackLocked()
         }
@@ -110,6 +140,8 @@ class ControllerAudioPlayer {
 
     fun release() {
         released = true
+        pendingChunks.set(0)
+        onAudioLevel?.invoke(0f)
         runCatching {
             if (!executor.isShutdown) {
                 executor.execute { releaseTrackLocked() }
@@ -161,5 +193,11 @@ class ControllerAudioPlayer {
         runCatching { audioTrack?.release() }
         audioTrack = null
         activeSampleRateHz = 0
+        noiseReducer?.reset()
+    }
+
+    companion object {
+        // Keep max ~1.2s of queued 200ms voice packets so live audio stays synchronized
+        private const val MAX_QUEUED_CHUNKS = 6
     }
 }

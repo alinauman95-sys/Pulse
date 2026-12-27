@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ScreenShare
 import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.BatteryAlert
 import androidx.compose.material.icons.rounded.Bolt
@@ -37,7 +38,11 @@ import androidx.compose.material.icons.rounded.PhonelinkLock
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SignalWifiOff
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -67,15 +72,25 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
+import com.example.data.AudioLoopClipDocument
 import com.example.data.CloudUserProfile
 import com.example.data.VaultSnapshotDocument
+import com.example.model.AlertPreferences
+import com.example.model.AudioLoopConfig
 import com.example.model.ConnectionEventRecord
 import com.example.model.ConnectionEventType
 import com.example.model.ControllerSecurityConfig
 import com.example.model.DeviceRole
+import com.example.model.DiagnosticCheckItem
 import com.example.model.MqttLinkStatus
 import com.example.model.PersistentStoreSnapshot
+import com.example.model.RetentionConfig
+import com.example.system.AudioLoopRuntimeState
+import com.example.ui.components.AlertPreferencesCard
+import com.example.ui.components.AudioLoopSyncCard
 import com.example.ui.components.CloudVaultSyncCard
+import com.example.ui.components.DiagnosticsCard
+import com.example.ui.components.RetentionRulesCard
 import com.example.ui.components.formatTimestampShort
 import com.example.ui.theme.AmberReconnect
 import com.example.ui.theme.CrimsonAlert
@@ -107,6 +122,21 @@ fun TimelineSettingsScreen(
     onDeleteCloudVault: () -> Unit = {},
     onUpdateBrokerConfig: ((primary: String, backups: List<String>, username: String, password: String) -> Boolean)? = null,
     onExportAuditReport: ((asJson: Boolean) -> Result<Uri>)? = null,
+    onExportIncidentZip: (() -> Result<Uri>)? = null,
+    diagnosticChecks: List<DiagnosticCheckItem> = emptyList(),
+    onRunDiagnostics: () -> Unit = {},
+    onUpdateRetentionConfig: (RetentionConfig) -> Unit = {},
+    onRunRetentionCleanupNow: () -> Unit = {},
+    onUpdateAlertPreferences: ((AlertPreferences) -> Unit)? = null,
+    audioLoopRuntime: AudioLoopRuntimeState = AudioLoopRuntimeState(),
+    audioLoopClips: List<AudioLoopClipDocument> = emptyList(),
+    onUpdateAudioLoopConfig: ((AudioLoopConfig) -> Unit)? = null,
+    onToggleAudioLoop: () -> Unit = {},
+    onPlayAudioLoopClip: (AudioLoopClipDocument) -> Unit = {},
+    onSaveAudioLoopClip: (AudioLoopClipDocument) -> Unit = {},
+    onDeleteAudioLoopClip: (String) -> Unit = {},
+    onPurgeExpiredAudioLoop: () -> Unit = {},
+    onDeleteAllAudioLoop: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -315,6 +345,31 @@ fun TimelineSettingsScreen(
                         )
                     }
 
+                    if (security.appLockEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Auto-Prompt Biometric", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = "Automatically open fingerprint / face unlock when the lock screen appears.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.size(8.dp))
+                            Switch(
+                                checked = security.autoPromptBiometric,
+                                onCheckedChange = { enabled ->
+                                    onUpdateControllerSecurity(security.copy(autoPromptBiometric = enabled))
+                                },
+                                modifier = Modifier.testTag("switch_auto_prompt_biometric")
+                            )
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -465,9 +520,62 @@ fun TimelineSettingsScreen(
                                 Text("Export JSON")
                             }
                         }
+                        if (onExportIncidentZip != null) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Button(
+                                onClick = {
+                                    onExportIncidentZip().fold(
+                                        onSuccess = { shareUri ->
+                                            val send = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/zip"
+                                                putExtra(Intent.EXTRA_STREAM, shareUri)
+                                                putExtra(Intent.EXTRA_SUBJECT, "PulseLink Incident Report (ZIP)")
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            runCatching {
+                                                context.startActivity(Intent.createChooser(send, "Share Incident ZIP"))
+                                            }.onFailure {
+                                                Toast.makeText(context, "Unable to open share sheet", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        onFailure = { err ->
+                                            Toast.makeText(context, err.localizedMessage ?: "Incident ZIP export failed", Toast.LENGTH_SHORT).show()
+                                        }
+                                    )
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("btn_export_incident_zip")
+                            ) {
+                                Icon(Icons.Rounded.Archive, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text("Export Incident Report ZIP")
+                            }
+                        }
                     }
                 }
             }
+
+            if (onUpdateAlertPreferences != null) {
+                AlertPreferencesCard(
+                    preferences = snapshot.alertPreferences,
+                    onUpdate = onUpdateAlertPreferences
+                )
+            }
+
+            DiagnosticsCard(
+                checks = diagnosticChecks,
+                onRunCheck = onRunDiagnostics,
+                onReconnectBroker = onForceReconnect
+            )
+
+            RetentionRulesCard(
+                config = snapshot.retentionConfig,
+                onUpdateConfig = onUpdateRetentionConfig,
+                onCleanNow = onRunRetentionCleanupNow
+            )
 
             CloudVaultSyncCard(
                 cloudUser = cloudUser,
@@ -479,6 +587,40 @@ fun TimelineSettingsScreen(
                 onRestoreVault = onRestoreCloudVault,
                 onDeleteVault = onDeleteCloudVault
             )
+
+            if (onUpdateAudioLoopConfig != null) {
+                AudioLoopSyncCard(
+                    cloudUser = cloudUser,
+                    config = snapshot.audioLoopConfig,
+                    runtime = audioLoopRuntime,
+                    clips = audioLoopClips,
+                    onSignIn = onCloudSignIn,
+                    onUpdateConfig = onUpdateAudioLoopConfig,
+                    onToggleRecording = onToggleAudioLoop,
+                    onPlayClip = onPlayAudioLoopClip,
+                    onSaveClip = onSaveAudioLoopClip,
+                    onDeleteClip = onDeleteAudioLoopClip,
+                    onPurgeExpired = onPurgeExpiredAudioLoop,
+                    onDeleteAll = onDeleteAllAudioLoop
+                )
+            }
+
+            if (onUpdateAudioLoopConfig != null) {
+                AudioLoopSyncCard(
+                    cloudUser = cloudUser,
+                    config = snapshot.audioLoopConfig,
+                    runtime = audioLoopRuntime,
+                    clips = audioLoopClips,
+                    onSignIn = onCloudSignIn,
+                    onUpdateConfig = onUpdateAudioLoopConfig,
+                    onToggleRecording = onToggleAudioLoop,
+                    onPlayClip = onPlayAudioLoopClip,
+                    onSaveClip = onSaveAudioLoopClip,
+                    onDeleteClip = onDeleteAudioLoopClip,
+                    onPurgeExpired = onPurgeExpiredAudioLoop,
+                    onDeleteAll = onDeleteAllAudioLoop
+                )
+            }
 
             // Timeline
             Card(
@@ -842,6 +984,10 @@ private fun TimelineEventRow(event: ConnectionEventRecord) {
         ConnectionEventType.AUTOMATION_TRIGGERED -> Icons.Rounded.Bolt to EmeraldSignal
         ConnectionEventType.ACCESS_DENIED -> Icons.Rounded.Security to CrimsonAlert
         ConnectionEventType.BROKER_FAILOVER -> Icons.Rounded.Dns to AmberReconnect
+        ConnectionEventType.NETWORK_CHANGE -> Icons.Rounded.SwapHoriz to AmberReconnect
+        ConnectionEventType.SOS_TRIGGERED -> Icons.Rounded.Warning to CrimsonAlert
+        ConnectionEventType.SOUND_ALERT -> Icons.Rounded.GraphicEq to AmberReconnect
+        ConnectionEventType.PERMISSION_REVOKED -> Icons.Rounded.Shield to CrimsonAlert
     }
 
     Row(

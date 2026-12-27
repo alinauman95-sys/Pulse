@@ -41,6 +41,7 @@ class PulseControlWidgetProvider : AppWidgetProvider() {
         val appContext = context.applicationContext
         if (!isValidWidgetToken(appContext, intent)) return
 
+        var actionPayload: String? = null
         val remoteAction = when (actionName) {
             ACTION_WIDGET_RING -> RemoteAction.FIND_RING_START
             ACTION_WIDGET_TORCH -> {
@@ -51,6 +52,13 @@ class PulseControlWidgetProvider : AppWidgetProvider() {
             }
             ACTION_WIDGET_LOCATE -> RemoteAction.LOCATE_PING
             ACTION_WIDGET_LOCK -> RemoteAction.NAV_LOCK
+            ACTION_WIDGET_GUARD -> {
+                val prefs = appContext.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
+                val nextOn = !prefs.getBoolean(KEY_GUARD_ON, false)
+                prefs.edit().putBoolean(KEY_GUARD_ON, nextOn).apply()
+                actionPayload = "{\"enabled\":$nextOn,\"lens\":\"BACK\"}"
+                RemoteAction.GUARD_MODE
+            }
             else -> null
         } ?: return
 
@@ -77,7 +85,7 @@ class PulseControlWidgetProvider : AppWidgetProvider() {
                         val signedJson = PulseTopics.buildSignedCommandJson(
                             commandId = cmdId,
                             action = remoteAction,
-                            payload = null,
+                            payload = actionPayload,
                             secretPin = target.secretPin
                         )
                         val published = client.publish(
@@ -110,8 +118,11 @@ class PulseControlWidgetProvider : AppWidgetProvider() {
         const val ACTION_WIDGET_TORCH = "com.example.action.WIDGET_TORCH"
         const val ACTION_WIDGET_LOCATE = "com.example.action.WIDGET_LOCATE"
         const val ACTION_WIDGET_LOCK = "com.example.action.WIDGET_LOCK"
+        const val ACTION_WIDGET_GUARD = "com.example.action.WIDGET_GUARD"
         private const val WIDGET_PREFS = "pulselink_widget_prefs"
         private const val KEY_TORCH_ON = "torch_on"
+        private const val KEY_GUARD_ON = "guard_on"
+        private const val KEY_LAST_SUMMARY = "last_telemetry_summary"
         private const val KEY_WIDGET_TOKEN = "widget_auth_token"
         internal const val EXTRA_WIDGET_TOKEN = "extra_widget_token"
 
@@ -119,8 +130,38 @@ class PulseControlWidgetProvider : AppWidgetProvider() {
             ACTION_WIDGET_RING,
             ACTION_WIDGET_TORCH,
             ACTION_WIDGET_LOCATE,
-            ACTION_WIDGET_LOCK
+            ACTION_WIDGET_LOCK,
+            ACTION_WIDGET_GUARD
         )
+
+        fun saveWidgetTelemetry(
+            context: Context,
+            online: Boolean,
+            batteryPct: Int?,
+            charging: Boolean,
+            transportLabel: String
+        ) {
+            val summary = if (!online) {
+                "Offline"
+            } else if (batteryPct != null) {
+                "Online • $batteryPct%${if (charging) "+" else ""} • $transportLabel"
+            } else {
+                "Online • $transportLabel"
+            }
+            context.applicationContext
+                .getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_LAST_SUMMARY, summary)
+                .apply()
+            refreshAllWidgets(context)
+        }
+
+        fun readLastTelemetrySummary(context: Context): String {
+            return context.applicationContext
+                .getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_LAST_SUMMARY, "")
+                .orEmpty()
+        }
 
         internal fun getOrCreateWidgetToken(context: Context): String {
             val prefs = context.applicationContext.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
@@ -169,13 +210,20 @@ class PulseControlWidgetProvider : AppWidgetProvider() {
                 R.id.widget_target_name,
                 target?.displayName ?: "PulseLink"
             )
+            val cachedSummary = readLastTelemetrySummary(context)
             views.setTextViewText(
                 R.id.widget_sub_label,
-                if (target != null) "Target ID: ${target.deviceId}" else "Open app to pair a Target"
+                when {
+                    target == null -> "Open app to pair a Target"
+                    cachedSummary.isNotBlank() -> cachedSummary
+                    else -> "Target ID: ${target.deviceId}"
+                }
             )
             views.setTextViewText(
                 R.id.widget_status_text,
-                statusOverride ?: if (target != null) "Ready" else "Unpaired"
+                statusOverride ?: if (target != null) {
+                    if (cachedSummary.startsWith("Offline")) "Offline" else "Ready"
+                } else "Unpaired"
             )
 
             views.setOnClickPendingIntent(
@@ -191,8 +239,8 @@ class PulseControlWidgetProvider : AppWidgetProvider() {
                 buildActionIntent(context, ACTION_WIDGET_LOCATE, 103)
             )
             views.setOnClickPendingIntent(
-                R.id.widget_btn_lock,
-                buildActionIntent(context, ACTION_WIDGET_LOCK, 105)
+                R.id.widget_btn_guard,
+                buildActionIntent(context, ACTION_WIDGET_GUARD, 106)
             )
             val openIntent = PendingIntent.getActivity(
                 context,
