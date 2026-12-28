@@ -258,3 +258,64 @@ object AudioLoopRetentionPolicy {
         }
     }
 }
+
+/**
+ * Pure Kotlin search, source filter, and cloud storage summary calculator
+ * for Cloud Audio Loop Sync clips.
+ */
+object AudioLoopClipFilter {
+    data class FilterableClip(
+        val id: String,
+        val deviceLabel: String,
+        val source: String,
+        val durationSec: Long,
+        val byteSize: Long
+    )
+
+    fun filter(
+        clips: List<FilterableClip>,
+        sourceFilter: String?,
+        query: String
+    ): List<FilterableClip> {
+        val normSource = sourceFilter?.trim()?.uppercase()?.takeIf { it.isNotEmpty() && it != "ALL" }
+        val normQuery = query.trim().lowercase()
+        return clips.filter { clip ->
+            val sourceOk = normSource == null || clip.source.equals(normSource, ignoreCase = true)
+            val queryOk = normQuery.isEmpty() ||
+                clip.deviceLabel.lowercase().contains(normQuery) ||
+                clip.source.lowercase().contains(normQuery) ||
+                clip.id.lowercase().contains(normQuery)
+            sourceOk && queryOk
+        }
+    }
+
+    fun formatBytes(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        return when {
+            safe >= 1_048_576L -> {
+                val tenths = ((safe * 10L) / 1_048_576L)
+                "${tenths / 10L}.${tenths % 10L} MB"
+            }
+            safe >= 1024L -> "${safe / 1024L} KB"
+            else -> "$safe B"
+        }
+    }
+
+    fun formatDuration(totalSeconds: Long): String {
+        val safe = totalSeconds.coerceAtLeast(0L)
+        val hours = safe / 3600L
+        val mins = (safe % 3600L) / 60L
+        val secs = safe % 60L
+        return when {
+            hours > 0L -> "${hours}h ${mins}m"
+            mins > 0L -> "${mins}m ${secs}s"
+            else -> "${secs}s"
+        }
+    }
+
+    fun formatStorageSummary(totalBytes: Long, totalDurationSec: Long, clipCount: Int): String {
+        val countLabel = if (clipCount == 1) "1 clip" else "$clipCount clips"
+        return "$countLabel • ${formatBytes(totalBytes)} • ${formatDuration(totalDurationSec)}"
+    }
+}
+

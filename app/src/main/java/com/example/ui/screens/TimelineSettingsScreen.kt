@@ -134,6 +134,7 @@ fun TimelineSettingsScreen(
     onToggleAudioLoop: () -> Unit = {},
     onPlayAudioLoopClip: (AudioLoopClipDocument) -> Unit = {},
     onSaveAudioLoopClip: (AudioLoopClipDocument) -> Unit = {},
+    onShareAudioLoopClip: (AudioLoopClipDocument) -> Unit = {},
     onDeleteAudioLoopClip: (String) -> Unit = {},
     onPurgeExpiredAudioLoop: () -> Unit = {},
     onDeleteAllAudioLoop: () -> Unit = {},
@@ -599,23 +600,7 @@ fun TimelineSettingsScreen(
                     onToggleRecording = onToggleAudioLoop,
                     onPlayClip = onPlayAudioLoopClip,
                     onSaveClip = onSaveAudioLoopClip,
-                    onDeleteClip = onDeleteAudioLoopClip,
-                    onPurgeExpired = onPurgeExpiredAudioLoop,
-                    onDeleteAll = onDeleteAllAudioLoop
-                )
-            }
-
-            if (onUpdateAudioLoopConfig != null) {
-                AudioLoopSyncCard(
-                    cloudUser = cloudUser,
-                    config = snapshot.audioLoopConfig,
-                    runtime = audioLoopRuntime,
-                    clips = audioLoopClips,
-                    onSignIn = onCloudSignIn,
-                    onUpdateConfig = onUpdateAudioLoopConfig,
-                    onToggleRecording = onToggleAudioLoop,
-                    onPlayClip = onPlayAudioLoopClip,
-                    onSaveClip = onSaveAudioLoopClip,
+                    onShareClip = onShareAudioLoopClip,
                     onDeleteClip = onDeleteAudioLoopClip,
                     onPurgeExpired = onPurgeExpiredAudioLoop,
                     onDeleteAll = onDeleteAllAudioLoop

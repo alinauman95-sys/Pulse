@@ -32,6 +32,7 @@ data class AudioLoopRuntimeState(
     val segmentSec: Int = 30,
     val uploadedCount: Int = 0,
     val purgedCount: Int = 0,
+    val skippedSilentCount: Int = 0,
     val lastSyncAtMs: Long = 0L,
     val statusMessage: String = "Cloud Loop idle",
     val playingClipId: String? = null
@@ -65,13 +66,18 @@ class CloudAudioLoopController(
     private var segmentStartMs = 0L
     private var activeSource = AudioLoopSource.LIVE_STREAM
     private var segmentSeconds = 30
+    private var skipSilenceEnabled = true
 
     private var tickerJob: Job? = null
     private var micJob: Job? = null
     private var mediaPlayer: MediaPlayer? = null
     private var activeTempWav: File? = null
 
-    fun start(source: AudioLoopSource, segmentSec: Int): Pair<Boolean, String> {
+    fun start(
+        source: AudioLoopSource,
+        segmentSec: Int,
+        skipSilence: Boolean = true
+    ): Pair<Boolean, String> {
         stop(emitIdle = false)
         val safeSeg = if (segmentSec >= 60) 60 else 30
         if (source == AudioLoopSource.MIC_LOOP) {
@@ -87,6 +93,7 @@ class CloudAudioLoopController(
         synchronized(lock) {
             activeSource = source
             segmentSeconds = safeSeg
+            skipSilenceEnabled = skipSilence
             currentSampleRate = TARGET_SAMPLE_RATE
             sampleWriteIdx = 0
             segmentStartMs = System.currentTimeMillis()
@@ -246,8 +253,14 @@ class CloudAudioLoopController(
             segmentStartMs = System.currentTimeMillis()
         }
 
-        if (!ImaAdpcmCodec.hasAudibleEnergy(rawSamples, rawSamples.size, minPeak = 100)) {
-            _state.value = _state.value.copy(
+        val shouldSkipSilence: Boolean
+        synchronized(lock) {
+            shouldSkipSilence = skipSilenceEnabled
+        }
+        if (shouldSkipSilence && !ImaAdpcmCodec.hasAudibleEnergy(rawSamples, rawSamples.size, minPeak = 100)) {
+            val cur = _state.value
+            _state.value = cur.copy(
+                skippedSilentCount = cur.skippedSilentCount + 1,
                 statusMessage = "Skipped silent segment — listening..."
             )
             return

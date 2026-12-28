@@ -561,6 +561,9 @@ class PairingStore(context: Context) {
             put("segmentSeconds", safeSeg)
             put("maxClips", safeMax)
             put("source", config.source.name)
+            put("skipSilence", config.skipSilence)
+            put("wifiOnly", config.wifiOnly)
+            put("autoStartWithStream", config.autoStartWithStream)
         }.toString()
         prefs.edit().putString(KEY_AUDIO_LOOP_CONFIG_JSON, json).commit()
         val snap = readSnapshotLocked()
@@ -1216,7 +1219,10 @@ class PairingStore(context: Context) {
                 retentionHours = ret,
                 segmentSeconds = seg,
                 maxClips = obj.optInt("maxClips", if (ret >= 168) 200 else 120).coerceIn(10, 300),
-                source = AudioLoopSource.fromRaw(obj.optString("source"))
+                source = AudioLoopSource.fromRaw(obj.optString("source")),
+                skipSilence = obj.optBoolean("skipSilence", true),
+                wifiOnly = obj.optBoolean("wifiOnly", false),
+                autoStartWithStream = obj.optBoolean("autoStartWithStream", false)
             )
         }.getOrDefault(AudioLoopConfig())
     }
@@ -1411,7 +1417,6 @@ class PairingStore(context: Context) {
         private const val KEY_QUEUED_COMMANDS_JSON = "queued_commands_json"
         private const val KEY_ALERT_PREFS_JSON = "alert_preferences_json"
         private const val KEY_GEOFENCE_ZONES_JSON = "geofence_zones_json"
-        private const val KEY_AUDIO_LOOP_CONFIG_JSON = "audio_loop_config_json"
         private const val KEY_AUDIO_LOOP_CONFIG_JSON = "audio_loop_config_json"
 
         fun sanitizeDeviceId(raw: String): String {

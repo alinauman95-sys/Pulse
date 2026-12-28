@@ -243,8 +243,6 @@ fun PulseLinkApp(
     val cloudBusy by viewModel.cloudBusy.collectAsStateWithLifecycle()
     val cloudAudioLoopClips by viewModel.cloudAudioLoopClips.collectAsStateWithLifecycle()
     val audioLoopRuntime by viewModel.audioLoopRuntime.collectAsStateWithLifecycle()
-    val cloudAudioLoopClips by viewModel.cloudAudioLoopClips.collectAsStateWithLifecycle()
-    val audioLoopRuntime by viewModel.audioLoopRuntime.collectAsStateWithLifecycle()
 
     LaunchedEffect(viewModel) {
         viewModel.uiMessages.collectLatest { message ->
@@ -639,6 +637,7 @@ fun PulseLinkApp(
                                         onToggleAudioLoop = viewModel::toggleCloudAudioLoop,
                                         onPlayAudioLoopClip = viewModel::playCloudAudioClip,
                                         onSaveAudioLoopClip = viewModel::saveCloudAudioClip,
+                                        onShareAudioLoopClip = viewModel::shareCloudAudioClip,
                                         onDeleteAudioLoopClip = viewModel::deleteCloudAudioClip,
                                         onPurgeExpiredAudioLoop = viewModel::purgeExpiredCloudAudioClips,
                                         onDeleteAllAudioLoop = viewModel::deleteAllCloudAudioClips
@@ -715,6 +714,7 @@ fun PulseLinkApp(
                                     onToggleAudioLoop = viewModel::toggleCloudAudioLoop,
                                     onPlayAudioLoopClip = viewModel::playCloudAudioClip,
                                     onSaveAudioLoopClip = viewModel::saveCloudAudioClip,
+                                    onShareAudioLoopClip = viewModel::shareCloudAudioClip,
                                     onDeleteAudioLoopClip = viewModel::deleteCloudAudioClip,
                                     onPurgeExpiredAudioLoop = viewModel::purgeExpiredCloudAudioClips,
                                     onDeleteAllAudioLoop = viewModel::deleteAllCloudAudioClips

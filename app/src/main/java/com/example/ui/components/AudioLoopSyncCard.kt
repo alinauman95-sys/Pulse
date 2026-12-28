@@ -19,24 +19,31 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.rounded.AutoDelete
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.Login
+import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,6 +64,7 @@ import com.example.data.AudioLoopClipDocument
 import com.example.data.CloudUserProfile
 import com.example.model.AudioLoopConfig
 import com.example.model.AudioLoopSource
+import com.example.mqtt.AudioLoopClipFilter
 import com.example.mqtt.AudioLoopRetentionPolicy
 import com.example.system.AudioLoopRuntimeState
 import com.example.ui.theme.AmberReconnect
@@ -76,6 +84,7 @@ fun AudioLoopSyncCard(
     onToggleRecording: () -> Unit,
     onPlayClip: (AudioLoopClipDocument) -> Unit,
     onSaveClip: (AudioLoopClipDocument) -> Unit,
+    onShareClip: (AudioLoopClipDocument) -> Unit = {},
     onDeleteClip: (String) -> Unit,
     onPurgeExpired: () -> Unit,
     onDeleteAll: () -> Unit,
@@ -83,6 +92,8 @@ fun AudioLoopSyncCard(
 ) {
     val context = LocalContext.current
     var showClearConfirm by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var sourceFilter by remember { mutableStateOf("ALL") }
 
     val micPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -90,6 +101,28 @@ fun AudioLoopSyncCard(
         if (granted) {
             onToggleRecording()
         }
+    }
+
+    val totalBytes = remember(clips) { clips.sumOf { it.byteSize.coerceAtLeast(0L) } }
+    val totalDurationSec = remember(clips) { clips.sumOf { it.durationSec.coerceAtLeast(0L) } }
+    val storageSummary = remember(totalBytes, totalDurationSec, clips.size) {
+        AudioLoopClipFilter.formatStorageSummary(totalBytes, totalDurationSec, clips.size)
+    }
+    val filteredClips = remember(clips, sourceFilter, searchQuery) {
+        val matchingIds = AudioLoopClipFilter.filter(
+            clips = clips.map {
+                AudioLoopClipFilter.FilterableClip(
+                    id = it.id,
+                    deviceLabel = it.deviceLabel,
+                    source = it.source,
+                    durationSec = it.durationSec,
+                    byteSize = it.byteSize
+                )
+            },
+            sourceFilter = sourceFilter,
+            query = searchQuery
+        ).mapTo(HashSet()) { it.id }
+        clips.filter { it.id in matchingIds }
     }
 
     val active = runtime.active
@@ -129,7 +162,7 @@ fun AudioLoopSyncCard(
                     Column {
                         Text("Cloud Audio Loop Sync", style = MaterialTheme.typography.titleLarge)
                         Text(
-                            text = "Records rolling clips to your Google/Gmail account & auto-deletes old ones.",
+                            text = "Rolling clips synced to your Google/Gmail account with auto-delete.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -184,25 +217,24 @@ fun AudioLoopSyncCard(
                     color = EmeraldSignal.copy(alpha = 0.12f),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Text(
                             text = "Synced to ${cloudUser.email}",
                             style = MaterialTheme.typography.labelMedium,
                             color = EmeraldSignal,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${clips.size} clips",
+                            text = storageSummary,
                             style = MaterialTheme.typography.labelSmall,
-                            color = EmeraldSignal
+                            color = EmeraldSignal.copy(alpha = 0.9f),
+                            modifier = Modifier.testTag("audio_loop_storage_summary")
                         )
                     }
                 }
@@ -283,6 +315,47 @@ fun AudioLoopSyncCard(
                     }
                 }
 
+                // v2.4 smart sync controls (client-side, zero Target re-pairing required)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    FilterChip(
+                        selected = config.wifiOnly,
+                        onClick = { onUpdateConfig(config.copy(wifiOnly = !config.wifiOnly)) },
+                        label = { Text("Wi-Fi Only", style = MaterialTheme.typography.labelSmall) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Wifi, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("chip_loop_wifi_only")
+                    )
+                    FilterChip(
+                        selected = config.skipSilence,
+                        onClick = { onUpdateConfig(config.copy(skipSilence = !config.skipSilence)) },
+                        label = { Text("Skip Silence", style = MaterialTheme.typography.labelSmall) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Hearing, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("chip_loop_skip_silence")
+                    )
+                    FilterChip(
+                        selected = config.autoStartWithStream,
+                        onClick = { onUpdateConfig(config.copy(autoStartWithStream = !config.autoStartWithStream)) },
+                        label = { Text("Auto w/ Stream", style = MaterialTheme.typography.labelSmall) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("chip_loop_auto_stream")
+                    )
+                }
+
                 Button(
                     onClick = {
                         if (!active && config.source == AudioLoopSource.MIC_LOOP) {
@@ -319,11 +392,14 @@ fun AudioLoopSyncCard(
                     )
                 }
 
+                val statsParts = buildList {
+                    if (runtime.uploadedCount > 0) add("Synced: ${runtime.uploadedCount}")
+                    if (runtime.purgedCount > 0) add("Auto-deleted: ${runtime.purgedCount}")
+                    if (runtime.skippedSilentCount > 0) add("Silence skipped: ${runtime.skippedSilentCount}")
+                }
                 Text(
                     text = runtime.statusMessage +
-                        if (runtime.uploadedCount > 0 || runtime.purgedCount > 0) {
-                            " • Synced: ${runtime.uploadedCount}, Auto-deleted: ${runtime.purgedCount}"
-                        } else "",
+                        if (statsParts.isNotEmpty()) " • ${statsParts.joinToString(", ")}" else "",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -365,75 +441,133 @@ fun AudioLoopSyncCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
-                    clips.take(12).forEach { clip ->
-                        val isPlaying = runtime.playingClipId == clip.id
-                        val kb = (clip.byteSize / 1024L).coerceAtLeast(1L)
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                        },
+                        trailingIcon = if (searchQuery.isNotEmpty()) {
+                            {
+                                IconButton(
+                                    onClick = { searchQuery = "" },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                                }
+                            }
+                        } else null,
+                        placeholder = { Text("Search device or source...", style = MaterialTheme.typography.bodySmall) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_audio_loop_search")
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        listOf("ALL" to "All", "LIVE_STREAM" to "Live Stream", "MIC_LOOP" to "Mic Loop").forEach { (key, label) ->
+                            FilterChip(
+                                selected = sourceFilter == key,
+                                onClick = { sourceFilter = key },
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall) },
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("chip_loop_filter_${key.lowercase()}")
+                            )
+                        }
+                    }
+
+                    if (filteredClips.isEmpty()) {
+                        Text(
+                            text = "No clips match your current filter.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        filteredClips.take(15).forEach { clip ->
+                            val isPlaying = runtime.playingClipId == clip.id
+                            val kb = (clip.byteSize / 1024L).coerceAtLeast(1L)
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                IconButton(
-                                    onClick = { onPlayClip(clip) },
+                                Row(
                                     modifier = Modifier
-                                        .size(48.dp)
-                                        .testTag("btn_play_loop_${clip.id}")
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(0.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                                        contentDescription = if (isPlaying) "Stop playback" else "Play synced clip",
-                                        tint = if (isPlaying) CrimsonAlert else MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "${clip.deviceLabel} • ${clip.durationSec}s (${kb} KB)",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "${formatTimestampShort(clip.recordedAtMs)} • ${
-                                            AudioLoopRetentionPolicy.formatRemainingLabel(clip.expiresAtMs)
-                                        }",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { onSaveClip(clip) },
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .testTag("btn_save_loop_${clip.id}")
-                                ) {
-                                    Icon(Icons.Rounded.Download, contentDescription = "Save WAV to Downloads")
-                                }
-                                IconButton(
-                                    onClick = { onDeleteClip(clip.id) },
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .testTag("btn_delete_loop_${clip.id}")
-                                ) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete clip")
+                                    IconButton(
+                                        onClick = { onPlayClip(clip) },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("btn_play_loop_${clip.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                            contentDescription = if (isPlaying) "Stop playback" else "Play synced clip",
+                                            tint = if (isPlaying) CrimsonAlert else MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${clip.deviceLabel} • ${clip.durationSec}s (${kb} KB)",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${if (clip.source == "MIC_LOOP") "Mic" else "Stream"} • ${
+                                                formatTimestampShort(clip.recordedAtMs)
+                                            } • ${
+                                                AudioLoopRetentionPolicy.formatRemainingLabel(clip.expiresAtMs)
+                                            }",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onShareClip(clip) },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("btn_share_loop_${clip.id}")
+                                    ) {
+                                        Icon(Icons.Rounded.Share, contentDescription = "Share WAV clip")
+                                    }
+                                    IconButton(
+                                        onClick = { onSaveClip(clip) },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("btn_save_loop_${clip.id}")
+                                    ) {
+                                        Icon(Icons.Rounded.Download, contentDescription = "Save WAV to Downloads")
+                                    }
+                                    IconButton(
+                                        onClick = { onDeleteClip(clip.id) },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("btn_delete_loop_${clip.id}")
+                                    ) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete clip")
+                                    }
                                 }
                             }
                         }
-                    }
-                    if (clips.size > 12) {
-                        Text(
-                            text = "Showing newest 12 of ${clips.size} cloud clips.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        if (filteredClips.size > 15) {
+                            Text(
+                                text = "Showing newest 15 of ${filteredClips.size} matching cloud clips.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }

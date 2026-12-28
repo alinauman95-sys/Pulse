@@ -25,8 +25,6 @@ import com.example.data.AuditLogExporter
 import com.example.data.BackupCrypto
 import com.example.data.AudioLoopClipDocument
 import com.example.data.CloudAudioLoopRepository
-import com.example.data.AudioLoopClipDocument
-import com.example.data.CloudAudioLoopRepository
 import com.example.data.CloudAuthManager
 import com.example.data.CloudUserProfile
 import com.example.data.CloudVaultRepository
@@ -1333,6 +1331,14 @@ class PulseLinkViewModel(
             streamFps = 0
         )
         sendRemoteCommand(RemoteAction.STREAM_START, payload)
+        val loopCfg = store.currentSnapshot().audioLoopConfig
+        if (loopCfg.autoStartWithStream && !cur.streamMuted && _cloudUser.value != null && !audioLoopRuntime.value.active) {
+            audioLoopController.start(
+                source = AudioLoopSource.LIVE_STREAM,
+                segmentSec = loopCfg.segmentSeconds,
+                skipSilence = loopCfg.skipSilence
+            )
+        }
     }
 
     fun cycleStreamZoom() {
@@ -1371,6 +1377,10 @@ class PulseLinkViewModel(
             streamFps = 0
         )
         sendRemoteCommand(RemoteAction.STREAM_STOP, null)
+        val loopCfg = store.currentSnapshot().audioLoopConfig
+        if (loopCfg.autoStartWithStream && audioLoopRuntime.value.active && audioLoopRuntime.value.source == AudioLoopSource.LIVE_STREAM) {
+            audioLoopController.stop(emitIdle = true)
+        }
     }
 
     fun startScreenMirror() {
@@ -2923,7 +2933,7 @@ class PulseLinkViewModel(
             return
         }
         val cfg = store.currentSnapshot().audioLoopConfig
-        val (ok, msg) = audioLoopController.start(cfg.source, cfg.segmentSeconds)
+        val (ok, msg) = audioLoopController.start(cfg.source, cfg.segmentSeconds, cfg.skipSilence)
         if (!ok) {
             _uiMessages.tryEmit(msg)
         } else {
@@ -2945,6 +2955,14 @@ class PulseLinkViewModel(
         }
         val snap = store.currentSnapshot()
         val cfg = snap.audioLoopConfig
+        if (cfg.wifiOnly && inspector.readNetworkTransport() != NetworkTransport.WIFI) {
+            audioLoopController.recordSyncResult(
+                uploaded = false,
+                purged = 0,
+                message = "Paused upload — Wi-Fi Only enabled"
+            )
+            return
+        }
         val deviceLabel = if (snap.role == DeviceRole.TARGET) {
             snap.targetIdentity.displayName
         } else {
@@ -2998,6 +3016,32 @@ class PulseLinkViewModel(
             CloudAudioLoopRepository.saveClipToDownloads(appContext, clip).fold(
                 onSuccess = { msg -> _uiMessages.tryEmit(msg) },
                 onFailure = { err -> _uiMessages.tryEmit(err.localizedMessage ?: "Save failed") }
+            )
+        }
+    }
+
+    fun shareCloudAudioClip(clip: AudioLoopClipDocument) {
+        viewModelScope.launch {
+            CloudAudioLoopRepository.createShareableWavUri(appContext, clip).fold(
+                onSuccess = { uri ->
+                    runCatching {
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "audio/wav"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            putExtra(Intent.EXTRA_SUBJECT, "PulseLink Audio Loop (${clip.deviceLabel})")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        val chooser = Intent.createChooser(sendIntent, "Share Audio Loop Clip").apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        appContext.startActivity(chooser)
+                    }.onFailure { err ->
+                        _uiMessages.tryEmit(err.localizedMessage ?: "No app available to share audio")
+                    }
+                },
+                onFailure = { err ->
+                    _uiMessages.tryEmit(err.localizedMessage ?: "Unable to prepare clip for sharing")
+                }
             )
         }
     }

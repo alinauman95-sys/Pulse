@@ -2,11 +2,13 @@ package com.example.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
 import androidx.annotation.Keep
+import androidx.core.content.FileProvider
 import com.example.R
 import com.example.mqtt.AudioLoopRetentionPolicy
 import com.example.mqtt.ImaAdpcmCodec
@@ -314,6 +316,26 @@ class CloudAudioLoopRepository private constructor(
                     FileOutputStream(outFile).use { out -> out.write(wavBytes) }
                     "Saved ${outFile.name}"
                 }
+            }
+        }
+
+        fun createShareableWavUri(context: Context, clip: AudioLoopClipDocument): Result<Uri> {
+            return runCatching {
+                val wavBytes = decodeToWavBytes(clip)
+                val exportDir = File(context.filesDir, "exports").apply { mkdirs() }
+                // Clean up stale shared loop WAVs older than 24h so local cache stays tiny
+                val staleCutoff = System.currentTimeMillis() - 86_400_000L
+                exportDir.listFiles()?.forEach { f ->
+                    if (f.name.startsWith("loop_share_") && f.lastModified() < staleCutoff) {
+                        runCatching { f.delete() }
+                    }
+                }
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(
+                    Date(if (clip.recordedAtMs > 0L) clip.recordedAtMs else System.currentTimeMillis())
+                )
+                val outFile = File(exportDir, "loop_share_$stamp.wav")
+                FileOutputStream(outFile).use { out -> out.write(wavBytes) }
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
             }
         }
     }

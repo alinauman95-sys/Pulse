@@ -121,9 +121,6 @@ import androidx.core.content.ContextCompat
 import com.example.data.AudioLoopClipDocument
 import com.example.data.CloudUserProfile
 import com.example.model.AudioLoopConfig
-import com.example.data.AudioLoopClipDocument
-import com.example.data.CloudUserProfile
-import com.example.model.AudioLoopConfig
 import com.example.model.AutomationThenAction
 import com.example.model.AutomationTrigger
 import com.example.model.CameraLensOption
@@ -170,8 +167,6 @@ import com.example.ui.components.RemoteAppLauncherCard
 import com.example.ui.components.RemoteDisplayCard
 import com.example.ui.components.RemoteFilesCard
 import com.example.ui.components.SmartRulesCard
-import com.example.system.AudioLoopRuntimeState
-import com.example.ui.components.AudioLoopSyncCard
 import com.example.system.AudioLoopRuntimeState
 import com.example.ui.components.AudioLoopSyncCard
 import com.example.ui.components.ClipboardHistoryCard
@@ -309,6 +304,7 @@ fun ControllerDashboardScreen(
     onToggleAudioLoop: () -> Unit = {},
     onPlayAudioLoopClip: (AudioLoopClipDocument) -> Unit = {},
     onSaveAudioLoopClip: (AudioLoopClipDocument) -> Unit = {},
+    onShareAudioLoopClip: (AudioLoopClipDocument) -> Unit = {},
     onDeleteAudioLoopClip: (String) -> Unit = {},
     onPurgeExpiredAudioLoop: () -> Unit = {},
     onDeleteAllAudioLoop: () -> Unit = {},
@@ -471,22 +467,7 @@ fun ControllerDashboardScreen(
                             onToggleRecording = onToggleAudioLoop,
                             onPlayClip = onPlayAudioLoopClip,
                             onSaveClip = onSaveAudioLoopClip,
-                            onDeleteClip = onDeleteAudioLoopClip,
-                            onPurgeExpired = onPurgeExpiredAudioLoop,
-                            onDeleteAll = onDeleteAllAudioLoop
-                        )
-                    }
-                    if (onUpdateAudioLoopConfig != null) {
-                        AudioLoopSyncCard(
-                            cloudUser = cloudUser,
-                            config = audioLoopConfig,
-                            runtime = audioLoopRuntime,
-                            clips = audioLoopClips,
-                            onSignIn = onCloudSignIn,
-                            onUpdateConfig = onUpdateAudioLoopConfig,
-                            onToggleRecording = onToggleAudioLoop,
-                            onPlayClip = onPlayAudioLoopClip,
-                            onSaveClip = onSaveAudioLoopClip,
+                            onShareClip = onShareAudioLoopClip,
                             onDeleteClip = onDeleteAudioLoopClip,
                             onPurgeExpired = onPurgeExpiredAudioLoop,
                             onDeleteAll = onDeleteAllAudioLoop
@@ -797,22 +778,7 @@ fun ControllerDashboardScreen(
                                 onToggleRecording = onToggleAudioLoop,
                                 onPlayClip = onPlayAudioLoopClip,
                                 onSaveClip = onSaveAudioLoopClip,
-                                onDeleteClip = onDeleteAudioLoopClip,
-                                onPurgeExpired = onPurgeExpiredAudioLoop,
-                                onDeleteAll = onDeleteAllAudioLoop
-                            )
-                        }
-                        if (onUpdateAudioLoopConfig != null) {
-                            AudioLoopSyncCard(
-                                cloudUser = cloudUser,
-                                config = audioLoopConfig,
-                                runtime = audioLoopRuntime,
-                                clips = audioLoopClips,
-                                onSignIn = onCloudSignIn,
-                                onUpdateConfig = onUpdateAudioLoopConfig,
-                                onToggleRecording = onToggleAudioLoop,
-                                onPlayClip = onPlayAudioLoopClip,
-                                onSaveClip = onSaveAudioLoopClip,
+                                onShareClip = onShareAudioLoopClip,
                                 onDeleteClip = onDeleteAudioLoopClip,
                                 onPurgeExpired = onPurgeExpiredAudioLoop,
                                 onDeleteAll = onDeleteAllAudioLoop

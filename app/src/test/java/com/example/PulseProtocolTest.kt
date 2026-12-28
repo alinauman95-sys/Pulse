@@ -1592,6 +1592,53 @@ class PulseProtocolTest {
             com.example.model.AudioLoopSource.fromRaw("MIC_LOOP")
         )
     }
+
+    @Test
+    fun audioLoopClipFilterAndV24Config_filterAndSummarizeCorrectly() {
+        val cfg = com.example.model.AudioLoopConfig()
+        assertTrue(cfg.skipSilence)
+        assertFalse(cfg.wifiOnly)
+        assertFalse(cfg.autoStartWithStream)
+
+        val clips = listOf(
+            com.example.mqtt.AudioLoopClipFilter.FilterableClip("c1", "Office Phone", "LIVE_STREAM", 30L, 120_000L),
+            com.example.mqtt.AudioLoopClipFilter.FilterableClip("c2", "Home Tablet", "MIC_LOOP", 60L, 240_000L),
+            com.example.mqtt.AudioLoopClipFilter.FilterableClip("c3", "Office Backup", "MIC_LOOP", 45L, 1_100_000L)
+        )
+
+        assertEquals(3, com.example.mqtt.AudioLoopClipFilter.filter(clips, "ALL", "").size)
+        assertEquals(
+            listOf("c1"),
+            com.example.mqtt.AudioLoopClipFilter.filter(clips, "LIVE_STREAM", "").map { it.id }
+        )
+        assertEquals(
+            listOf("c2", "c3"),
+            com.example.mqtt.AudioLoopClipFilter.filter(clips, "MIC_LOOP", "").map { it.id }
+        )
+        assertEquals(
+            listOf("c1", "c3"),
+            com.example.mqtt.AudioLoopClipFilter.filter(clips, "ALL", "office").map { it.id }
+        )
+        assertEquals(
+            listOf("c3"),
+            com.example.mqtt.AudioLoopClipFilter.filter(clips, "MIC_LOOP", "OFFICE").map { it.id }
+        )
+
+        assertEquals("500 B", com.example.mqtt.AudioLoopClipFilter.formatBytes(500L))
+        assertEquals("117 KB", com.example.mqtt.AudioLoopClipFilter.formatBytes(120_000L))
+        assertEquals("1.0 MB", com.example.mqtt.AudioLoopClipFilter.formatBytes(1_100_000L))
+        assertEquals("45s", com.example.mqtt.AudioLoopClipFilter.formatDuration(45L))
+        assertEquals("2m 15s", com.example.mqtt.AudioLoopClipFilter.formatDuration(135L))
+        assertEquals("1h 5m", com.example.mqtt.AudioLoopClipFilter.formatDuration(3900L))
+        assertEquals(
+            "1 clip • 117 KB • 30s",
+            com.example.mqtt.AudioLoopClipFilter.formatStorageSummary(120_000L, 30L, 1)
+        )
+        assertEquals(
+            "3 clips • 1.3 MB • 2m 15s",
+            com.example.mqtt.AudioLoopClipFilter.formatStorageSummary(1_460_000L, 135L, 3)
+        )
+    }
 }
 
 

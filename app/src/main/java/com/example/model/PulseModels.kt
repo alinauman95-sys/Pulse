@@ -405,7 +405,10 @@ data class AudioLoopConfig(
     val retentionHours: Int = 24,
     val segmentSeconds: Int = 30,
     val maxClips: Int = 120,
-    val source: AudioLoopSource = AudioLoopSource.LIVE_STREAM
+    val source: AudioLoopSource = AudioLoopSource.LIVE_STREAM,
+    val skipSilence: Boolean = true,
+    val wifiOnly: Boolean = false,
+    val autoStartWithStream: Boolean = false
 )
 
 data class BackupImportSummary(
